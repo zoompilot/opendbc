@@ -87,15 +87,14 @@ class TestCarControllerParams:
     # only meaningful if it sits at or below the scale at every speed.
     assert 0 < min(params.EPS_CEILING_LOOKUP[1]) and max(params.EPS_CEILING_LOOKUP[1]) <= params.STEER_MAX
 
-  def test_eps_ceiling_is_monotone_and_matches_the_measured_rails(self):
+  def test_eps_ceiling_is_monotone_and_matches_the_firmware_rails(self):
     params = cx5_2022_params()
-    # Measured over 11.4M clean frames: 1148 below 18 mph, a monotone rolloff, hard 620 from
-    # 32.5 mph up (docs/mazda-lkas-camera-tx-census.md). Nothing above 620 was ever delivered
-    # above 32.5 mph in 7.5M frames, so the high-speed leg must not drift back up.
+    # The decoded low-speed ceiling is bounded by Panda's 1200-count maximum.
+    # The firmware rolls down to 620 at about 50 km/h and stays flat.
     bp, vals = params.EPS_CEILING_LOOKUP
     assert list(vals) == sorted(vals, reverse=True), "ceiling must fall monotonically with speed"
-    assert np.interp(5.0, bp, vals) == 1148
-    assert np.interp(14.5, bp, vals) == 620
+    assert np.interp(5.0, bp, vals) == 1200
+    assert np.interp(50.0 * CV.KPH_TO_MS, bp, vals) == 620
     assert np.interp(35.0, bp, vals) == 620
 
   def test_steer_delta_matches_the_eps_rate_limit_at_this_steer_step(self):

@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag, StrEnum
+from itertools import pairwise
+from math import nextafter
 
 from opendbc.car import Bus, CarSpecs, DbcDict, DT_CTRL, PlatformConfig, Platforms
 from opendbc.car.carlog import carlog
@@ -10,6 +12,33 @@ from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
 from opendbc.car.vin import Vin, is_valid_vin
 
 Ecu = CarParams.Ecu
+
+
+def _eps_ceiling_lookup(max_torque: int) -> tuple[list[float], list[int]]:
+  # G0H7480A flash 0x5665a/0x5666c, with the constant ends collapsed. Speed is in
+  # half-km/h bins and torque is in the EPS's internal units.
+  knots = ((40, 1724), (60, 1552), (80, 1379), (100, 862))
+  speeds = [0.]
+  ceilings = [min(max_torque, 4 * (knots[0][1] * 0x1718 >> 15))]
+  for (lo_speed, lo_torque), (hi_speed, hi_torque) in pairwise(knots):
+    # The EPS truncates the Q15 slope, the interpolated change, and the 10-bit
+    # 0x241 feedback. The DBC expresses each feedback step as four CAN counts.
+    slope = ((lo_torque - hi_torque) << 15) // (hi_speed - lo_speed)
+    for speed_bin in range(lo_speed + 1, hi_speed + 1):
+      torque = hi_torque if speed_bin == hi_speed else lo_torque - ((speed_bin - lo_speed) * slope >> 15)
+      ceiling = min(max_torque, 4 * (torque * 0x1718 >> 15))
+      if ceiling == ceilings[-1]:
+        continue
+
+      # Invert the EPS's raw-speed conversion (raw * 0x51f >> 16). Put each edge
+      # halfway between adjacent 0.01 km/h samples to round the supplied speed to that grid.
+      raw_speed = ((speed_bin << 16) + 0x51e) // 0x51f
+      speed = (raw_speed - 0.5) * 0.01 * CV.KPH_TO_MS
+      # The controller, lateral tune and UI all linearly interpolate this schedule.
+      # Adjacent floats give them the firmware's step at the same speed.
+      speeds.extend((nextafter(speed, 0.), speed))
+      ceilings.extend((ceilings[-1], ceiling))
+  return speeds, ceilings
 
 
 # Steer torque limits
@@ -93,9 +122,8 @@ class CarControllerParams:
 
     # One scale at every speed keeps the learned torque parameters in one unit (docs/zoompilot/lateral-tune.md).
     self.STEER_MAX = self.EPS_STEER_MAX
-    # Clamp to the measured applied-torque ceiling so controlsd can detect saturation.
-    self.EPS_CEILING_LOOKUP = ([8.0, 8.5, 9.4, 10.3, 11.2, 12.1, 13.0, 13.9, 14.5],
-                               [1148, 1132, 1092, 1048, 1012,  920,  808,  676,  620])
+    # Clamp to the EPS ceiling so controlsd can detect saturation.
+    self.EPS_CEILING_LOOKUP = _eps_ceiling_lookup(self.STEER_MAX)
 
     if CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # Stop commanding after sustained zero delivery to avoid a camera steering fault. Use
