@@ -2,7 +2,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, AngleFeedback
+from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, AngleFeedback, Cause
 from opendbc.car.mazda.radar_session import RadarSessionManager
 from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
@@ -135,6 +135,12 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.angle_press_on_frames = 0
     self.angle_press_off_frames = 0
     self.angle_auth_clipped = False   # the EPS's authority table has limited the steering for about 0.5 s (AUTH_CLIP)
+    # The angle path's steerFaultTemporary and its class, for openpilot's alert choice (rev 2.5 item 6): the feedback's
+    # cause while the angle path raises the fault (Cause.NONE when it raises none), and whether that fault may be shown
+    # silently. Only the self-clearing causes (angle.SELF_CLEARING_CAUSES), with no other source of steerFaultTemporary
+    # this frame, for less than ANGLE_REF_PENDING_ALERT_T of not-ready: anything else must be shown as a fault.
+    self.angle_fault_cause = Cause.NONE
+    self.angle_fault_self_clearing = False
     self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
 
   @property
@@ -459,11 +465,16 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # (the reference check's estimate and the measured angle's slew take about 1.5 s after each new run: the alert
       # waits longer while that is all that is missing)
       alert_frames = ANGLE_REF_PENDING_ALERT_FRAMES if self.angle_fb.ref_pending else ANGLE_UNAVAILABLE_ALERT_FRAMES
-      ret.steerFaultTemporary |= (self.angle_unavailable_frames >= alert_frames and
-                                  ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED)
+      other_fault = ret.steerFaultTemporary
       # openpilot's reference check refuses DRIVE (angle.RefCheck): the EPS's latched offset is too large, or
       # THETA and 0x082 disagreed. At once and at any speed; it clears when the check does.
-      ret.steerFaultTemporary |= self.angle_fb.ref_blocked
+      angle_fault = ((self.angle_unavailable_frames >= alert_frames and
+                      ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED) or self.angle_fb.ref_blocked)
+      ret.steerFaultTemporary |= angle_fault
+      self.angle_fault_cause = self.angle_fb.cause if angle_fault else Cause.NONE
+      self.angle_fault_self_clearing = (angle_fault and not other_fault and not self.angle_fb.ref_blocked and
+                                        self.angle_fault_cause in SELF_CLEARING_CAUSES and
+                                        self.angle_unavailable_frames < ANGLE_REF_PENDING_ALERT_FRAMES)
 
     self.acc_active_last = ret.cruiseState.enabled
 

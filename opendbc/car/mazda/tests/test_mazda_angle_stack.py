@@ -112,6 +112,7 @@ class AngleEpsCar(SimCar):
     self.seed_frame_tick = -1
     self.seeds = 0            # seed writes (page TBAR SEEDS)
     self.cal_valid = True
+    self.gap_storm = False    # every call a detected call gap: reason 12, counter 0, IDENT, ARMED 0 (rev24 stress)
 
   GATE_TICKS = 750
   SEED_K = 5
@@ -187,6 +188,13 @@ class AngleEpsCar(SimCar):
           self.seed_stop = False
       self.state["lkas_block"] = not self.gate_open
       self.fade_left_s = 0. if self.gate_open else max(self.fade_left_s - self.TICK_MS / 1000., 0.)
+    if self.gap_storm and self.gate_open and not self.silent and not self.stock:
+      self.armed, self.drive, self.reason = False, False, Reason.CALL_GAP
+      self.div += 1
+      if self.div >= self.DIVIDER or not self.in_run:
+        self.in_run = False   # each one a new run: its counter-0 IDENT frames
+        self._send(msgs, tick, False)
+      return
     if not self.gate_open and self.fade_left_s > 0. and not self.silent and not self.stock and self.in_run:
       # stock's fade: called, STOCK_INHIBIT, disarmed (the first such frame closes: ARMED 1 -> 0)
       self.armed, self.drive, self.reason = False, False, Reason.STOCK_INHIBIT
@@ -326,7 +334,9 @@ def run(phases, v=20., sim=None, controlsd=False, pause=None):
                       "meas_offset": cast(CarState, ci.CS).angle_fb.meas_offset, "can_valid": cs.canValid,
                       "lat": lat, "t_us": sim.frame * 10_000, "auth_clipped": cast(CarState, ci.CS).angle_auth_clipped,
                       "v_ego": cs.vEgo, "standstill": cs.standstill, "reason": sim.reason, "eps_drive": sim.drive,
-                      "cause": ci.CC.angle_sender.cause, "pressed": cs.steeringPressed})
+                      "cause": ci.CC.angle_sender.cause, "pressed": cs.steeringPressed,
+                      "fault_cause": cast(CarState, ci.CS).angle_fault_cause,
+                      "self_clearing": cast(CarState, ci.CS).angle_fault_self_clearing})
       sim.react(sends, allowed)
   return records
 
@@ -698,6 +708,31 @@ class TestFaultHolds:
     paused = recs[205:700]
     assert all(r["mode"] == angle.MODE_STANDBY and not r["lat"] for r in paused)
     assert not any(r["fault_temp"] for r in recs)
+
+  def test_fault_class(self):
+    # rev 2.5 item 6: the class of the angle path's fault, for openpilot's alert choice. Indefinite causes are never
+    # self-clearing (a silent EPS: NO_TELEMETRY; the reference check: REF_CHECK); a storm of call gaps is CALL_GAP and
+    # self-clearing, but only for ANGLE_REF_PENDING_ALERT_T of not-ready, then indefinite too
+    sim = AngleEpsCar()
+    recs = run([("engage", 400, True, lambda i: 2., None),
+                ("silent", 300, True, lambda i: 2., lambda s, i: setattr(s, "silent", True))], sim=sim, controlsd=True)
+    faulted = [r for r in phase(recs, "silent") if r["fault_temp"]]
+    assert faulted and all(r["fault_cause"] == angle.Cause.NO_TELEMETRY and not r["self_clearing"] for r in faulted)
+    assert all(r["fault_cause"] == angle.Cause.NONE and not r["self_clearing"] for r in recs if not r["fault_temp"])
+    sim = AngleEpsCar()
+    sim.theta_offset = 2.
+    recs = run([("x", 600, True, lambda i: 0., None)], sim=sim, controlsd=True)
+    faulted = [r for r in recs if r["fault_temp"]]
+    assert faulted and not any(r["self_clearing"] for r in faulted)
+    assert {r["fault_cause"] for r in faulted} <= {angle.Cause.REF_CHECK, angle.Cause.REF_PENDING}
+    sim = AngleEpsCar()
+    recs = run([("engage", 400, True, lambda i: 2., None),
+                ("storm", 800, True, lambda i: 2., lambda s, i: setattr(s, "gap_storm", True))], sim=sim, controlsd=True)
+    storm = phase(recs, "storm")
+    first = next(r["i"] for r in storm if r["fault_temp"])
+    assert 99 <= first <= 112 and all(r["fault_temp"] and r["fault_cause"] == angle.Cause.CALL_GAP for r in storm[first:])
+    assert all(r["self_clearing"] for r in storm[first:490]) and not any(r["self_clearing"] for r in storm[510:])
+    assert not any(r["fault_perm"] for r in storm)
 
   def test_disengaged_is_not_a_fault(self):
     # the panda not letting openpilot own 0x243: the EPS is silent by design, no frame of openpilot's is returned

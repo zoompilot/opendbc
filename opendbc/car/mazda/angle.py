@@ -140,6 +140,13 @@ class Cause(IntEnum):
   CAL_INVALID = 19        # reason 10 with FAULT: the EPS refuses its own calibration block, never clears (permanent)
   PROTOCOL = 20           # a reason-12 0x6B2 with a counter other than 0 or ARMED 1: not revision 2.5's EPS (permanent)
 
+# The causes that clear by themselves: the EPS re-arms on its own after a call gap or a state fault, and the next STANDBY
+# takes it back to DRIVE. Every other cause can last indefinitely (no telemetry, an EPS fault, the angle or the speed
+# invalid, unknown or mismatched, the reference check pending or refused, a build or calibration this side refuses), and
+# must not be hidden behind a silent banner (rev 2.5 item 6). carstate exposes the class of the fault it raises:
+# CarState.angle_fault_self_clearing, true only while the angle path's steerFaultTemporary rests on one of these alone.
+SELF_CLEARING_CAUSES = frozenset({Cause.CALL_GAP, Cause.STATE_FAULT})
+
 # ---- the panda's row: mazda.h MAZDA_ANGLE_LIMITS / MAZDA_ANGLE_PARAMS, the spec's consts.panda_row() ----
 # The EPS clamp and jump rows were generated never tighter than this model, so the panda is the
 # limit that binds. The vehicle model is the CX-5 2022's (MAZDA_CX5_2022: wheelbase 2.698,
