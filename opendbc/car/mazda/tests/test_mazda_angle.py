@@ -354,6 +354,18 @@ class TestDetection:
     assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.ANGLE
     assert not CP.dashcamOnly
 
+  def test_angle_car_params(self):
+    # P2: no torque tune on the angle EPS, its own delay and timer, steering down to the named minimum, not at standstill
+    CP = _get_params([ANGLE_FW])
+    assert CP.lateralTuning.which() != "torque"
+    assert CP.steerActuatorDelay == pytest.approx(angle.STEER_ACTUATOR_DELAY) == pytest.approx(0.15)
+    assert CP.steerLimitTimer == pytest.approx(angle.STEER_LIMIT_TIMER)
+    assert CP.minSteerSpeed == angle.MIN_STEER_SPEED == 0.
+    assert not CP.steerAtStandstill
+    # the torque path on the same platform keeps its own
+    CP = _get_params([STOCK_FW])
+    assert CP.lateralTuning.which() == "torque" and CP.steerActuatorDelay == pytest.approx(0.14) and CP.steerLimitTimer == pytest.approx(0.8)
+
   def test_stock_eps_unchanged(self):
     CP = _get_params([STOCK_FW])
     assert not CP.flags & MazdaFlags.ANGLE_EPS

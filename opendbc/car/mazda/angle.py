@@ -147,6 +147,25 @@ PANDA_WHEELBASE = 2.698
 # the platforms whose vehicle model the panda row is
 ANGLE_PLATFORMS = ("MAZDA_CX5_2022",)
 
+# ---- CarParams for the angle EPS (interface.py) ----
+# steerActuatorDelay: openpilot's lagd starts from it plus 0.2 s and measures desired lateral accel (controlsState
+# desiredCurvature x v^2) against the car's (yaw rate x v), so the parameter is the end-to-end delay minus 0.2 s;
+# modeld then looks that far ahead in the plan. End to end for angle mode at 15-45 m/s, 0.5-1 Hz [inferred, from the
+# eps_angle control/rev4 REPORT section 4]: about 24 ms carControl to 0x243 [read, stock], 178-309 ms 0x243 target to
+# column angle [simulated, angsim4 nominal at 22.5 / 37.5 m/s], about 75 ms column angle to curvature [read, stock:
+# desired curvature to curvature 208-248 ms minus desired curvature to angle 134-170 ms]: 0.28-0.41 s, middle 0.35. The
+# torque path's lagd learns 0.32-0.37 s on the owner's car [read]. lagd learns the real value from there.
+STEER_ACTUATOR_DELAY = 0.15
+# steerLimitTimer: how long latcontrol_angle's 2.5 deg desired-vs-measured error must last (above 5 m/s, not while
+# steeringPressed) before openpilot calls the steering saturated. Chosen from the tuned loop's simulated tracking error
+# on the held logged windows (rev24 track24.py / sat24.py, see the port report).
+STEER_LIMIT_TIMER = 0.8
+# minSteerSpeed: the lowest speed the EPS steers at in angle mode. The angle loop runs only inside the stock LKAS state,
+# which the eps_angle authors are establishing from the EPS listing; until then the torque path's value on this EPS
+# (STEER_TO_ZERO_EPS: 0, as interface.py sets it). steerAtStandstill stays False: controlsd drops latActive at
+# |vEgo| <= max(minSteerSpeed, 0.3) and the sender goes to STANDBY at the wheel; it re-arms through STANDBY on the way out.
+MIN_STEER_SPEED = 0.
+
 # ---- timing ----
 # The car side's age limit on the latest fresh 0x6B2, in host time (the CAN batch times card gets). The
 # panda enforces the spec's three 0x6B2 periods (36 ms, MAZDA_ANGLE_FB_MAX_AGE) on its own MCU clock, at

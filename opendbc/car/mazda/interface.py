@@ -7,6 +7,8 @@ from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.radar_interface import RadarInterface
 from opendbc.car.mazda.angle import ANGLE_PLATFORMS, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
+from opendbc.car.mazda.angle import MIN_STEER_SPEED as ANGLE_MIN_STEER_SPEED, STEER_ACTUATOR_DELAY as ANGLE_STEER_ACTUATOR_DELAY, \
+  STEER_LIMIT_TIMER as ANGLE_STEER_LIMIT_TIMER
 from opendbc.car.mazda.values import ANGLE_EPS_FW, AUTHORITY_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
   TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
@@ -100,11 +102,16 @@ class CarInterface(CarInterfaceBase):
     if 0x477 in fingerprint[0]:
       ret.flags |= MazdaFlags.HAS_BSM.value
 
-    # lagd starts from this plus 0.2 s; CX-5 drives learn 0.30-0.34 s.
-    ret.steerActuatorDelay = 0.14
-    ret.steerLimitTimer = 0.8
-
-    CarInterface.configure_torque_tune(candidate, ret.lateralTuning)
+    if ret.flags & MazdaFlags.ANGLE_EPS:
+      # the angle loop runs in the EPS: no torque tune, its own delay and saturation timer (angle.py)
+      ret.steerActuatorDelay = ANGLE_STEER_ACTUATOR_DELAY
+      ret.steerLimitTimer = ANGLE_STEER_LIMIT_TIMER
+      ret.minSteerSpeed = ANGLE_MIN_STEER_SPEED
+    else:
+      # lagd starts from this plus 0.2 s; CX-5 drives learn 0.30-0.34 s.
+      ret.steerActuatorDelay = 0.14
+      ret.steerLimitTimer = 0.8
+      CarInterface.configure_torque_tune(candidate, ret.lateralTuning)
 
     ret.centerToFront = ret.wheelbase * 0.41
 
