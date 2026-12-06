@@ -1836,3 +1836,27 @@ class TestBuildCause:
     fb = AngleFeedback()
     fb.add_frame(angle.FB_SLOW_ADDR, slow(0, layout=angle.LAYOUT_VERSION + 1, build=angle.BUILD_ID + 1))
     assert fb.cause == angle.Cause.BUILD
+
+
+class TestEngageFade:
+  """Rev 2.4 item 7b: the plan is blended in from the wheel over ENGAGE_FADE_S after DRIVE starts (fade24.py)."""
+
+  def test_fade_profile(self):
+    r = Run()
+    for _ in range(angle.STANDBY_HOLD_FRAMES):
+      r.step(wheel=2.)
+    first = r.step(wheel=2., desired=8.)
+    assert first == (angle.MODE_DRIVE, 20)   # the first DRIVE target is the wheel, as before
+    targets = [r.step(wheel=2., desired=8., reason=Reason.STEERING, theta_deg=2., running=True, u=100.)[1] / 10.
+               for _ in range(200)]
+    n = round(angle.ENGAGE_FADE_S * 100)
+    for i in (10, n // 4, n // 2, 3 * n // 4):
+      want = 2. + angle.smoothstep((i + 1) / n) * 6.
+      assert abs(targets[i] - want) <= 0.1, (i, targets[i], want)
+    assert all(abs(t - 8.) <= 0.05 for t in targets[n + 5:])
+    # monotone, no overshoot
+    assert all(b >= a for a, b in zip(targets, targets[1:], strict=False)) and max(targets) <= 8.
+
+  def test_smoothstep(self):
+    assert angle.smoothstep(-1.) == 0. and angle.smoothstep(0.) == 0. and angle.smoothstep(1.) == 1. and angle.smoothstep(2.) == 1.
+    assert angle.smoothstep(0.5) == 0.5

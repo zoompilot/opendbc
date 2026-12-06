@@ -775,6 +775,18 @@ class AngleFeedback:
 # direction alone: |error| > TRACK_WRONG_A with u the other way, TRACK_WRONG_S in a row (nominal max run 0 at 8 deg;
 # 244 at 2 deg on cal_fd_v3), catches the stuck-the-other-way output in 1.2 s. u's sign against the angle's,
 # TRACK_U_SIGN, is from the plant model [inferred]: it has to be confirmed on logged 0x241 before this can be trusted.
+# Engage fade (rev24 item 7b, fade24.py on rev4's loop): for ENGAGE_FADE_S after DRIVE starts the plan is blended in
+# from the wheel at engage with a smoothstep, under the same limits after it. Steps of 2-10 deg at 10-30 m/s, both
+# calibrations: peak lateral jerk of the bicycle model 0.02-2.12 -> 0.02-1.17 m/s^3, peak wheel acceleration
+# 8-327 -> 4-79 deg/s^2, 90 % of the settled angle 0.2-0.7 s later, no overshoot either way [simulated].
+ENGAGE_FADE_S = 1.25
+
+
+def smoothstep(x: float) -> float:
+  x = min(max(x, 0.), 1.)
+  return x * x * (3. - 2. * x)
+
+
 TRACK_A = 5.0
 TRACK_B = 0.1
 TRACK_U = 50
@@ -888,6 +900,9 @@ class AngleSender:
       # takes over from there, under the same limits again.
       self.resyncing = fb.reason == Reason.AUTHORITY_ZERO
       want = fb.fast["theta_deg"] if self.resyncing else desired_deg
+      if not self.resyncing:
+        start = self.standby_target / DEG_TO_CAN
+        want = start + smoothstep((fb.now_ns - self.drive_start_ns) / (ENGAGE_FADE_S * 1e9)) * (want - start)
       # never past what the EPS's clamp accepts at its own speed (TGT_CLAMP)
       clamp = fb.eps_clamp_deg
       if clamp is not None:
