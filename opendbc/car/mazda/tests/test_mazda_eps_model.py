@@ -54,44 +54,10 @@ class TestStatic:
   def test_slew(self):
     assert SLEW_COUNTS_PER_S == pytest.approx(933, abs=1)
 
-  @pytest.mark.parametrize("a, b, span", [(0, 660, 0), (650, 670, 10), (660, 1320, 660), (1300, 1400, 20), (1320, 1650, 0),
+  @pytest.mark.parametrize("a, b, span", [(0, 660, 0), (650, 670, 10), (660, 1320, 660), (1300, 1400, 20), (1320, 1500, 0),
                                           (-700, -1000, 300), (-1000, 1000, 680), (800, 800, 0)])
   def test_flat_span(self, a, b, span):
     assert flat_span(a, b) == flat_span(b, a) == span
-
-
-class TestAuthority:
-  """The authority-patched tables (KSD5-3210X-Z-00): emulated against the image, not yet on a car."""
-
-  @pytest.mark.parametrize("kph, counts", [(10, 1117), (30, 1117), (40, 1117), (50, 1117), (100, 1117), (140, 1117)])
-  def test_ceiling(self, kph, counts):
-    assert ceiling(kph, True) == pytest.approx(counts, abs=2)
-
-  @pytest.mark.parametrize("kph", [5, 20, 40, 45, 50, 80, 120, 140, 170])
-  def test_stock_up_to_the_stock_plateau_request(self, kph):
-    # every row is untouched to 1320 requested; only the limit can differ, and only upward
-    for request in range(0, 1321, 20):
-      stock = steady_delivered(request, kph)
-      assert steady_delivered(request, kph, True) >= stock - 1e-6
-      if stock < ceiling(kph) - 1e-6:
-        assert steady_delivered(request, kph, True) == pytest.approx(stock)
-
-  @pytest.mark.parametrize("kph", [50, 80, 120])
-  def test_full_torque_at_1650(self, kph):
-    from opendbc.car.mazda.values import CarControllerParams
-    assert round(request_for(1e4, kph, True)) == CarControllerParams.EPS_STEER_MAX == 1650
-    assert steady_delivered(1650, kph, True) == pytest.approx(1117, abs=2)
-    assert steady_delivered(1320, kph, True) == pytest.approx(745, abs=2)
-
-  @pytest.mark.parametrize("kph", [10, 45, 60, 100])
-  @pytest.mark.parametrize("delivered", [-1000, -700, 0, 300, 650, 900, 1100])
-  def test_request_for_inverts_steady_delivered(self, kph, delivered):
-    assert steady_delivered(request_for(delivered, kph, True), kph, True) == pytest.approx(delivered, abs=0.5)
-
-  def test_ceiling_lookup_is_the_function(self):
-    bp, vals = ceiling_lookup(True)
-    for kph in np.arange(0., 180., 0.25):
-      assert np.interp(kph * CV.KPH_TO_MS, bp, vals) == pytest.approx(ceiling(kph, True), abs=2.)
 
 
 class TestFadeEstimate:

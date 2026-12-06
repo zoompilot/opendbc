@@ -94,8 +94,8 @@ def _drive_off(i, _):
   return {"v_ego": min(i * 0.03, 3.0)}
 
 
-def _undelivered(i, _):
-  return {"steer_undelivered": i < 20}
+def _startup_hold(i, _):
+  return {"steer_startup_hold": i < 20}
 
 
 def _cancel(i, _):
@@ -134,7 +134,7 @@ SCENARIO = [
   _phase("moving_again", 50, dict(ENGAGED, **LEAD_4, accel=0.45, v_ego=1.5)),
   _phase("gas_override", 60, dict(ENGAGED, **LEAD_30, long_active=False, long_state=LongCtrlState.off, accel=0., gas=True,
                                    v_ego=5.0, torque=0.2)),
-  _phase("steer_undelivered_latch", 40, dict(ENGAGED, **LEAD_30, accel=0.3, v_ego=3.0, torque=0.8), _undelivered),
+  _phase("steer_startup_hold", 40, dict(ENGAGED, **LEAD_30, accel=0.3, v_ego=3.0, torque=0.8), _startup_hold),
   _phase("cancel", 60, dict(DISENGAGED, **SILENCED, available=True, cruise_engaged=True, cancel=True, v_ego=5.0), _cancel),
   _phase("icbm_taps", 40, dict(ENGAGED, **LEAD_30, accel=0.3, v_ego=15.0, send_button=SendButtonState.increase)),
   _phase("handback", 100, dict(DISENGAGED, **SILENCED, available=True, standstill=True, handback=True)),
@@ -264,7 +264,7 @@ def test_scenario_reaches_every_state():
   assert not crz_info_unlatching("never_latched_release_breakaway")
   assert max(r["accel"] for r in by_phase["never_latched_release_breakaway"]) > 0.45
   assert {r["accel"] for r in by_phase["gas_override"]} == {0.}
-  assert by_phase["steer_undelivered_latch"][0]["torque_can"] == 0
+  assert by_phase["steer_startup_hold"][0]["torque_can"] == 0
   assert 0x9d in tx_addrs("cancel")
   assert 0x9d in tx_addrs("icbm_taps")
   assert tx_addrs("stock_radar_back") == {0x243, 0x440}

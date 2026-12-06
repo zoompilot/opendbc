@@ -411,19 +411,19 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   };
 
   // The 2022 EPS's envelope, which MAZDA_PARAM_EPS_HW selects over the one above. max_torque is
-  // where the EPS's own map stops giving more torque: 1320 on the stock software (flat past it),
-  // 1650 with the authority patch, whose rows from 50 km/h reach the same plateau there. The rate is
-  // about the EPS's 933 counts/s slew at 100 Hz, with max_rate_down equal to the controller retreat
-  // rate so driver-limit winddown frames remain valid. A count inside the map's flat zone weighs
-  // 2/7 of one outside it, in both rates and in the real-time delta: 35 a frame there delivers what
-  // 10 a frame does below the knee. CarControllerParams.request_delta is the controller's copy.
+  // where the EPS's own map stops giving more torque (its plateau below 40 km/h; it limits itself
+  // to 622 counts from 50 km/h). The rate is about the EPS's 933 counts/s slew at 100 Hz, with
+  // max_rate_down equal to the controller retreat rate so driver-limit winddown frames remain
+  // valid. A count inside the map's flat zone weighs 2/7 of one outside it, in both rates and in
+  // the real-time delta: 35 a frame there delivers what 10 a frame does below the knee.
+  // CarControllerParams.request_delta is the controller's copy.
   int eps_hw_torque = 0;
   if (msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {
     eps_hw_torque = from_offset(GET_BYTES_BE(msg, 0, 2) & 0xFFFU, 2048);
   }
   const int eps_hw_rate = (70 + (5 * mazda_flat_span(safety.desired_torque_last, eps_hw_torque))) / 7;
   const TorqueSteeringLimits MAZDA_EPS_HW_STEERING_LIMITS = {
-    .max_torque = 1650,
+    .max_torque = MAZDA_EPS_PLATEAU,
     .max_rate_up = eps_hw_rate,
     .max_rate_down = eps_hw_rate,
     .max_rt_delta = (2240 + (5 * mazda_flat_span(safety.rt_torque_last, eps_hw_torque))) / 7,

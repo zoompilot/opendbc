@@ -169,7 +169,7 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
 
 class TestMazdaEpsSafety(TestMazdaSafety):
   """Every gen1 Mazda EPS, steer-to-zero and legacy firmware alike: MazdaSafetyFlags.EPS_HW selects
-  the 1650-count envelope with the EPS's own 10/10 slew, widened inside the EPS map's flat zone.
+  the 1320-count envelope with the EPS's own 10/10 slew, widened inside the EPS map's flat zone.
   The numbers are the controller's, so the panda is proven against exactly what the car side runs."""
 
   SAFETY_PARAM = MazdaSafetyFlags.EPS_HW
@@ -188,6 +188,12 @@ class TestMazdaEpsSafety(TestMazdaSafety):
     self.safety.set_rt_torque_last(last if rt_last is None else rt_last)
     return self._tx(self._torque_cmd_msg(new))
 
+  def test_against_torque_driver(self):
+    # max_torque is the flat zone's top, where the least retreat under the driver is 32, not 10
+    P, top = CarControllerParams, CarControllerParams.EPS_STEER_MAX
+    self.MAX_RATE_DOWN = next(s for s in range(1, top) if s >= P.request_delta(top, top - s))
+    super().test_against_torque_driver()
+
   def test_flat_zone_rate(self):
     # 10 a frame outside the zone between the map's knee (660) and plateau (1320), 35 inside it,
     # on both sides of zero: the most the request may climb, and the least it must retreat while
@@ -195,15 +201,15 @@ class TestMazdaEpsSafety(TestMazdaSafety):
     self.safety.set_controls_allowed(True)
     for sign in (1, -1):
       self._reset_torque_driver_measurement(0)
-      for last, step in ((0, 10), (300, 10), (649, 10), (650, 10), (660, 35), (900, 35), (1285, 35), (1320, 10), (1500, 10),
-                         (655, 22), (1310, 17)):
+      for last, step in ((0, 10), (300, 10), (649, 10), (650, 10), (660, 35), (900, 35), (1285, 35), (655, 22)):
         with self.subTest(sign=sign, last=last, step=step):
           self.assertTrue(self._accepts(sign * last, sign * (last + step)))
           self.assertFalse(self._accepts(sign * last, sign * (last + step + 1)))
-      self.assertFalse(self._accepts(sign * 1650, sign * 1651))
+      top = CarControllerParams.EPS_STEER_MAX
+      self.assertFalse(self._accepts(sign * top, sign * (top + 1)))
       self._reset_torque_driver_measurement(-sign * 127)
       # the least retreat is the smallest step that covers its own allowance: 32 inside the zone
-      for last, step, least in ((300, 10, 10), (660, 10, 10), (670, 17, 17), (1000, 35, 32), (1320, 35, 32), (1330, 17, 10), (1650, 10, 10)):
+      for last, step, least in ((300, 10, 10), (660, 10, 10), (670, 17, 17), (1000, 35, 32), (1320, 35, 32)):
         with self.subTest(sign=sign, last=last, down=step):
           self.assertTrue(self._accepts(sign * last, sign * (last - step)))
           self.assertTrue(self._accepts(sign * last, sign * (last - step - 1)))
@@ -234,7 +240,7 @@ class TestMazdaEpsSafety(TestMazdaSafety):
     self.safety.set_controls_allowed(True)
     self._reset_torque_driver_measurement(0)
     for sign in (1, -1):
-      for rt_last, most in ((0, 320), (300, 620), (500, 1220), (660, 1451), (1000, 1548), (1200, 1605), (1320, 1640)):
+      for rt_last, most in ((0, 320), (300, 620), (500, 1220), (520, 1290)):
         with self.subTest(sign=sign, rt_last=rt_last):
           self.assertTrue(self._accepts(sign * (most - 5), sign * most, sign * rt_last))
           self.assertFalse(self._accepts(sign * (most - 4), sign * (most + 1), sign * rt_last))
@@ -253,7 +259,7 @@ class TestMazdaEpsSafety(TestMazdaSafety):
         frames += 1
         self.safety.set_timer(frames * 10000)
         self.assertTrue(self._tx(self._torque_cmd_msg(torque)), (frames, torque))
-      self.assertEqual(frames, 66 + 19 + 33)
+      self.assertEqual(frames, 66 + 19)
 
   def test_upstream_envelope_without_the_bit(self):
     # with it clear upstream's limits refuse the very first frame above 800.

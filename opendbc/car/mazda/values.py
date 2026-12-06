@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from functools import cache
 from enum import Enum, IntFlag, StrEnum
 
 from opendbc.car import Bus, CarSpecs, DbcDict, DT_CTRL, PlatformConfig, Platforms
@@ -7,7 +8,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
-from opendbc.car.mazda.eps_model import SLEW_COUNTS_PER_S, ceiling_lookup, flat_span, small_signal_gain
+from opendbc.car.mazda.eps_model import PLATEAU_REQUEST, SLEW_COUNTS_PER_S, ceiling_lookup, flat_span, small_signal_gain
 from opendbc.car.vin import Vin, is_valid_vin
 
 Ecu = CarParams.Ecu
@@ -22,9 +23,7 @@ class CarControllerParams:
   STEER_MAX = 1200                # delivered counts per unit torque: the scale every tune is on
   # The request envelope, mazda.h's MAZDA_EPS_HW_STEERING_LIMITS: the panda's safety tests take
   # their numbers from here.
-  # The request that reaches the plateau on the authority-patched rows; the stock map is flat from
-  # 1320 and the controller never asks past the request that first reaches the ceiling.
-  EPS_STEER_MAX = 1650
+  EPS_STEER_MAX = PLATEAU_REQUEST # the map's plateau below 40 km/h; theoretical max_steer 2047
   STEER_DELTA_UP = 10             # request increase per refresh
   STEER_DELTA_DOWN = 10           # request decrease per refresh
   # Between the map's knee and its plateau a request count moves the delivered torque a fifth to
@@ -39,8 +38,10 @@ class CarControllerParams:
   STEER_DRIVER_FACTOR = 1         # from dbc
   # The EPS's own slew on delivered torque, per refresh: the command never leads what it applies.
   EPS_SLEW = SLEW_COUNTS_PER_S * DT_CTRL
-  # The share of the command given up to a driver pushing against it, the same at every speed.
-  STEER_OVERRIDE_BP = [STEER_DRIVER_ALLOWANCE, 50]  # opposing driver torque, counts
+  # The share of the command given up to a driver pushing against it, the same at every speed. The
+  # EPS drops LKAS for 3 s once its filtered driver torque (0x240 reports it x 10/256) exceeds 768,
+  # i.e. 30 counts here, against its own LKAS torque for 1.5 s; all of it is given up before that.
+  STEER_OVERRIDE_BP = [STEER_DRIVER_ALLOWANCE, 27]  # opposing driver torque, counts
   STEER_OVERRIDE_V = [1., 0.]                       # fraction of the command kept
   STEER_STEP = 1  # 100 Hz
   # params.toml's tunes and the manual torque override are on upstream's STEER_MAX in request
@@ -48,6 +49,12 @@ class CarControllerParams:
   # where those single-number tunes are fitted; the speed-dep seeds carry the rest of the range.
   TUNE_STEER_MAX = 800
   TUNE_SCALE = STEER_MAX / (TUNE_STEER_MAX * small_signal_gain(100.))
+  # Upstream's proportional gain is a constant ~90 delivered counts per degree of wheel error at
+  # every speed. At a crawl this wheel sticks until ~450 counts and then slips at 50-70 deg/s,
+  # and the EPS's slew takes 0.5-1 s to back off: the command limit-cycles. This scale on the
+  # torque controller's kp ends it on the fitted plant (docs/zoompilot/mazda-lateral.md, "Crawl");
+  # below 2 m/s it gives back gain, or the wheel stays stuck short of a parking-speed target.
+  LOW_SPEED_KP_SCALE_LOOKUP = ([2., 3., 7.5], [0.6, 0.4, 1.])  # m/s, factor
   # The delivered ceiling by speed: the map's plateau, then the speed limit (1117 counts to 30 km/h,
   # 995 at 40, 622 from 50). controlsd sees saturation there. Legacy firmware shares the tune and
   # adds only the 45 kph floor.
@@ -68,6 +75,12 @@ class CarControllerParams:
   STOCK_RADAR_ACK_GUARD_T = 0.25  # the same once the radar acknowledged our programming request
   CAM_LANEINFO_FRESH_T = 1.5   # longer than one ~2 Hz CAM_LANEINFO period
 
+  # The steer-to-zero EPS engaged but refusing torque (LKAS_BLOCK without TRACK_STATE) this long at
+  # road speed, with torque asked for during it, is a lost steering stream: the steerFaultTemporary
+  # banner. 63 h of drives: 5 such, every one a real dropout; lateral switched off never arms it.
+  STEER_REFUSED_ALERT_T = 1.0
+  STEER_REFUSED_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS
+
   # The car's lane keep back on, the EPS holds LKAS_BLOCK for ~3 s whatever it is sent.
   LKAS_REARM_T = 3.0           # no lift of the block counts before this
   LKAS_REARM_FAULT_T = 4.0     # the block it raises is not a fault for this long
@@ -77,7 +90,7 @@ class CarControllerParams:
   # while the EPS is ready and only the reference check's still-wheel estimate (or the measured angle's slew
   # to it) is pending, the same alert waits this long: about 1.5 s is normal after each new run
   ANGLE_REF_PENDING_ALERT_T = 5.0
-  ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's non-delivery alert speed
+  ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's refusal alert speed (STEER_REFUSED_ALERT_MIN_SPEED)
   # The stock LKAS state the angle loop runs in (state 6) is left below 0.5 km/h of the EPS's own 0x202 speed and entered
   # again only after a debounce at 1.0 km/h or more (KSD5 0x4AD52 / 0x4AC66, ROM 0x56438 = 750 ticks, 3.0 s; a 1.5 s
   # driver override also drops it to that gate) [read in the EPS listing, eps_angle verify/standstill; owner logs:
@@ -86,11 +99,12 @@ class CarControllerParams:
   # conditions hold; a driver override, the camera's fields and the first engagement after ignition keep stock's 3.0 s.
   # Through it the EPS reports STOCK_INHIBIT, then nothing once stock's fade ends, as designed, so the no-DRIVE fault
   # waits it out, judged on the bus and not on a model of the timing: 0x241 LKAS_BLOCK (stock state not 6) or the
-  # telemetry's STOCK_INHIBIT, as the torque path judges a block: one that began below STEER_UNDELIVERED_ALERT_ORIGIN_SPEED
-  # is the standby from a stop and never counts, whatever N is; one that began rolling counts after ANGLE_STOCK_GATE_T
-  # from its onset or from the last steeringPressed (stock's 3.0 s always applies there); and no steeringPressed for
-  # ANGLE_STOCK_OVERRIDE_T.
+  # telemetry's STOCK_INHIBIT, as the torque path's old non-delivery alert judged a block: one that began below
+  # ANGLE_INHIBIT_ORIGIN_SPEED is the standby from a stop and never counts, whatever N is; one that began rolling counts
+  # after ANGLE_STOCK_GATE_T from its onset or from the last steeringPressed (stock's 3.0 s always applies there); and no
+  # steeringPressed for ANGLE_STOCK_OVERRIDE_T.
   ANGLE_STOCK_GATE_T = 3.5
+  ANGLE_INHIBIT_ORIGIN_SPEED = 1.0  # m/s; the torque path's STEER_UNDELIVERED_ALERT_ORIGIN_SPEED until it moved to TRACK_STATE
   ANGLE_STOCK_OVERRIDE_T = 5.0
   # steeringPressed on the angle EPS (report-only: the EPS's override law owns the wheel; openpilot reads it for its
   # own logic, lane-change nudges, saturation). Hysteresis from 0x240 statistics (eps_angle override/tables dist_runs.md,
@@ -144,6 +158,7 @@ class CarControllerParams:
     return (cls.STEER_DELTA_UP * cls.STEER_DELTA_FLAT_DEN + cls.STEER_DELTA_FLAT_NUM * flat_span(last, new)) // cls.STEER_DELTA_FLAT_DEN
 
   @classmethod
+  @cache  # every frame; `last` is bounded by EPS_STEER_MAX
   def request_deltas(cls, last: int) -> tuple[int, int]:
     """(up, down): the largest steps from `last` away from zero and toward it that the panda
     allows. Every smaller step in the same direction is allowed too: a step's allowance grows
@@ -157,26 +172,9 @@ class CarControllerParams:
     return largest(away), largest(-away)
 
   def __init__(self, CP):
-    # The authority-patched EPS software: its own ceiling and map tail in eps_model.py.
-    self.EPS_AUTHORITY = bool(CP.flags & MazdaFlags.AUTHORITY_EPS)
-    self.EPS_CEILING_LOOKUP = ceiling_lookup(self.EPS_AUTHORITY)
     # Use a sample window and margin to stay inside panda's fresher driver-torque envelope.
     self.STEER_DRIVER_SAMPLES = 10
     self.STEER_DRIVER_MARGIN = 2
-
-    if CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
-      # Stop commanding after sustained zero delivery to avoid a camera steering fault. Use
-      # LKAS_EFFECTIVE because LKAS_BLOCK may still permit partial delivery.
-      self.STEER_UNDELIVERED_MIN = 200      # counts; a request the EPS plainly delivers once its fade-in is done
-      self.STEER_UNDELIVERED_FRAMES = 20    # 200 ms at 100 Hz
-
-      # Alert only after sustained non-delivery above maneuvering speed. Suppress normal
-      # low-speed standby blocks identified by LKAS_TRACK_STATE.
-      self.STEER_UNDELIVERED_ALERT_FRAMES = 80    # 0.8 s at 100 Hz, on top of the latch's 0.2
-      self.STEER_UNDELIVERED_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS
-      # A block that began below this speed is the EPS's standby from a stop; only one that began
-      # rolling can be a dropout. carstate's first-engagement hold uses the same boundary.
-      self.STEER_UNDELIVERED_ALERT_ORIGIN_SPEED = 1.0  # m/s
 
 
 @dataclass
@@ -211,16 +209,14 @@ class MazdaFlags(IntFlag):
   # LKAS_TRACK_STATE standby semantics.
   STEER_TO_ZERO_EPS = 2
   # Every other gen1 Mazda EPS: the same hardware on firmware that keeps the 45 kph floor. Same
-  # envelope and tune; the floor, the non-delivery latch and alpha long stay with steer-to-zero.
+  # envelope and tune; the floor, the start-up hold, the refusal alert and alpha long stay with
+  # steer-to-zero.
   LEGACY_FW_EPS = 4
   # Everything keyed on the measured hardware rather than on what the firmware permits.
   EPS_HW = STEER_TO_ZERO_EPS | LEGACY_FW_EPS
 
   # The G46L radar's dialect bit; see G46L_RADAR_FW below.
   G46L_RADAR = 8
-
-  # Steer-to-zero software with the authority patch: the low-speed torque ceiling at every speed.
-  AUTHORITY_EPS = 64
 
   # Blind spot frame 0x477 present. 16 was the moving radar takeover until 2026-10: do not reuse
   # it, older logs carry it.
@@ -327,7 +323,6 @@ STEER_TO_ZERO_EPS_FW = {
   b'KBST-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
   b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # the angle EPS: KSD5-3210X-C plus the angle loop
   b'KSD5-3210X-C-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
-  b'KSD5-3210X-Z-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }
 
 # The in-EPS angle loop on KSD5-3210X-C, wire protocol M1 (angle.py). One byte of the image turns every
@@ -336,12 +331,6 @@ STEER_TO_ZERO_EPS_FW = {
 # ANGLE_PLATFORMS, whose vehicle model the panda's angle row is; any other '+' EPS is dashcam only.
 ANGLE_EPS_FW = {
   b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
-}
-
-# KSD5-3210X-C with the authority patch, which reports revision Z (zoompilot-research
-# tools/mazda_re/eps_patch.py). Only an EPS that reports it gets the patched model.
-AUTHORITY_EPS_FW = {
-  b'KSD5-3210X-Z-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }
 
 # Platforms that ship the steer-to-zero EPS from the factory: what an unread EPS falls back to.

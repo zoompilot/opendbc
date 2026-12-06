@@ -6,7 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 
 carstate through the real CarInterface and its parsers: the FSC settle gate, stockFcw, the
 radar session response, the body hold, the two-master guard, the speed sign unit, cancel
-under braking, cruiseState.standstill and the LKAS non-delivery latch.
+under braking, cruiseState.standstill, the start-up hold and the refusal alert.
 """
 import pytest
 
@@ -14,7 +14,7 @@ from opendbc.car import Bus, DT_CTRL
 from opendbc.car import structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda import mazdacan
-from opendbc.car.mazda.carstate import ButtonType, LKAS_REARM_FRAMES, LKAS_REARM_FAULT_FRAMES
+from opendbc.car.mazda.carstate import ButtonType, LKAS_REARM_FRAMES, LKAS_REARM_FAULT_FRAMES, STEER_REFUSED_ALERT_FRAMES
 from opendbc.car.mazda.tests.conftest import car_interface, car_params, car_params_sp, packer
 from opendbc.car.mazda.values import CAR, CarControllerParams
 
@@ -554,13 +554,12 @@ class TestCruiseStandstill:
     assert ret.cruiseState.standstill is expected
 
 
-class UndeliveredRig:
+class SteerRateRig:
   """A stock-long CX-5 2022 fed STEER_RATE / WHEEL_SPEEDS / STEER_TORQUE frame by frame."""
 
   def __init__(self):
     self.CI = car_interface(alpha_long=False)
     self.CS = self.CI.CS
-    self.params = self.CS.params
     self.packer = packer()
     self.frame = 0
 
@@ -583,7 +582,7 @@ class TestRejectionReport:
     return packer().make_can_msg("CAM_LKAS", 0, {"LKAS_REQUEST": request})[1]
 
   def test_a_refused_torque_request_is_counted_once(self):
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     rig.step(0, 0, 0)
     assert rig.CS.lkas_rejected == 0
     feed(rig.CI, rig.frame + 1, (0x243, self.lkas(312), 192))
@@ -593,21 +592,21 @@ class TestRejectionReport:
     assert rig.CS.lkas_rejected == 0
 
   def test_several_in_one_cycle_are_all_counted(self):
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     feed(rig.CI, 1, (0x243, self.lkas(312), 192), (0x243, self.lkas(324), 192))
     assert rig.CS.lkas_rejected == 2
 
   def test_only_the_rejected_bus_counts(self):
     # the camera's own 0x243 (bus 2), the panda's echo of an accepted one (bus 128) and a frame
     # on the main bus are not rejections
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     for src in (0, 2, 128):
       feed(rig.CI, 1, (0x243, self.lkas(312), src))
       assert rig.CS.lkas_rejected == 0
 
   def test_a_refused_zero_request_is_not_counted(self):
     # the panda refuses every LKA frame while it is not controlling; those carry nothing
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     feed(rig.CI, 1, (0x243, self.lkas(0), 192), (0x243, self.lkas(0), 192))
     assert rig.CS.lkas_rejected == 0
     feed(rig.CI, 2, (0x243, self.lkas(0), 192), (0x243, self.lkas(-12), 192))
@@ -615,7 +614,7 @@ class TestRejectionReport:
 
   def test_the_report_never_touches_can_validity(self):
     # nothing is ever refused on a clean drive, and the parser must not miss it
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     for _ in range(300):  # 3 s, past every timeout the parser knows
       rig.step(300, 300, 0)
     loopback = rig.CI.can_parsers[Bus.loopback]
@@ -623,40 +622,68 @@ class TestRejectionReport:
     assert not loopback.bus_timeout
 
 
-class TestSteerUndeliveredLatch:
-  """The LKAS non-delivery latch lives in carstate, fed only by the EPS's STEER_RATE report."""
+class TestRefusalAlert:
+  """steerFaultTemporary on the steer-to-zero EPS: LKAS_BLOCK without TRACK_STATE is the EPS engaged
+  but refusing torque (its states 4/5, the camera's own frames reaching it) or faulted. Its standby,
+  TRACK_STATE set, is a stop, a driver override or the 3 s re-arm and never alerts."""
 
-  def test_rejected_request_latches_then_alerts(self):
-    rig = UndeliveredRig()
+  def hold(self, rig, frames, request=600, track_state=0, speed_kph=40.):
+    ret = None
+    for _ in range(frames):
+      ret = rig.step(request, 0, 1, speed_kph=speed_kph, track_state=track_state)
+    return ret
+
+  def test_a_refusal_alerts_after_its_hold(self):
+    rig = SteerRateRig()
     for _ in range(100):
       rig.step(600, 600, 0)
-    assert not rig.CS.steer_undelivered
-    # Latch after the configured number of zero-delivery frames.
-    for _ in range(rig.params.STEER_UNDELIVERED_FRAMES - 1):
-      ret = rig.step(600, 0, 1)
-    assert not rig.CS.steer_undelivered
-    ret = rig.step(600, 0, 1)
-    assert rig.CS.steer_undelivered
+    frames = STEER_REFUSED_ALERT_FRAMES
+    ret = self.hold(rig, frames - 1)
     assert not ret.steerFaultTemporary
-    # Alert only after the additional configured hold time.
-    for _ in range(rig.params.STEER_UNDELIVERED_ALERT_FRAMES - 2):
-      ret = rig.step(0, 0, 1)
-    assert not ret.steerFaultTemporary
-    ret = rig.step(0, 0, 1)
+    ret = self.hold(rig, 2)
     assert ret.steerFaultTemporary
+    # torque back clears it
     ret = rig.step(600, 600, 0)
-    assert not rig.CS.steer_undelivered
     assert not ret.steerFaultTemporary
 
-  def test_lane_keep_setting_off_clears_and_inhibits_the_latch(self):
-    # With the car's own lane-keep setting off the EPS applies nothing by design (route
-    # 00000105): the latch clears, cannot re-arm, and the alert never fires. Both the CAM_SETTINGS
-    # reading and LANE_LINES 0 count as the setting being off.
+  def test_the_standby_never_alerts(self):
+    rig = SteerRateRig()
+    ret = self.hold(rig, 600, track_state=1)
+    assert not ret.steerFaultTemporary
+
+  def test_not_below_road_speed(self):
+    rig = SteerRateRig()
+    v = CarControllerParams.STEER_REFUSED_ALERT_MIN_SPEED - 0.5
+    ret = self.hold(rig, 600, speed_kph=v * CV.MS_TO_KPH)
+    assert not ret.steerFaultTemporary
+
+  def test_not_without_a_request(self):
+    # the panda forwarding the camera's own frames while we are not steering is not our loss
+    rig = SteerRateRig()
+    ret = self.hold(rig, 600, request=0)
+    assert not ret.steerFaultTemporary
+
+  def test_lateral_switched_off_before_the_block_never_alerts(self):
+    # route 00000171 seg 13, 00000183 segs 3 and 8: lateral off at speed, then the EPS's block with
+    # only zeros behind it. The request before the block is not ours to report.
+    rig = SteerRateRig()
+    for _ in range(100):
+      rig.step(600, 600, 0)
+    ret = self.hold(rig, 600, request=0)
+    assert not ret.steerFaultTemporary
+
+  def test_a_request_the_panda_refused_counts(self):
+    # routes 00000116, 00000148: our frames refused, the EPS sees zeros; the rejection report says we tried
+    rig = SteerRateRig()
+    refused = (0x243, TestRejectionReport.lkas(312), 192)
+    ret = None
+    for _ in range(STEER_REFUSED_ALERT_FRAMES + 5):
+      ret = rig.step(0, 0, 1, track_state=0, extra=(refused,))
+    assert ret.steerFaultTemporary
+
+  def test_lane_keep_setting_off_never_alerts(self):
     for off in ({"LKAS_INERVENTION_ON1": 0, "ILKAS_NTERVENTION_ON2": 0}, None):
-      rig = UndeliveredRig()
-      for _ in range(rig.params.STEER_UNDELIVERED_FRAMES + 5):
-        rig.step(600, 0, 1)
-      assert rig.CS.steer_undelivered
+      rig = SteerRateRig()
       if off is not None:
         msg = rig.packer.make_can_msg("CAM_SETTINGS", 2, off)
       else:
@@ -664,105 +691,8 @@ class TestSteerUndeliveredLatch:
       rig.frame += 1
       ret, _ = feed(rig.CI, rig.frame, msg)
       assert ret.invalidLkasSetting
-      hold = rig.params.STEER_UNDELIVERED_FRAMES + rig.params.STEER_UNDELIVERED_ALERT_FRAMES + 50
-      for _ in range(hold):
-        ret = rig.step(600, 0, 1)
-      assert not rig.CS.steer_undelivered
+      ret = self.hold(rig, 400)
       assert not ret.steerFaultTemporary
-      if off is not None:
-        # the setting back on: the latch measures again
-        rig.frame += 1
-        feed(rig.CI, rig.frame, rig.packer.make_can_msg("CAM_SETTINGS", 2, {"LKAS_INERVENTION_ON1": 1, "ILKAS_NTERVENTION_ON2": 1}))
-        for _ in range(rig.params.STEER_UNDELIVERED_FRAMES + 5):
-          rig.step(600, 0, 1)
-        assert rig.CS.steer_undelivered
-
-  def test_small_or_delivered_requests_never_latch(self):
-    rig = UndeliveredRig()
-    for _ in range(200):
-      rig.step(rig.params.STEER_UNDELIVERED_MIN, 0, 1)  # not above the minimum
-    assert not rig.CS.steer_undelivered
-    for _ in range(200):
-      rig.step(600, 150, 1)  # blocked but still delivering something
-    assert not rig.CS.steer_undelivered
-
-  def test_latch_below_manoeuvring_speed_stays_silent(self):
-    rig = UndeliveredRig()
-    for _ in range(rig.params.STEER_UNDELIVERED_FRAMES + rig.params.STEER_UNDELIVERED_ALERT_FRAMES + 50):
-      ret = rig.step(600, 0, 1, speed_kph=10.)
-    assert rig.CS.steer_undelivered
-    assert not ret.steerFaultTemporary
-
-  def test_launch_block_stays_silent_however_fast_it_goes(self):
-    # LKAS_TRACK_STATE identifies normal standby blocks that can persist into a brisk launch.
-    rig = UndeliveredRig()
-    hold = rig.params.STEER_UNDELIVERED_FRAMES + rig.params.STEER_UNDELIVERED_ALERT_FRAMES + 50
-    for _ in range(hold):
-      ret = rig.step(600, 0, 1, speed_kph=25., track_state=1)
-    assert rig.CS.steer_undelivered  # the command is still zeroed, only the banner is withheld
-    assert not ret.steerFaultTemporary
-    # Clearing standby while still blocked makes the condition alertable.
-    ret = rig.step(0, 0, 1, speed_kph=25., track_state=0)
-    assert ret.steerFaultTemporary
-
-  def test_driver_steering_with_the_request_still_latches(self):
-    # Driver torque in the requested direction does not reduce the command and must not gate
-    # non-delivery detection.
-    rig = UndeliveredRig()
-    for _ in range(rig.params.STEER_UNDELIVERED_FRAMES + 5):
-      rig.step(600, 0, 1, driver_torque=20)
-    assert rig.CS.steer_undelivered
-
-  @pytest.mark.parametrize("v", [0.0, 1.0, "just_below_alert_speed"])
-  def test_no_alert_at_or_near_standstill(self, v):
-    # Zero delivery is normal at maneuvering speed, although the command remains withheld.
-    rig = UndeliveredRig()
-    if v == "just_below_alert_speed":
-      v = rig.params.STEER_UNDELIVERED_ALERT_MIN_SPEED - 0.5
-    for _ in range(400):
-      ret = rig.step(600, 0, 1, speed_kph=v * CV.MS_TO_KPH)
-    assert not ret.steerFaultTemporary, f"alerted at {v} m/s"
-    assert rig.CS.steer_undelivered, f"did not latch at {v} m/s"
-
-  def test_accelerating_out_of_a_block_that_began_rolling_does_alert(self):
-    # A persistent block that began above the origin speed becomes alertable when vehicle
-    # speed crosses the threshold.
-    rig = UndeliveredRig()
-    v0 = rig.params.STEER_UNDELIVERED_ALERT_ORIGIN_SPEED + 1.0
-    for _ in range(300):
-      ret = rig.step(600, 0, 1, speed_kph=v0 * CV.MS_TO_KPH)
-    assert not ret.steerFaultTemporary
-    for _ in range(5):
-      ret = rig.step(600, 0, 1, speed_kph=7.0 * CV.MS_TO_KPH)
-    assert ret.steerFaultTemporary
-
-  def test_block_carried_from_a_stop_never_alerts_however_long_it_lasts(self):
-    # The EPS's standby from a stop can outlive TRACK_STATE through a slow crawl (9 blocks
-    # of 13 to 44 s in 64 h of drives, none a fault). The origin speed, not the state bit,
-    # separates them from a dropout; the command stays zeroed either way.
-    rig = UndeliveredRig()
-    for _ in range(50):
-      rig.step(600, 0, 1, speed_kph=0.0, track_state=1)
-    for _ in range(600):
-      ret = rig.step(600, 0, 1, speed_kph=7.0 * CV.MS_TO_KPH, track_state=0)
-    assert rig.CS.steer_undelivered
-    assert not ret.steerFaultTemporary
-    # A release resets the origin, so the next block is judged on its own start.
-    rig.step(600, 600, 0, speed_kph=7.0 * CV.MS_TO_KPH)
-    hold = rig.params.STEER_UNDELIVERED_FRAMES + rig.params.STEER_UNDELIVERED_ALERT_FRAMES + 5
-    for _ in range(hold):
-      ret = rig.step(600, 0, 1, speed_kph=7.0 * CV.MS_TO_KPH, track_state=0)
-    assert ret.steerFaultTemporary
-
-  def test_origin_is_the_speed_at_the_blocks_first_frame(self):
-    # Creeping when the block begins reads as a stop; rolling reads as a dropout.
-    for v0, expect in ((0.3, False), (2.0, True)):
-      rig = UndeliveredRig()
-      for _ in range(2):  # the parser applies a frame on the update after it arrives
-        rig.step(600, 0, 1, speed_kph=v0 * CV.MS_TO_KPH, track_state=0)
-      for _ in range(rig.params.STEER_UNDELIVERED_FRAMES + rig.params.STEER_UNDELIVERED_ALERT_FRAMES + 5):
-        ret = rig.step(600, 0, 1, speed_kph=7.0 * CV.MS_TO_KPH, track_state=0)
-      assert ret.steerFaultTemporary == expect, f"origin {v0} m/s"
 
 
 class TestTjaButtonEvents:
@@ -809,38 +739,36 @@ class TestTjaButtonEvents:
     assert [be.type for be in ret.buttonEvents] == [self.ButtonType.mainCruise]
 
 
-class TestFirstEngageHold:
-  """The EPS's first LKAS engagement after power-up raised LKAS_FAULT 250-300 ms after the first
-  nonzero request on routes 0000001a, 000001bb and 000001e8: standby (block and track), zero
-  delivery, 0.28-0.30 m/s. On the ten other first engagements from that state it delivered
-  nothing until the standby lifted above 1 m/s, so a zero request there withholds no assist.
-  carstate derives the hold; once the EPS has delivered once the same standby is left alone."""
+class TestStartupHold:
+  """The EPS's start-up check (firmware 0x4B734) watches for 0.24 s of exactly zero requests once the
+  car first moves and latches LKAS_FAULT on anything else (routes 0000001a, 000001bb, 000001e8). It
+  passes before the EPS can first leave standby, so carstate holds the request at zero until then."""
 
-  def crawl(self, rig, effective=0):
-    return rig.step(100, effective, 1, speed_kph=1., track_state=1)
-
-  def test_holds_through_the_first_standby_and_latches_on_delivery(self):
-    rig = UndeliveredRig()
-    self.crawl(rig)  # the parsers take a frame to fill
+  def test_holds_until_the_eps_first_applies_torque(self):
+    rig = SteerRateRig()
     for _ in range(30):
-      self.crawl(rig)
-      assert rig.CS.steer_first_engage_hold
-    self.crawl(rig, effective=8)
-    assert rig.CS.lkas_delivered
+      rig.step(0, 0, 1, speed_kph=1., track_state=1)
+      assert rig.CS.steer_startup_hold
+    rig.step(0, 0, 0, speed_kph=4.)
+    rig.step(0, 0, 0, speed_kph=4.)
+    assert not rig.CS.steer_startup_hold
+    # the same standby later in the drive is left alone
     for _ in range(30):
-      self.crawl(rig)
-      assert not rig.CS.steer_first_engage_hold  # route_118 t248, 12c t125: the same standby later in the drive
+      rig.step(100, 0, 1, speed_kph=0., track_state=1)
+      assert not rig.CS.steer_startup_hold
 
-  @pytest.mark.parametrize("release", [dict(speed_kph=3.7), dict(blocked=0), dict(track_state=0)])
-  def test_rolling_or_leaving_standby_releases(self, release):
-    rig = UndeliveredRig()
-    self.crawl(rig)
-    self.crawl(rig)
-    assert rig.CS.steer_first_engage_hold
-    kw = dict(speed_kph=1., track_state=1, blocked=1)
-    kw.update(release)
-    rig.step(100, 0, kw.pop('blocked'), **kw)
-    assert not rig.CS.steer_first_engage_hold
+  def test_nothing_received_is_not_an_engagement(self):
+    rig = SteerRateRig()
+    rig.frame += 1
+    feed(rig.CI, rig.frame)  # the parser's LKAS_BLOCK default, no 0x241 yet
+    assert rig.CS.steer_startup_hold
+
+  def test_an_eps_already_steering_needs_no_hold(self):
+    # a device restart inside an ignition cycle
+    rig = SteerRateRig()
+    rig.step(0, 0, 0)
+    rig.step(0, 0, 0)
+    assert not rig.CS.steer_startup_hold
 
 
 def test_intervention_bits_become_an_invalid_lkas_setting():
@@ -887,14 +815,14 @@ class TestPermanentFault:
 
   @pytest.mark.parametrize("blocked", [0, 1])
   def test_camera_glare_is_not_a_permanent_fault(self, blocked):
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     rig.step(0, 0, 0)
     ret = rig.step(0, 0, blocked, extra=self.camera(rig, 1))
     assert rig.CS.cam_lkas["ERR_BIT_1"] == 1
     assert not ret.steerFaultPermanent
 
   def test_eps_fault_is_permanent_before_the_camera_follows(self):
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     rig.step(0, 0, 0)
     assert rig.step(0, 0, 1, lkas_fault=1).steerFaultPermanent
     assert rig.step(0, 0, 1, lkas_fault=1, extra=self.camera(rig, 1)).steerFaultPermanent
@@ -919,7 +847,7 @@ class TestLkasRearm:
     assert rig.CS.lkas_arming
 
   def test_armed_through_the_block_and_back_when_it_lifts(self):
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     self.off_then_on(rig)
     for _ in range(LKAS_REARM_FRAMES + 7):
       ret = rig.step(600, 0, 1, track_state=1)
@@ -930,7 +858,7 @@ class TestLkasRearm:
 
   def test_the_gap_before_the_block_rises_does_not_end_it(self):
     # route 00000105: no block while the setting is off, set 0.02 s after the edge
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     self.off_then_on(rig)
     rig.step(0, 0, 0)
     rig.step(0, 0, 0)
@@ -940,28 +868,28 @@ class TestLkasRearm:
     assert rig.CS.lkas_arming
 
   def test_a_clear_block_past_the_window_ends_it_without_a_request(self):
-    # a straight road: requests under STEER_UNDELIVERED_MIN deliver nothing even when healthy
-    rig = UndeliveredRig()
+    # a straight road: small requests deliver nothing even when healthy
+    rig = SteerRateRig()
     self.off_then_on(rig)
     for _ in range(LKAS_REARM_FRAMES):
       rig.step(50, 0, 0)
     assert not rig.CS.lkas_arming
 
   def test_delivery_ends_it_early(self):
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     self.off_then_on(rig)
     rig.step(600, 200, 0)
     assert not rig.CS.lkas_arming
 
   def test_switched_off_again_hands_back_to_the_setting(self):
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     self.off_then_on(rig)
     assert self.setting(rig, self.SETTING_OFF).invalidLkasSetting
     assert not rig.CS.lkas_arming
 
   def test_the_las_switch_arms_it_too(self):
     # on a CX-5 2022 the LAS switch reads as LANE_LINES 0 (0x9e, routes 0000024d, 0000027c)
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     rig.frame += 1
     assert feed(rig.CI, rig.frame, rig.packer.make_can_msg("CAM_LANEINFO", 2, {"LANE_LINES": 0}))[0].invalidLkasSetting
     rig.frame += 1
@@ -969,7 +897,7 @@ class TestLkasRearm:
     assert rig.CS.lkas_arming
 
   def test_never_armed_without_the_setting_going_off(self):
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     assert not self.setting(rig, self.SETTING_ON).invalidLkasSetting
     for _ in range(20):
       rig.step(600, 0, 1, track_state=1)
@@ -978,7 +906,7 @@ class TestLkasRearm:
   def test_the_older_eps_does_not_soft_disable_over_the_rearm(self):
     # its steerFaultTemporary is LKAS_BLOCK at road speed: 3 s of it is a soft disable, and MADS
     # would lose the lateral it is handing back. Past the window a block is a fault again.
-    rig = UndeliveredRig()
+    rig = SteerRateRig()
     rig.CI = car_interface(alpha_long=False, candidate=CAR.MAZDA_CX5)
     rig.CS = rig.CI.CS
     for _ in range(3):  # its LKAS speed gate reads ENGINE_DATA; one lone frame did not register
