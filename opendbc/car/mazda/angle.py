@@ -4,8 +4,8 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 3
-(zoompilot-research eps_angle/spec22/protocol_m1.md, revision 2.2).
+In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 4
+(zoompilot-research eps_angle/spec23/protocol_m1.md, revision 2.3).
 
 openpilot sends a target steering angle in the existing LKAS frame 0x243 and a position loop inside the
 modified EPS turns it into torque. The EPS answers with 0x6B2 and 0x6B3, both every 3rd EPS tick (12 ms),
@@ -56,8 +56,8 @@ DEG_TO_CAN = 10
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-BUILD_ID = 0x04           # the only EPS build this code speaks to (revision 2.2), 0x6B3 page IDENT
-LAYOUT_VERSION = 3        # telemetry layout, every 0x6B3 byte 0 [7:4]
+BUILD_ID = 0x05           # the only EPS build this code speaks to (revision 2.3), 0x6B3 page IDENT
+LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
 
 
@@ -66,7 +66,7 @@ class Page(IntEnum):
   IDENT = 0               # BUILD_ID, CAL_ID
   LAW = 1                 # AUTH, LAW_LATCHED / LAW_GL, DRIVER
   LOOP = 2                # I_TERM, D_PRE
-  MOTOR = 3               # MOTOR (0xFFF850DE)
+  MOTOR = 3               # MOTOR (0xFFF850DE), SHAPER_CLAMP (layout 4)
   TBAR = 4                # TBAR (-0xFFF8500C)
   SPEED = 5               # SPEED_BAD, SUBST, SPD_TARGET, SPD_USED (layout 3)
 
@@ -104,7 +104,7 @@ class Cause(IntEnum):
   ANGLE_INVALID = 4       # REF_LATCHED 0: the EPS has no angle reference yet
   SPEED_INVALID = 5       # reason 11 / SPEED_BAD: the EPS does not trust its speed (not a fault)
   SPEED_UNKNOWN = 6       # no SPEED page this run yet
-  SPEED_MISMATCH = 7      # SPD_USED and ENGINE_DATA disagree beyond the spec's 3.5 km/h
+  SPEED_MISMATCH = 7      # SPD_USED and ENGINE_DATA disagree beyond the spec's speed allowance
   REF_PENDING = 8         # the reference check's estimate, or the measured angle's slew to it
   REF_CHECK = 9           # the reference check refused (offset over the gate, or THETA - 0x082 tripped)
   TARGET_CLAMP = 10       # the EPS clamped the target (TGT_CLAMP) on TGT_CLAMP_FRAMES 0x6B3 in a row
@@ -138,23 +138,36 @@ ENGAGE_GRACE_FRAMES = 10    # DRIVE frames the EPS gets to report STEERING (0x6B
 ENGAGE_GRACE_S = 0.1        # and at least this much host time, whatever the frame cadence
 MISMATCH_FRAMES = 10        # the gross THETA vs 0x082 check must fail this long (Honda's 100 ms)
 
-# ---- the EPS's speed (0x6B3 page SPEED, layout 3) ----
+# ---- the EPS's speed (0x6B3 page SPEED) ----
 # The EPS indexes its clamp, jump and rate rows with its own slewed speed (SPD_USED). The rows assume it reads
-# at most 3.5 km/h above the panda's (spec22 consts.CLAMP_SPEED_MARGIN_RAW, 7 x 0.5 km/h): beyond that its
-# clamp can bind on panda-legal targets (review F2, F3). DRIVE is withheld while |SPD_USED - ENGINE_DATA| is
-# above SPEED_MISMATCH_KPH, judged on each SPEED page (every 8th 0x6B3, 96 ms), and comes back once it is
-# within SPEED_MATCH_KPH. Either sign: reading low, the EPS's rows are looser than the panda's (which still
-# binds), but its speed is then not the one the spec's margins were made for.
-SPEED_MISMATCH_KPH = 3.5
-SPEED_MATCH_KPH = 2.5
+# at most CLAMP_SPEED_MARGIN_RAW x 0.5 km/h above the panda's: beyond that its clamp can bind on panda-legal
+# targets (review F2, F3). The value is the spec's (consts.CLAMP_SPEED_MARGIN_RAW, 4 since revision 2.3, erratum
+# E1: the EPS reads the same 0x202 field as the panda). It cannot drift: gen_golden_m1.py writes the spec's value
+# into golden_m1/telemetry_m1.json, its --check fails when that is stale, and test_mazda_angle.py requires this
+# constant to equal the golden's.
+# DRIVE is withheld while |SPD_USED - ENGINE_DATA| is above SPEED_MISMATCH_KPH (the allowance itself), judged on
+# each SPEED page (every 8th 0x6B3, 96 ms), and comes back once it is within SPEED_MATCH_KPH. In normal driving
+# the difference is the 0.5 km/h truncation plus host skew times acceleration (rev22_checks/rev23/speed_compare.py
+# on the owner's logs and on +-4 m/s^2 profiles). Either sign: reading low, the EPS's rows are looser than the
+# panda's (which still binds), but its speed is then not the one the spec's margins were made for.
+CLAMP_SPEED_MARGIN_RAW = 4
+SPEED_MARGIN_KPH = CLAMP_SPEED_MARGIN_RAW * 0.5
+SPEED_MISMATCH_KPH = SPEED_MARGIN_KPH
+SPEED_MATCH_KPH = SPEED_MARGIN_KPH - 1.
 SPEED_PAGE_MAX_AGE_S = 0.25     # two SPEED pages may be lost; older than that, the speed counts as unknown
-# The EPS's clamp row at SPD_USED (spec22 consts.gen_clamp_and_jump): the panda's lateral-accel angle at the
-# lowest speed the panda can then hold, SPD_USED - 3.5 km/h, plus 0.2 deg. The sender keeps its target inside
+# The EPS's clamp row at SPD_USED (spec consts.gen_clamp_and_jump): the panda's lateral-accel angle at the
+# lowest speed the panda can then hold, SPD_USED - SPEED_MARGIN_KPH, plus 0.2 deg. The sender keeps its target inside
 # that row without the + 0.2 and the panda's + 1 count, so it never pushes past the clamp; TGT_CLAMP set on
 # TGT_CLAMP_FRAMES 0x6B3 in a row anyway (this side's copy of the row is wrong, or the speed moved) drops to
 # STANDBY, and DRIVE waits TGT_CLAMP_HOLD_S before it comes back.
 TGT_CLAMP_FRAMES = 3
 TGT_CLAMP_HOLD_S = 1.
+# AUTH_CLIP (layout 4, every 0x6B3): the EPS's output saturated on its authority table A(v), below both d_max and
+# the stock limit. Telemetry only: DRIVE goes on, the EPS just steers less hard than asked. AUTH_CLIP_FRAMES
+# 0x6B3 in a row (about 0.5 s) make it persistent, which carstate reports (angle_auth_clipped) so a "steering
+# limited" alert can name the EPS's table as the reason; openpilot's own angle saturation check (THETA not
+# following the plan) is what raises the alert.
+AUTH_CLIP_FRAMES = 42
 
 # ---- openpilot's reference check: d = THETA - 0x082 (RefCheck) ----
 # Sources: zoompilot-research eps_angle/angle_tol/REPORT.md sections 4 and 5 (owner's car, 454 routes, 82.7 h
@@ -266,7 +279,7 @@ def _s12(x: int) -> int:
 
 
 def decode_fast(dat: bytes | bytearray) -> dict:
-  """0x6B2, layout 3 (protocol_m1.md 3.1; unchanged since layout 2)."""
+  """0x6B2, layout 4 (protocol_m1.md 3.1; unchanged since layout 2)."""
   theta = int.from_bytes(dat[0:2], "big", signed=True)
   ref = int.from_bytes(dat[2:4], "big", signed=True)
   rate = _s12((dat[4] << 4) | (dat[5] >> 4))
@@ -276,11 +289,11 @@ def decode_fast(dat: bytes | bytearray) -> dict:
 
 
 def decode_slow(dat: bytes | bytearray) -> dict:
-  """0x6B3, layout 3 (protocol_m1.md 3.2): the flags and the slot in every frame, then the page payload.
+  """0x6B3, layout 4 (protocol_m1.md 3.2): the flags and the slot in every frame, then the page payload.
   Raw units: slot and MOTOR native EPS sign, I_TERM / D_PRE output units, TBAR and DRIVER 0x082 sign."""
   page = dat[1] >> 5
   d = {"layout": dat[0] >> 4, "counter": dat[0] & 0xF, "page": page,
-       "tgt_clamp": bool(dat[1] & 0x10), "shaper_clamp": bool(dat[1] & 0x8), "stock_clip": bool(dat[1] & 0x4),
+       "tgt_clamp": bool(dat[1] & 0x10), "auth_clip": bool(dat[1] & 0x8), "stock_clip": bool(dat[1] & 0x4),
        "rl_active": bool(dat[1] & 0x2), "d_sat": bool(dat[1] & 0x1), "slot": int.from_bytes(dat[2:4], "big", signed=True)}
   if page == Page.IDENT:
     d.update(build=dat[4], cal_id=int.from_bytes(dat[5:7], "big"))
@@ -291,7 +304,7 @@ def decode_slow(dat: bytes | bytearray) -> dict:
     w = int.from_bytes(dat[4:7], "big")
     d.update(i_term=_s12(w >> 12), d_pre=_s12(w & 0xFFF))
   elif page == Page.MOTOR:
-    d.update(motor=int.from_bytes(dat[4:6], "big", signed=True))
+    d.update(motor=int.from_bytes(dat[4:6], "big", signed=True), shaper_clamp=bool(dat[6] & 0x1))
   elif page == Page.TBAR:
     d.update(tbar=int.from_bytes(dat[4:6], "big", signed=True))
   elif page == Page.SPEED:
@@ -302,7 +315,7 @@ def decode_slow(dat: bytes | bytearray) -> dict:
 
 
 def slow_frame_ok(slow: dict) -> bool:
-  """A 0x6B3 this code speaks (mazda.h mazda_angle_rx_unchecked): LAYOUT 3 on every frame, a page layout 3
+  """A 0x6B3 this code speaks (mazda.h mazda_angle_rx_unchecked): LAYOUT 4 on every frame, a page layout 4
   has, BUILD_ID on IDENT pages, and a run (counter 0) that starts on IDENT. Anything else is sticky."""
   if slow["layout"] != LAYOUT_VERSION or slow["page"] > max(Page):
     return False
@@ -440,6 +453,7 @@ class AngleFeedback:
     self.speed_new = False            # a SPEED page arrived since the last update
     self.speed_mismatch = False       # |SPD_USED - ENGINE_DATA| beyond SPEED_MISMATCH_KPH, with hysteresis
     self.tgt_clamp_frames = 0         # 0x6B3 in a row with TGT_CLAMP
+    self.auth_clip_frames = 0         # 0x6B3 in a row with AUTH_CLIP
 
   def add_frame(self, addr: int, dat: bytes, t_ns: int | None = None) -> None:
     t = self.now_ns if t_ns is None else t_ns
@@ -464,6 +478,7 @@ class AngleFeedback:
         self.speed = self.speed_ns = None
         self.speed_mismatch = False
         self.tgt_clamp_frames = 0
+        self.auth_clip_frames = 0
         # a new run may carry a reference latched while no telemetry was sent: estimate it again
         self.ref.reset(keep_trip=True)
         self.pairs.clear()
@@ -488,6 +503,7 @@ class AngleFeedback:
       self.slow = slow
       self.pages[slow["page"]] = slow
       self.tgt_clamp_frames = min(self.tgt_clamp_frames + 1, 255) if slow["tgt_clamp"] else 0
+      self.auth_clip_frames = min(self.auth_clip_frames + 1, 255) if slow["auth_clip"] else 0
       if not slow_frame_ok(slow):
         self.build_bad = True
       elif slow["page"] == Page.IDENT:
@@ -612,11 +628,16 @@ class AngleFeedback:
     return self.speed_known and not self.speed_invalid and not self.speed_mismatch
 
   @property
+  def auth_clipped(self) -> bool:
+    """AUTH_CLIP held for AUTH_CLIP_FRAMES 0x6B3: the EPS's authority table is limiting the steering (telemetry)."""
+    return self.auth_clip_frames >= AUTH_CLIP_FRAMES
+
+  @property
   def eps_clamp_deg(self) -> float | None:
     """The EPS's target clamp at its SPD_USED, without its + 0.2 deg (a lower bound of what it accepts)."""
     if self.speed is None:
       return None
-    floor_ms = max(self.speed["speed_used_kph"] - SPEED_MISMATCH_KPH, 0.) / 3.6
+    floor_ms = max(self.speed["speed_used_kph"] - SPEED_MARGIN_KPH, 0.) / 3.6
     return min(eps_clamp_vm(floor_ms), PANDA_MAX_ANGLE / DEG_TO_CAN)
 
   @property

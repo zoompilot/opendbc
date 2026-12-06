@@ -6,7 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 
 The angle EPS end to end: synthetic CAN through CarInterface.update and apply, every frame through
 the panda's safety model in the angle configuration, and a behavioural stand-in for the M1 EPS that
-answers on 0x6B2 / 0x6B3 as the spec says (protocol_m1.md revision 2.2, telemetry layout 3): it arms on
+answers on 0x6B2 / 0x6B3 as the spec says (protocol_m1.md revision 2.3, telemetry layout 4): it arms on
 STANDBY, steers on DRIVE once armed, reports ARMED, sends both frames every 3rd 4 ms EPS tick only in angle
 mode, starts every run (after stock frames or a call gap) with two counter-0 frames on the IDENT page,
 reports its speed on page SPEED (ENGINE_DATA's, plus a settable offset), and can be
@@ -50,7 +50,7 @@ RESTART_FRAMES = 2   # counter-0 frames per run (revision 2.2)
 
 
 class AngleEpsCar(SimCar):
-  """SimCar with a wheel angle on 0x082 and the M1 EPS's contract, telemetry layout 3, revision 2.2."""
+  """SimCar with a wheel angle on 0x082 and the M1 EPS's contract, telemetry layout 4, revision 2.3."""
 
   TICK_MS = 4
   DIVIDER = 3
@@ -83,6 +83,7 @@ class AngleEpsCar(SimCar):
     self.speed_offset_kph = 0.   # SPD_USED - ENGINE_DATA
     self.speed_bad = False
     self.tgt_clamp = False
+    self.auth_clip = False          # layout 4: the authority table A(v) limits the output
     self.engine_data_lost = False   # 0x202 stops (spec22 ERRATA E4): the EPS holds its last speed
     self.held_kph = None            # the EPS's speed from the last 0x202, while it is lost
     self.lost_frames = 0
@@ -122,7 +123,8 @@ class AngleEpsCar(SimCar):
       payload = list(w.to_bytes(3, "big"))
     else:
       payload = [0, 0, 0]
-    b = bytes([(angle.LAYOUT_VERSION << 4) | self.ctr, (page << 5) | (int(self.tgt_clamp) << 4), 0, 0, *payload])
+    b = bytes([(angle.LAYOUT_VERSION << 4) | self.ctr, (page << 5) | (int(self.tgt_clamp) << 4) | (int(self.auth_clip) << 3),
+               0, 0, *payload])
     msgs.append((angle.FB_SLOW_ADDR, b + bytes([angle.fb_checksum(angle.FB_SLOW_ADDR, b)]), 0))
     self.armed_sent, self.fault_sent, self.div = armed, self.fault, 0
     self.sent.append((tick, fast, closing))
@@ -244,7 +246,7 @@ def run(phases, v=20., sim=None):
                       "panda_lat": safety.get_controls_allowed(), "eps_runs": sim.runs, "eps_armed": sim.armed,
                       "sim_frame": sim.frame, "sas": cast(CarState, ci.CS).sas_deg,
                       "meas_offset": cast(CarState, ci.CS).angle_fb.meas_offset, "can_valid": cs.canValid,
-                      "lat": lat, "t_us": sim.frame * 10_000})
+                      "lat": lat, "t_us": sim.frame * 10_000, "auth_clipped": cast(CarState, ci.CS).angle_auth_clipped})
       sim.react(sends, allowed)
   return records
 
@@ -493,14 +495,27 @@ class TestAngleStack:
     assert all(r["ok"] for r in recs if r["mode"] == angle.MODE_DRIVE)
 
 
+def test_auth_clip_is_reported_not_acted_on():
+  # AUTH_CLIP held: carstate reports it after about 0.5 s, DRIVE goes on
+  def clip(sim, i):
+    sim.auth_clip = True
+  recs = run([("engage", 300, True, lambda i: 2., None), ("clip", 100, True, lambda i: 2., clip)])
+  clipped = phase(recs, "clip")
+  assert all(r["mode"] == angle.MODE_DRIVE and r["ok"] for r in clipped)
+  first = next(r["i"] for r in clipped if r["auth_clipped"])
+  assert 40 <= first <= 60 and all(r["auth_clipped"] for r in clipped[first:])
+  assert not any(r["auth_clipped"] for r in phase(recs, "engage"))
+
+
 def test_engine_data_mismatch_blocks_drive():
-  # carstate hands ENGINE_DATA to the comparison: an EPS reading 5 km/h above it never gets DRIVE
+  # carstate hands ENGINE_DATA to the comparison: an EPS reading 2.5 km/h above it (one count beyond the spec's
+  # allowance) never gets DRIVE; 1.5 km/h above is fine
   sim = AngleEpsCar()
-  sim.speed_offset_kph = 5.
+  sim.speed_offset_kph = angle.SPEED_MISMATCH_KPH + .5
   recs = run([("engaged", 300, True, lambda i: 2., None)], sim=sim)
   assert not any(r["mode"] == angle.MODE_DRIVE for r in recs)
   sim = AngleEpsCar()
-  sim.speed_offset_kph = 3.
+  sim.speed_offset_kph = angle.SPEED_MISMATCH_KPH - .5
   recs = run([("engaged", 300, True, lambda i: 2., None)], sim=sim)
   assert any(r["mode"] == angle.MODE_DRIVE for r in recs)
 

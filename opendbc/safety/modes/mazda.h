@@ -54,11 +54,17 @@
 // frames lost to a busy RX FIFO or host jitter never trip it, and it is inside the 60 ms the panda's own speed
 // window (six samples) already spans.
 #define MAZDA_ANGLE_SPEED_MAX_AGE 50000U  // us
-// Telemetry layout 3: 0x6B3 LAYOUT on every frame, BUILD on page IDENT
-#define MAZDA_ANGLE_BUILD        0x04U
-#define MAZDA_ANGLE_LAYOUT       0x3U
+// When openpilot stops steering, the camera's next 0x243 (forwarded) puts the EPS in stock mode. Until it comes, the
+// EPS keeps steering toward the last accepted target for up to its 100 ms STALE window (review F5). So for at most
+// MAZDA_ANGLE_RELEASE_MAX after openpilot's last frame while steering, and only until the first camera 0x243 is
+// forwarded, openpilot's STANDBY at the wheel (the inactive frame other brands may always send) still reaches the
+// EPS: it steers nothing and ends the angle loop at once. DRIVE stays refused, and 0x440 stays the camera's.
+#define MAZDA_ANGLE_RELEASE_MAX 100000U  // us
+// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD on page IDENT
+#define MAZDA_ANGLE_BUILD        0x05U
+#define MAZDA_ANGLE_LAYOUT       0x4U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
-#define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 3
+#define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 4
 #define MAZDA_ANGLE_RATE_MAX     25      // 0.1 deg per frame: 250 deg/s at 100 Hz, on top of the vehicle model
 // Both counters: 0 on the first frame of a run, then 1..15 with next(c) = c % 15 + 1. A 0x6B2 counts
 // as fresh only as the second frame of an unbroken sequence or later; counter 0 counts as the first.
@@ -143,6 +149,8 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
   if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_CAM) && !mazda_openpilot_controlling()) {
     safety.mazda_angle_tx_ctr = msg->data[0] >> 4;
     safety.mazda_angle_tx_ctr_seen = true;
+    // the camera owns 0x243 again: openpilot's release window closes
+    safety.mazda_angle_release_open = false;
   }
   if (safety_setup.mazda_angle && (msg->bus == (unsigned char)MAZDA_MAIN) && (GET_LEN(msg) == 8U) &&
       mazda_angle_fb_checksum_valid(msg)) {
@@ -181,7 +189,7 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       const uint8_t counter = msg->data[0] & 0xFU;
       const uint8_t page = msg->data[1] >> 5;
       const bool ident = (page == MAZDA_ANGLE_PAGE_IDENT);
-      // LAYOUT on every frame, a page layout 3 has, the build on IDENT, and a run that starts on IDENT
+      // LAYOUT on every frame, a page layout 4 has, the build on IDENT, and a run that starts on IDENT
       bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);
       if (ident) {
         status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);
@@ -413,6 +421,8 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   };
 
   bool tx = true;
+  // openpilot's STANDBY may follow its last frame while steering until the camera's first 0x243 (F5)
+  bool angle_release = false;
   // Check if msg is sent on the main BUS
   // steer cmd checks
   if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {
@@ -438,6 +448,13 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
     // send one, whichever of openpilot or the camera sent the previous
     const uint8_t ctr = msg->data[0] >> 4;
     const bool ctr_violation = safety.mazda_angle_tx_ctr_seen && (ctr == safety.mazda_angle_tx_ctr);
+    if (mazda_openpilot_controlling()) {
+      safety.mazda_angle_release_ts = safety_ts;
+      safety.mazda_angle_release_open = true;
+    } else {
+      angle_release = !drive && safety.mazda_angle_release_open &&
+                      (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_release_ts) <= MAZDA_ANGLE_RELEASE_MAX);
+    }
     if (!frame_valid || rate_violation || vm_violation || cap_violation || gate_violation || ctr_violation) {
       tx = false;
       // panda measures the next step from the wheel, the EPS from its last accepted target: after a block the
@@ -464,7 +481,8 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   }
 
   // Run after steering checks, which reset rate-limit state while disengaged.
-  if ((msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN) || msg_matches(msg, MAZDA_LKAS_HUD, MAZDA_MAIN)) && !mazda_openpilot_controlling()) {
+  if ((msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN) || msg_matches(msg, MAZDA_LKAS_HUD, MAZDA_MAIN)) && !mazda_openpilot_controlling() &&
+      !(angle_release && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN))) {
     tx = false;
   }
 

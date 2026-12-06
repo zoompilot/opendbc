@@ -385,6 +385,8 @@ typedef struct {
   bool mazda_angle_build_bad;         // a good 0x6B3 this mode does not speak: no DRIVE until the mode is set again
   uint8_t mazda_angle_tx_ctr;         // counter of the last 0x243 that reached the EPS (openpilot's or the forwarded camera's)
   bool mazda_angle_tx_ctr_seen;
+  uint32_t mazda_angle_release_ts;    // openpilot's last 0x243 while it was steering (release window, F5)
+  bool mazda_angle_release_open;      // no camera 0x243 forwarded since then
 } SafetyState;
 
 typedef struct {

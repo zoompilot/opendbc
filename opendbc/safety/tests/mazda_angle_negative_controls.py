@@ -5,7 +5,7 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 3, spec revision 2.2): each
+Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 4, spec revision 2.3): each
 mutant below is a deliberate, plausible bug in the angle path, built from a temp copy (the worktree is
 never edited). The safety library is rebuilt from a patched copy of
 opendbc/safety in a temp dir and the Mazda safety tests run against it; every mutant must make at
@@ -76,13 +76,13 @@ MUTANTS = [
    "bool status_ok = ((layout == MAZDA_ANGLE_LAYOUT) || true) && (page <= MAZDA_ANGLE_PAGE_LAST);"),
   ("layout_only_on_ident", M, "bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);",
    "bool status_ok = ((layout == MAZDA_ANGLE_LAYOUT) || !ident) && (page <= MAZDA_ANGLE_PAGE_LAST);"),
-  ("layout_value_2", M, "#define MAZDA_ANGLE_LAYOUT       0x3U", "#define MAZDA_ANGLE_LAYOUT       0x2U"),
+  ("layout_value_3", M, "#define MAZDA_ANGLE_LAYOUT       0x4U", "#define MAZDA_ANGLE_LAYOUT       0x3U"),
   ("page_last_4", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    4U"),
   ("page_last_6", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    6U"),
   ("page_range_ignored", M, "(page <= MAZDA_ANGLE_PAGE_LAST);", "((page <= MAZDA_ANGLE_PAGE_LAST) || true);"),
   ("build_ignored_on_ident", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);",
    "status_ok = status_ok && ((msg->data[4] == MAZDA_ANGLE_BUILD) || true);"),
-  ("build_value_rev21", M, "#define MAZDA_ANGLE_BUILD        0x04U", "#define MAZDA_ANGLE_BUILD        0x03U"),
+  ("build_value_rev22", M, "#define MAZDA_ANGLE_BUILD        0x05U", "#define MAZDA_ANGLE_BUILD        0x04U"),
   ("build_checked_on_every_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
    "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && (msg->data[4] == MAZDA_ANGLE_BUILD);"),
   ("run_may_start_on_any_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
@@ -97,6 +97,17 @@ MUTANTS = [
    "return fb_fresh && meas_fresh && speed_fresh;"),
   ("gate_build_not_sticky", M, "return fb_fresh && meas_fresh && speed_fresh && safety.mazda_angle_build_ok && !safety.mazda_angle_build_bad;",
    "return fb_fresh && meas_fresh && speed_fresh && safety.mazda_angle_build_ok;"),
+  # review F5: the release window after openpilot stops steering
+  ("release_unbounded", M, "(safety_get_ts_elapsed(safety_ts, safety.mazda_angle_release_ts) <= MAZDA_ANGLE_RELEASE_MAX)",
+   "true"),
+  ("release_200ms", M, "#define MAZDA_ANGLE_RELEASE_MAX 100000U", "#define MAZDA_ANGLE_RELEASE_MAX 200000U"),
+  ("release_ignores_camera", M, "    safety.mazda_angle_release_open = false;\n", ""),
+  # (dropping "!drive" or the 0x243 match from the release condition is equivalent: DRIVE without controls is
+  # already a controls_violation in steer_angle_cmd_checks_vm, and angle_release is only set for 0x243)
+  ("release_without_steering", M, "      angle_release = !drive && safety.mazda_angle_release_open &&",
+   "      angle_release = !drive &&"),
+  ("release_always_open", M, "    if (mazda_openpilot_controlling()) {\n      safety.mazda_angle_release_ts = safety_ts;",
+   "    if (true) {\n      safety.mazda_angle_release_ts = safety_ts;"),
   # spec22 ERRATA E4: 0x202 is the EPS's speed too
   ("speed_age_missing", M, "return fb_fresh && meas_fresh && speed_fresh &&", "return fb_fresh && meas_fresh && (speed_fresh || true) &&"),
   ("speed_age_doubled", M, "#define MAZDA_ANGLE_SPEED_MAX_AGE 50000U", "#define MAZDA_ANGLE_SPEED_MAX_AGE 100000U"),

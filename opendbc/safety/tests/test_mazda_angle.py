@@ -9,9 +9,9 @@ mazda.h with MAZDA_PARAM_ANGLE: the angle EPS (wire protocol M1, opendbc car/maz
 
 0x243 carries M1 angle frames only. STANDBY must carry the wheel angle; DRIVE is checked against the
 CX-5 2022 vehicle model at speed - 1 m/s (3.6 m/s^2, 3.6 m/s^3), 250 deg/s, the EPS's 470 deg cap, and is
-gated on telemetry layout 3: the latest fresh 0x6B2 (the second of an unbroken counter sequence or later;
+gated on telemetry layout 4: the latest fresh 0x6B2 (the second of an unbroken counter sequence or later;
 counter 0 starts one, next(c) = c % 15 + 1) at most 36 ms old, showing ARMED, REF_LATCHED and no FAULT, and
-no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with BUILD 0x04 and no 0x6B3
+no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with BUILD 0x05 and no 0x6B3
 this mode does not speak (sticky); and a fresh 0x082. No 0x243 repeats the counter of the last one on the bus.
 0x6B2 / 0x6B3 are not rx checks: their absence keeps DRIVE out and nothing else.
 """
@@ -23,6 +23,7 @@ import numpy as np
 
 from opendbc.car.lateral import get_max_angle_vm
 from opendbc.car.mazda import angle
+from opendbc.car.mazda import angle as m1   # for the overrides whose parameter the common class names "angle"
 from opendbc.car.mazda.tests import gen_golden_m1
 from opendbc.car.mazda.tests.panda_angle_limits import panda_angle_limits
 from opendbc.car.mazda.values import MazdaSafetyFlags
@@ -70,7 +71,7 @@ def fast_bytes(counter, ref_latched=True, fault=False, reason=1, armed=True):
 
 
 def slow_bytes(counter=0, page=angle.Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION, payload=None):
-  """A layout 3 0x6B3; payload is bytes 4-6, by default the IDENT page's build and a CAL_ID."""
+  """A layout 4 0x6B3; payload is bytes 4-6, by default the IDENT page's build and a CAL_ID."""
   if payload is None:
     payload = [build, 0x15, 0x0D] if page == angle.Page.IDENT else [0, 0, 0]
   return fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF), (page << 5) & 0xFF, 0, 0, *payload])
@@ -143,8 +144,8 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     for _ in range(3):
       self._fast()
 
-  def _angle_meas_msg(self, angle_deg: float):
-    self.last_meas = int(round(angle_deg * self.DEG_TO_CAN))
+  def _angle_meas_msg(self, angle: float):
+    self.last_meas = int(round(angle * self.DEG_TO_CAN))
     self.steer_ctr = (self.steer_ctr + 1) & 0xF
     return libsafety_py.make_CANPacket(0x082, 0, steer_bytes(self.last_meas, self.steer_ctr))
 
@@ -152,7 +153,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.timer += us
     self.safety.set_timer(self.timer)
 
-  def _angle_cmd_msg(self, angle_deg: float, enabled: bool, increment_timer: bool = True):
+  def _angle_cmd_msg(self, angle: float, enabled: bool, increment_timer: bool = True):
     if increment_timer:
       self._advance()
     if self.auto_fb:
@@ -161,8 +162,8 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self._rx(self._angle_meas_msg(self.last_meas / self.DEG_TO_CAN))
       self._rx(self._speed_msg(self.last_speed if self.last_speed is not None else 0.))
     self.cmd_ctr += 1
-    mode = angle.MODE_DRIVE if enabled else angle.MODE_STANDBY
-    target = int(np.clip(round(angle_deg * self.DEG_TO_CAN), angle.TARGET_MIN, angle.TARGET_MAX))
+    mode = m1.MODE_DRIVE if enabled else m1.MODE_STANDBY
+    target = int(np.clip(round(angle * self.DEG_TO_CAN), m1.TARGET_MIN, m1.TARGET_MAX))
     return libsafety_py.make_CANPacket(0x243, 0, angle_frame(self.cmd_ctr, mode, target))
 
   def _frame(self, dat):
@@ -203,7 +204,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
 
   def test_angle_cmd_when_disabled(self):
     # the common test, except that not controlling, the camera owns 0x243 (test_not_controlling_sends_nothing):
-    # STANDBY at the wheel is refused then too
+    # STANDBY at the wheel is refused then too, past the 100 ms release window (test_release_*)
     for controls_allowed in (True, False):
       self.safety.set_controls_allowed(controls_allowed)
       for steer_control_enabled in (True, False):
@@ -311,13 +312,78 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.assertFalse(self._drive(123))
 
   def test_not_controlling_sends_nothing(self):
-    # the camera owns 0x243 while openpilot is not steering, in either mode
+    # the camera owns 0x243 while openpilot is not steering, in either mode (no release window: openpilot never
+    # steered here)
     self._reset_angle_measurement(0)
     self.safety.set_controls_allowed(False)
     self.safety.set_controls_allowed_lateral(False)
     self.assertFalse(self._standby(0))
     self.assertFalse(self._drive(0))
     self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x243))
+
+  # ---- the release window (review F5) ----
+  def _steer_then_drop(self, wheel=0.):
+    self._reset_speed_measurement(20)
+    self._reset_angle_measurement(wheel)
+    self.safety.set_controls_allowed(True)
+    self.safety.set_desired_angle_last(round(wheel * self.DEG_TO_CAN))
+    self.assertTrue(self._drive(round(wheel * self.DEG_TO_CAN)))
+    self.safety.set_controls_allowed(False)
+    self.safety.set_controls_allowed_lateral(False)
+
+  def test_release_standby_after_steering(self):
+    # openpilot's STANDBY at the wheel still reaches the EPS after it stopped steering, for 100 ms after its last
+    # frame while steering (MAZDA_ANGLE_RELEASE_MAX); DRIVE, STANDBY off the wheel and 0x440 never do
+    for wheel in (0., -12.3, 25.6):
+      self._steer_then_drop(wheel)
+      w = round(wheel * self.DEG_TO_CAN)
+      self.assertFalse(self._drive(w))
+      self.assertFalse(self._standby(w + 2))
+      self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x440, 0, bytes(8))))
+      n = 0
+      while self._standby(w):
+        n += 1
+        self.assertLess(n, 20)
+      # 10 ms a frame: the last DRIVE at 0, the refused DRIVE at 10 and STANDBY off the wheel at 20 ms, then
+      # STANDBY at 30 to 100 ms
+      self.assertEqual(n, 8)
+
+  def test_release_window_boundary(self):
+    for dt, ok in ((10000, True), (100000, True), (100001, False), (1000000, False)):
+      self._steer_then_drop()
+      self._advance(dt)
+      self.assertEqual(ok, self._standby(0, increment_timer=False), dt)
+
+  def test_release_ends_on_the_camera(self):
+    # the first camera 0x243 forwarded after the drop gives 0x243 back to the camera
+    self._steer_then_drop()
+    self.assertTrue(self._standby(0))
+    self._rx_raw(0x243, angle_frame(9, 0, 0, req=0x800, marker=8), bus=2)
+    self.assertEqual(0, self.safety.safety_fwd_hook(2, 0x243))
+    self.assertFalse(self._standby(0))
+    self.assertFalse(self._standby(0))
+
+  def test_release_keeps_the_counter_rule(self):
+    self._steer_then_drop()
+    last = self.safety.safety_a.state.mazda_angle_tx_ctr
+    self.assertFalse(self._tx(self._frame(angle_frame(last, angle.MODE_STANDBY, 0))))
+    self.assertTrue(self._tx(self._frame(angle_frame(angle.next_counter(last), angle.MODE_STANDBY, 0))))
+
+  def test_no_release_without_steering(self):
+    # a window opens only on a frame openpilot sent while steering: from a fresh mode, never
+    self._reset_angle_measurement(0)
+    self.safety.set_controls_allowed(False)
+    self.safety.set_controls_allowed_lateral(False)
+    for _ in range(5):
+      self.assertFalse(self._standby(0))
+    # nor again after the window ran out, until openpilot steers again
+    self._steer_then_drop()
+    self._advance(200000)
+    self.assertFalse(self._standby(0))
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._standby(0))
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._standby(0))
 
   # ---- the DRIVE gate ----
   def _gate_case(self, setup, speed_fresh=True):
@@ -349,7 +415,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     # counter 1 first does not continue a counter nobody saw
     self.assertFalse(self._gate_case(lambda: (self._slow(), self._fast_ctr(1), self._fast_ctr(2))))
 
-  # ---- counters (layout 3): 0 starts a run, then 1..15, next(c) = c % 15 + 1 ----
+  # ---- counters (layouts 3 and 4): 0 starts a run, then 1..15, next(c) = c % 15 + 1 ----
   def test_gate_restart_frame_alone_is_not_fresh(self):
     # counter 0 is the first frame of a sequence: alone it never allows DRIVE (stricter than the spec's
     # "latest continuous or counter 0"), the next continuous frame does
@@ -511,7 +577,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     for reason in range(16):
       self.assertTrue(self._gate_case(lambda r=reason: (self._slow(), [self._fast(reason=r) for _ in range(3)])))
 
-  # ---- 0x6B3: LAYOUT 3 on every frame, BUILD on IDENT, a run starts on IDENT, sticky ----
+  # ---- 0x6B3: LAYOUT 4 on every frame, BUILD on IDENT, a run starts on IDENT, sticky ----
   def test_gate_no_ident(self):
     self.assertFalse(self._gate_case(lambda: [self._fast() for _ in range(3)]))
     # pages without IDENT carry no build
@@ -519,7 +585,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._gate_case(lambda p=page: (self._fast(), self._slow(page=p), self._fast(), self._fast())), page)
 
   def test_gate_wrong_build_on_ident(self):
-    for build in (0x00, 0x01, 0x02, 0x03, 0x05, 0xFF):
+    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0xFF):  # 0x04: revision 2.2
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), build)
       # sticky: a right build after a wrong one does not clear it, nor a wrong one after a right one
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), self._slow(), [self._fast() for _ in range(3)])), build)
@@ -531,7 +597,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertTrue(self._gate_case(lambda p=page: (self._arm(), self._slow(page=p, payload=[0x01, 0xFF, 0x80]), self._fast())), page)
 
   def test_gate_wrong_layout(self):
-    for layout in (0, 1, 2, 4, 15):
+    for layout in (0, 1, 2, 3, 5, 15):  # 3: revision 2.2
       for page in (angle.Page.IDENT, angle.Page.LOOP):
         def wrong(layout=layout, page=page):
           self._arm()
@@ -975,6 +1041,7 @@ class TestSpecRow(unittest.TestCase):
   def setUpClass(cls):
     import importlib.util
     spec = importlib.util.spec_from_file_location("eps_angle_consts", os.path.join(SPEC, "consts.py"))
+    assert spec is not None and spec.loader is not None
     cls.C = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(cls.C)
 

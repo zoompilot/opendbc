@@ -8,8 +8,8 @@ The angle EPS (wire protocol M1), car side: the frame builder against the spec's
 telemetry decode against the spec's own decode, detection, the feedback interlock, openpilot's reference
 check and the sender.
 
-golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec22/tests/golden/frames_m1.json and
-logged_243.json (SHA256 below), and telemetry_m1.json (layout 3, spec revision 2.2): the 0x6B2 / 0x6B3
+golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec23/tests/golden/frames_m1.json and
+logged_243.json (SHA256 below), and telemetry_m1.json (layout 4, spec revision 2.3): the 0x6B2 / 0x6B3
 streams of the spec's tick vectors as they reach the bus (closing frames included, frames can_transmit
 refused left out) and the spec's own decode of every frame. All three come from gen_golden_m1.py; never edit
 them by hand.
@@ -57,12 +57,13 @@ def fast(counter, reason=Reason.NO_REQUEST, ref_latched=True, fault=False, theta
   return _fb_frame(angle.FB_FAST_ADDR, [theta >> 8, theta & 0xFF, 0, 0, 0, flags, (int(reason) << 4) | (counter & 0xF)])
 
 
-def slow(counter=0, page=Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION, payload=None, tgt_clamp=False):
-  """A layout 3 0x6B3. payload: bytes 4-6, default the IDENT page's BUILD and a CAL_ID (zeros on other pages)."""
+def slow(counter=0, page=Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION, payload=None, tgt_clamp=False,
+         auth_clip=False):
+  """A layout 4 0x6B3. payload: bytes 4-6, default the IDENT page's BUILD and a CAL_ID (zeros on other pages)."""
   if payload is None:
     payload = [build, 0x15, 0x0D] if page == Page.IDENT else [0, 0, 0]
-  return _fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF), ((page << 5) | (int(tgt_clamp) << 4)) & 0xFF, 0, 0,
-                                        *payload])
+  return _fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF),
+                                        ((page << 5) | (int(tgt_clamp) << 4) | (int(auth_clip) << 3)) & 0xFF, 0, 0, *payload])
 
 
 def speed_payload(used_kph=0., target_kph=None, bad=False, subst=False):
@@ -171,11 +172,18 @@ SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 
 
 class TestTelemetry:
-  def test_golden_is_layout_3(self):
+  def test_golden_is_layout_4(self):
     data, frames = _telemetry()
-    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (3, 0x04)
+    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x05)
     assert len(frames) > 1000
-    assert len(data["streams"]) == len(data["sources_sha256"]) == 21
+    assert len(data["streams"]) == len(data["sources_sha256"]) == 25
+
+  def test_speed_margin_is_the_specs(self):
+    # the speed allowance the EPS rows were made with (spec consts.CLAMP_SPEED_MARGIN_RAW), carried by the golden:
+    # gen_golden_m1.py --check catches a spec change, this catches angle.py not following it
+    data, _ = _telemetry()
+    assert angle.CLAMP_SPEED_MARGIN_RAW == data["clamp_speed_margin_raw"] == 4
+    assert angle.SPEED_MARGIN_KPH == angle.SPEED_MISMATCH_KPH == data["clamp_speed_margin_raw"] * 0.5
     # revision 2.1: tx_refused holds only what reached the bus, the refused frames are listed apart
     refused = {tick: set(addrs) for tick, addrs in data["tx_refused"]["tx_refused"]}
     assert list(data["tx_refused"]) == ["tx_refused"] and len(refused) == 11
@@ -208,12 +216,12 @@ class TestTelemetry:
       else:
         o = angle.decode_slow(d)
         assert (o["layout"], o["counter"], o["page"], o["slot"]) == (e["layout"], e["ctr"], e["page"], e["slot"])
-        for k in ("tgt_clamp", "shaper_clamp", "stock_clip", "rl_active", "d_sat"):
+        for k in ("tgt_clamp", "auth_clip", "stock_clip", "rl_active", "d_sat"):
           assert o[k] == bool(e[k]), k
         page = {Page.IDENT: (("build", "build"), ("cal_id", "cal_id")),
                 Page.LAW: (("authority", "auth"), ("law_latched", "law_latched"), ("law_gain", "gl"), ("driver", "driver_counts")),
                 Page.LOOP: (("i_term", "i_units"), ("d_pre", "d_pre")),
-                Page.MOTOR: (("motor", "motor_cmd"),),
+                Page.MOTOR: (("motor", "motor_cmd"), ("shaper_clamp", "shaper_clamp")),
                 Page.TBAR: (("tbar", "tbar"),),
                 Page.SPEED: (("speed_bad", "speed_bad"), ("speed_subst", "speed_subst"))}[o["page"]]
         for mine, theirs in page:
@@ -241,8 +249,8 @@ class TestTelemetry:
       else:
         o, v = angle.decode_slow(d), parser.vl["EPS_ANGLE_STATUS"]
         assert (v["LAYOUT"], v["COUNTER"], v["PAGE"], v["SLOT"], v["CHECKSUM"]) == (o["layout"], o["counter"], o["page"], o["slot"], d[7])
-        assert (v["TGT_CLAMP"], v["SHAPER_CLAMP"], v["STOCK_CLIP"], v["RL_ACTIVE"], v["D_SAT"]) == \
-               (o["tgt_clamp"], o["shaper_clamp"], o["stock_clip"], o["rl_active"], o["d_sat"])
+        assert (v["TGT_CLAMP"], v["AUTH_CLIP"], v["STOCK_CLIP"], v["RL_ACTIVE"], v["D_SAT"]) == \
+               (o["tgt_clamp"], o["auth_clip"], o["stock_clip"], o["rl_active"], o["d_sat"])
         # the parser decodes every multiplexed signal of every frame: only the frame's own page means anything
         page = {Page.IDENT: {"BUILD": "build", "CAL_ID": "cal_id"},
                 Page.LAW: {"AUTH": "authority", "LAW_LATCHED": "law_latched", "LAW_GL": "law_gain", "DRIVER": "driver"},
@@ -378,7 +386,7 @@ def sas_frame(angle_deg, ctr):
   return bytes(d)
 
 
-# the 0x6B3 page cycle of layout 3 (protocol_m1.md 3.2)
+# the 0x6B3 page cycle of layouts 3 and 4 (protocol_m1.md 3.2)
 PAGE_CYCLE = (Page.LOOP, Page.MOTOR, Page.TBAR, Page.LAW, Page.LOOP, Page.MOTOR, Page.SPEED, Page.IDENT)
 SPEED_EVERY = 8   # carState frames between the automatic SPEED pages (the EPS sends one every 96 ms)
 
@@ -544,10 +552,11 @@ class TestFeedback:
     assert not fb.ready
 
   def test_build_and_layout(self):
-    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x05), slow(4, build=0x00),  # wrong build on IDENT
-           slow(4, Page.LAW, layout=1), slow(4, layout=2), slow(4, Page.SPEED, layout=2), slow(4, layout=0),  # wrong layout
+    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x06), slow(4, build=0x00),  # wrong build
+           slow(4, Page.LAW, layout=1), slow(4, layout=2), slow(4, Page.SPEED, layout=3), slow(4, layout=3), slow(4, layout=5),
+           slow(4, layout=0),  # wrong layout (3 is revision 2.2's)
            slow(0, Page.LOOP), slow(0, Page.LAW), slow(0, Page.SPEED),  # a run that does not start on IDENT
-           slow(4, 6), slow(4, 7),  # pages layout 3 does not have
+           slow(4, 6), slow(4, 7),  # pages layout 4 does not have
            _fb_frame(angle.FB_SLOW_ADDR, [0x10, 0x01, 0x7F, 0, 0, 0, 0])]  # a layout 1 frame
     for frame in bad:
       fb = _ready_fb()
@@ -914,7 +923,7 @@ class TestJitter:
         if t_eps <= t_sas:
           if stop_at is None or t_eps < stop_at * 1000.:
             reason = Reason.STEERING if drive else Reason.NO_REQUEST
-            # both frames, the run's two counter-0 frames on IDENT, then the layout 3 page cycle
+            # both frames, the run's two counter-0 frames on IDENT, then the layout 4 page cycle
             page = Page.IDENT if zeros else PAGE_CYCLE[n % len(PAGE_CYCLE)]
             payload = speed_payload(72.) if page == Page.SPEED else None
             frames.append((angle.FB_SLOW_ADDR, slow(eps_ctr, page, payload=payload)))
@@ -1326,13 +1335,15 @@ class TestSpeed22:
                  (angle.FB_FAST_ADDR, fast(fb._test_c))], speed=ours)
       return fb.ready
 
-    assert page(60. + sign * 3.5)                      # the spec's allowance, 7 counts: still fine
-    assert not page(60. + sign * 4.)                   # beyond it
+    m, c = angle.SPEED_MISMATCH_KPH, angle.SPEED_MATCH_KPH
+    assert (m, c) == (2., 1.)
+    assert page(60. + sign * m)                        # the spec's allowance, 4 counts: still fine
+    assert not page(60. + sign * (m + .5))             # one count beyond it
     assert fb.cause == angle.Cause.SPEED_MISMATCH and not fb.permanent_fault
-    assert not page(60. + sign * 3.)                   # held until well inside
-    assert not page(60. + sign * 3.)
-    assert page(60. + sign * 2.5)
-    assert page(60. + sign * 3.5)
+    assert not page(60. + sign * (c + .5))             # held until well inside
+    assert not page(60. + sign * (c + .5))
+    assert page(60. + sign * c)
+    assert page(60. + sign * m)
 
   def test_engine_data_speed_reaches_the_comparison(self):
     # carstate gives ENGINE_DATA (the panda's source) in km/h: a 0x6B3 alone, compared on the next update
@@ -1481,6 +1492,52 @@ class TestGrid22:
       _, t = r.step(desired=100., v=v, reason=Reason.STEERING)
       assert abs(t - prev) <= 25 and r.s.apply_angle_last == t / angle.DEG_TO_CAN
       prev = t
+
+
+class TestAuthClip23:
+  """AUTH_CLIP (layout 4): telemetry only. Persistent for AUTH_CLIP_FRAMES 0x6B3 in a row, it is reported, and DRIVE
+  goes on."""
+
+  @staticmethod
+  def _clip(r, clip):
+    # on the SPEED page, so the speed stays fresh while every 0x6B3 is given here
+    c = r.ctr
+    _feed(r.fb, [(angle.FB_SLOW_ADDR, slow(c, Page.SPEED, payload=speed_payload(72.), auth_clip=clip)),
+                 (angle.FB_FAST_ADDR, fast(c, Reason.STEERING))], speed=72.)
+    r.ctr = angle.next_counter(c)
+    return r.s.update(True, 0., 0., 20., r.fb, False)[0]
+
+  def test_persistent_only(self):
+    r = TestSender()._engaged()
+    for _ in range(angle.ENGAGE_GRACE_FRAMES + 1):
+      r.step(reason=Reason.STEERING)
+    for i in range(angle.AUTH_CLIP_FRAMES - 1):
+      assert self._clip(r, True) == angle.MODE_DRIVE
+      assert not r.fb.auth_clipped, i
+    assert self._clip(r, True) == angle.MODE_DRIVE and r.fb.auth_clipped
+    assert r.s.cause == angle.Cause.NONE   # not a reason to leave DRIVE
+    # one frame without it starts the count over
+    assert self._clip(r, False) == angle.MODE_DRIVE and not r.fb.auth_clipped
+    assert self._clip(r, True) == angle.MODE_DRIVE and not r.fb.auth_clipped
+
+  def test_every_page_and_restart(self):
+    fb = _ready_fb()
+    pages = [Page.LOOP, Page.MOTOR, Page.TBAR, Page.LAW]
+    c = 2
+    for i in range(angle.AUTH_CLIP_FRAMES):
+      c = angle.next_counter(c)
+      _feed(fb, [(angle.FB_SLOW_ADDR, slow(c, pages[i % 4], auth_clip=True)), (angle.FB_FAST_ADDR, fast(c))])
+    assert fb.auth_clipped
+    # the EPS sends 0x6B2 then 0x6B3 on a tick: a new run counts from its own first 0x6B3
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0)), (angle.FB_SLOW_ADDR, slow(0, auth_clip=True))])
+    assert not fb.auth_clipped and fb.auth_clip_frames == 1
+
+  def test_shaper_clamp_is_on_page_motor(self):
+    d = angle.decode_slow(slow(3, Page.MOTOR, payload=[0x12, 0x34, 0x01]))
+    assert d["motor"] == 0x1234 and d["shaper_clamp"] and not d["auth_clip"]
+    d = angle.decode_slow(slow(3, Page.MOTOR, payload=[0x12, 0x34, 0x00], auth_clip=True))
+    assert not d["shaper_clamp"] and d["auth_clip"]
+    assert "shaper_clamp" not in angle.decode_slow(slow(3, Page.LOOP, payload=[0, 0, 1]))
 
 
 class TestCause22:
