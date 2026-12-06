@@ -805,7 +805,11 @@ class AngleFeedback:
 # injected faults, median 4.5-6.6 s; 82-87 % never left it), an output stuck the other way in 1.9-2.1 s. Wrong
 # direction alone: |error| > TRACK_WRONG_A with u the other way, TRACK_WRONG_S in a row (nominal max run 0 at 8 deg;
 # 244 at 2 deg on cal_fd_v3), catches the stuck-the-other-way output in 1.2 s. u's sign against the angle's,
-# TRACK_U_SIGN, is from the plant model [inferred]: it has to be confirmed on logged 0x241 before this can be trusted.
+# TRACK_U_SIGN, is +1 [read, owner's logs, rev25 track_sign25.py on 120 torque-path segments]: LKAS_EFFECTIVE has the sign
+# of openpilot's actuatorsOutput.torque (positive steers toward positive 0x082) on 98.7 % of 100172 frames, and hands
+# off the wheel accelerates the way it points (regression with angle, aligning and rate terms: +0.13 deg/s^2 per count,
+# t = +101 over 373159 frames; positive below and above 10 m/s). In angle mode 0x241 is stock's scaling of the delivered
+# output, which then carries the cave's torque (spec 2.5, 2.7), so the sign carries over [read in the spec].
 # Engage fade (rev24 item 7b, fade24.py on rev4's loop): for ENGAGE_FADE_S after DRIVE starts the plan is blended in
 # from the wheel at engage with a smoothstep, under the same limits after it. Steps of 2-10 deg at 10-30 m/s, both
 # calibrations: peak lateral jerk of the bicycle model 0.02-2.12 -> 0.02-1.17 m/s^3, peak wheel acceleration

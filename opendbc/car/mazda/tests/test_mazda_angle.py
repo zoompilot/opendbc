@@ -1819,6 +1819,10 @@ class TestRevision24:
 class TestTrackingMonitor:
   """Rev 2.4 item 7a: the host tracking monitor (angle.TrackingMonitor; numbers in rev24 mon24.py)."""
 
+  def test_u_sign_is_the_logs(self):
+    # rev 2.5 item 7: LKAS_EFFECTIVE has the sign of the 0x082 angle it pushes toward (rev25 track_sign25.py)
+    assert angle.TRACK_U_SIGN == 1
+
   @staticmethod
   def _drive():
     r = Run()
