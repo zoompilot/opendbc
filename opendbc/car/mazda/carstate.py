@@ -128,7 +128,6 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.angle_unavailable_frames = 0
     self.angle_own_frames = 0        # openpilot's own 0x243 the panda returned (src 128) in the latest CAN batch (interface)
     self.angle_own_age = ANGLE_OWN_FRAME_FRAMES   # frames since the last of them
-    self.angle_rolling_frames = 0    # frames in a row with ENGINE_DATA at ANGLE_STOCK_GATE_SPEED or more
     self.angle_unpressed_frames = ANGLE_STOCK_OVERRIDE_FRAMES  # frames since steeringPressed (none yet)
     self.angle_inhibit_origin_speed: float | None = None  # vEgoRaw where the stock inhibit (0x241 block / STOCK_INHIBIT) began
     self.angle_inhibit_frames = 0    # frames since it began, or since the last steeringPressed in it
@@ -434,16 +433,16 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # latActive switched itself off (fault_loop.py). openpilot's frames reach the EPS whenever the panda lets openpilot
       # own 0x243 (cruise or MADS lateral engaged), latActive or not: a frame the panda returned (src 128) is the proof.
       # A STANDBY openpilot sends by choice (blinker pause, latActive off) finds the EPS ready, so it never counts.
-      # Not counted while the stock LKAS gate keeps the EPS silent by design (a stop, the 3 s re-arm after it, a driver
-      # override), nor below the torque path's non-delivery alert speed. The sender's own drops (panda refused, the EPS
-      # not steering on DRIVE, TGT_CLAMP) retry by themselves and are causes, not this fault.
+      # Not counted while the stock LKAS gate keeps the EPS silent by design (a stop and the engage debounce after it,
+      # however long it is, a driver override), nor below the torque path's non-delivery alert speed. The sender's own
+      # drops (panda refused, the EPS not steering on DRIVE, TGT_CLAMP) retry by themselves and are causes, not this fault.
       self.angle_own_age = 0 if self.angle_own_frames else min(self.angle_own_age + 1, ANGLE_OWN_FRAME_FRAMES)
-      self.angle_rolling_frames = min(self.angle_rolling_frames + 1, ANGLE_STOCK_GATE_FRAMES) \
-        if self.eps_speed >= CarControllerParams.ANGLE_STOCK_GATE_SPEED else 0
       self.angle_unpressed_frames = 0 if ret.steeringPressed else min(self.angle_unpressed_frames + 1, ANGLE_STOCK_OVERRIDE_FRAMES)
-      # the stock gate as the EPS reports it (0x241 LKAS_BLOCK, the telemetry's STOCK_INHIBIT): as the torque path's
-      # undelivered alert, an inhibit that began below its origin speed is the standby from a stop and never counts;
-      # one that began rolling (a driver override, the camera's fields) counts once it outlasts stock's 3 s debounce
+      # the stock gate as the bus shows it (0x241 LKAS_BLOCK: stock state 6 or not, nothing more; the telemetry's
+      # STOCK_INHIBIT), never a model of its timing: after a stop the debounce is the calibration's seed_n ticks (25 to 750,
+      # revision 2.5) or stock's 750, and only the EPS knows which. As the torque path's undelivered alert, an inhibit that
+      # began below its origin speed is the standby from a stop and never counts, however long it lasts; one that began
+      # rolling (a driver override, the camera's fields: always stock's 3 s) counts once it outlasts that debounce
       inhibit = self.lkas_blocked or self.angle_fb.stock_inhibit
       if not inhibit:
         self.angle_inhibit_origin_speed, self.angle_inhibit_frames = None, 0
@@ -454,8 +453,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       stock_inhibit = inhibit and (self.angle_inhibit_origin_speed < self.params.STEER_UNDELIVERED_ALERT_ORIGIN_SPEED or
                                    self.angle_inhibit_frames < ANGLE_STOCK_GATE_FRAMES)
       owned = self.angle_own_age < ANGLE_OWN_FRAME_FRAMES
-      stock_gate_open = (not stock_inhibit and self.angle_rolling_frames >= ANGLE_STOCK_GATE_FRAMES and
-                         self.angle_unpressed_frames >= ANGLE_STOCK_OVERRIDE_FRAMES)
+      stock_gate_open = not stock_inhibit and self.angle_unpressed_frames >= ANGLE_STOCK_OVERRIDE_FRAMES
       counting = owned and stock_gate_open and not self.angle_fb.ready
       self.angle_unavailable_frames = min(self.angle_unavailable_frames + 1, 10000) if counting else 0
       # (the reference check's estimate and the measured angle's slew take about 1.5 s after each new run: the alert

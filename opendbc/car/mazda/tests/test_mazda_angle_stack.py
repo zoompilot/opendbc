@@ -89,16 +89,39 @@ class AngleEpsCar(SimCar):
     self.lost_frames = 0
     self.cal_id = 0x5F86            # the IDENT page's CAL_ID: cal_fd_r5, on the allow-list
     # the stock LKAS gate around the angle loop (the EPS's state 6): left below 0.5 km/h of its 0x202 speed, entered again
-    # after 3.0 s in a row at 1.0 km/h or more [read in the KSD5 listing, 0x4AD14 / 0x4AC54, by the eps_angle authors].
-    # On the exit stock fades its own term out (fade state 3, about 4 s to zero at a stop [executed, verify/standstill]):
-    # the loop stays called through it and reports STOCK_INHIBIT, disarmed; after it, not called: no telemetry. 0x241
-    # LKAS_BLOCK is set while the gate is closed (stock state not 6).
+    # after 750 ticks (3.0 s) in a row at 1.0 km/h or more [read in the KSD5 listing, 0x4AD14 / 0x4AC54, by the eps_angle
+    # authors]. On the exit stock fades its own term out (fade state 3, about 4 s to zero at a stop [executed,
+    # verify/standstill]): the loop stays called through it and reports STOCK_INHIBIT, disarmed; after it, not called: no
+    # telemetry. 0x241 LKAS_BLOCK is set while the gate is closed (stock state not 6), and means nothing more.
     self.stock_gate = True
     self.gate_open = True
-    self.gate_rolling_s = 0.
+    self.gate_ticks = 0       # the stock counter 0xFFF85C6E
     self.FADE_S = 4.0
     self.fade_left_s = 0.
     self.stock_exit = False   # a stock exit at road speed (driver override, the camera's fields): state 3 while set
+    # revision 2.5's engage seed (protocol_m1.md 2.7): on the first qualifying gate tick the routine writes the counter to
+    # 750 - seed_n, so the gate opens after seed_n ticks instead of 750, only when all of these hold on that tick: the
+    # permit (calibration valid, no fault latched, reference latched, the cave's last call not a gap), seed_n 25..750
+    # (750 = off), the stop latch (set on the drop-out tick at a stop, cleared when the gate opens again: a driver
+    # override, the camera's fields and the first engagement after ignition keep stock's 750), the last SEED_K 0x243 the
+    # EPS took angle frames, the newest at most SEED_AGE ticks old, and the counter below 750 - seed_n. 750 here: the
+    # stand-in is stock unless a test sets it
+    self.seed_n = self.GATE_TICKS
+    self.seed_stop = False
+    self.seed_frames = 0      # angle frames in a row the EPS took (any stock frame starts it over)
+    self.seed_frame_tick = -1
+    self.seeds = 0            # seed writes (page TBAR SEEDS)
+    self.cal_valid = True
+
+  GATE_TICKS = 750
+  SEED_K = 5
+  SEED_AGE = 8
+
+  def _seed_ok(self, tick):
+    permit = self.cal_valid and self.latched and not self.fault and not self.silent
+    frames = self.seed_frames >= self.SEED_K and tick - self.seed_frame_tick <= self.SEED_AGE
+    return (permit and 25 <= self.seed_n <= self.GATE_TICKS and self.seed_stop and frames and
+            self.gate_ticks < self.GATE_TICKS - self.seed_n)
 
   def end_run(self):
     self.armed = self.drive = False
@@ -125,6 +148,8 @@ class AngleEpsCar(SimCar):
     msgs.append((angle.FB_FAST_ADDR, fast, 0))
     if page == angle.Page.IDENT:
       payload = [angle.BUILD_ID, *self.cal_id.to_bytes(2, "big")]
+    elif page == angle.Page.TBAR:
+      payload = [0, 0, self.seeds & 0xFF]
     elif page == angle.Page.SPEED:
       # 0x202 lost: SPD_USED holds the last frame's speed until the EPS's ~1.0 s rx timeout (A14C bit 22), then
       # SPEED_BAD (spec22 ERRATA E4)
@@ -147,10 +172,19 @@ class AngleEpsCar(SimCar):
       if kph < 0.5 or self.stock_exit:
         if self.gate_open:
           self.fade_left_s = self.FADE_S
-        self.gate_open, self.gate_rolling_s = False, 0.
+          self.seed_stop = kph < 0.5   # the drop-out tick at a stop sets the latch; any other exit leaves it clear
+        self.gate_open, self.gate_ticks = False, 0
       elif not self.gate_open:
-        self.gate_rolling_s = self.gate_rolling_s + self.TICK_MS / 1000. if kph >= 1.0 else 0.
-        self.gate_open = self.gate_rolling_s >= 3.0
+        if kph >= 1.0:
+          if self._seed_ok(tick):
+            self.gate_ticks = self.GATE_TICKS - self.seed_n
+            self.seeds += 1
+          self.gate_ticks += 1
+        else:
+          self.gate_ticks = 0
+        self.gate_open = self.gate_ticks >= self.GATE_TICKS
+        if self.gate_open:
+          self.seed_stop = False
       self.state["lkas_block"] = not self.gate_open
       self.fade_left_s = 0. if self.gate_open else max(self.fade_left_s - self.TICK_MS / 1000., 0.)
     if not self.gate_open and self.fade_left_s > 0. and not self.silent and not self.stock and self.in_run:
@@ -198,6 +232,10 @@ class AngleEpsCar(SimCar):
     for (addr, dat, bus), ok in zip(sends, allowed, strict=True):
       if addr != 0x243 or bus != 0:
         continue
+      # the seed routine's view (it runs in lkas_step, whether the cave steers or not): angle frames the EPS took
+      m1 = ok and angle.decode_m1(dat)["marker"] == angle.MARKER
+      self.seed_frames = self.seed_frames + 1 if m1 and not self.silent else 0
+      self.seed_frame_tick = self.next_tick
       if self.silent or not self.gate_open:
         continue  # not called, or called in stock's fade (STOCK_INHIBIT, disarmed whatever it is sent): changes nothing
       if not ok:
@@ -702,20 +740,31 @@ def test_controller_writes_nothing_into_carstate():
   assert len(seen) == 350 and all(seen)
 
 
-def stop_and_go(sim=None):
+def stop_and_go(sim=None, pull_setup=None):
   """Owner refinement 2026-12-07: engaged at 8 m/s, brake to a stop at 2 m/s^2, 3 s stopped, pull away at 1.5 m/s^2 while
   the plan asks for a turn from the first frame (30 deg/s up to 90 deg). controlsd gates latActive (steerAtStandstill
   False, minSteerSpeed 0: off at |vEgo| <= 0.3 m/s); the stand-in models the stock LKAS gate (closed below 0.5 km/h,
-  open again after 3.0 s at 1.0 km/h or more)."""
+  open again after 750 ticks, 3.0 s, at 1.0 km/h or more, or seed_n ticks with revision 2.5's seed)."""
   def ramp(v, dv, lim):
     return min(v + dv, lim) if dv > 0 else max(v + dv, lim)
+
+  def pull(s, i):
+    s.state.update(v=ramp(s.state["v"], 0.015, 12.))
+    if pull_setup is not None:
+      pull_setup(s, i)
   sim = sim or AngleEpsCar()
   recs = run([("cruise", 400, True, lambda i: 3. * math.sin(i / 50.), None),
               ("brake", 500, True, lambda i: 0., lambda s, i: s.state.update(v=ramp(s.state["v"], -0.02, 0.))),
               ("stopped", 300, True, lambda i: 0., lambda s, i: s.state.update(v=0.)),
-              ("pull", 1500, True, lambda i: min(i * 0.3, 90.), lambda s, i: s.state.update(v=ramp(s.state["v"], 0.015, 12.)))],
+              ("pull", 1500, True, lambda i: min(i * 0.3, 90.), pull)],
              v=8., sim=sim, controlsd=True)
   return sim, recs
+
+
+def seeded(n):
+  sim = AngleEpsCar()
+  sim.seed_n = n
+  return sim
 
 
 class TestStopAndGo:
@@ -737,10 +786,11 @@ class TestStopAndGo:
 
   @pytest.mark.parametrize("exit_s,pressed,fault", [(2.0, True, False), (6.0, True, False), (2.0, False, True), (8.0, False, True)])
   def test_road_speed_stock_exit(self, exit_s, pressed, fault):
-    # a stock exit at road speed (state 3 while its cause lasts, then stock's 3 s debounce). A driver override
-    # (steeringPressed through it) is quiet: the 3.5 s run from the last press. One with no cause on the bus (the 0x211
-    # bits) is the fault 3.5 s from its onset + the 1 s alert, as the torque path alerts a road-speed block
-    sim = AngleEpsCar()
+    # a stock exit at road speed (state 3 while its cause lasts, then stock's 3 s debounce: the seed never applies, the
+    # stop latch is clear). A driver override (steeringPressed through it) is quiet: the 3.5 s run from the last press.
+    # One with no cause on the bus (the 0x211 bits) is the fault 3.5 s from its onset + the 1 s alert, as the torque path
+    # alerts a road-speed block
+    sim = seeded(125)
     n = int(exit_s * 100)
 
     def exit_(s, i):
@@ -752,10 +802,13 @@ class TestStopAndGo:
     if fault:
       first = next(r["i"] for r in ex if r["fault_temp"])
       assert 350 + 99 <= first <= 350 + 112
-    assert ex[-1]["mode"] == angle.MODE_DRIVE and not ex[-1]["fault_temp"]
+    assert ex[-1]["mode"] == angle.MODE_DRIVE and not ex[-1]["fault_temp"] and sim.seeds == 0
 
-  def test_stop_and_go(self):
-    sim, recs = stop_and_go()
+  @pytest.mark.parametrize("seed_n,lo,hi", [(750, 3.0, 4.0), (125, 0.5, 1.5), (25, 0.1, 1.0)])
+  def test_stop_and_go(self, seed_n, lo, hi):
+    # revision 2.5: the stand-in's engage seed at seed_n ticks (125 on cal_fd_r5 / cal_target_r5, 25 the bound, 750 off)
+    sim, recs = stop_and_go(seeded(seed_n))
+    assert sim.seeds == (seed_n < AngleEpsCar.GATE_TICKS)
     # nothing refused by the panda, no DRIVE the EPS was not armed for, no fault, from the stop to the pull-away
     assert all(r["ok"] for r in recs) and sim.drive_unarmed == 0
     assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
@@ -775,9 +828,50 @@ class TestStopAndGo:
     assert all(r["mode"] == angle.MODE_STANDBY for r in pull[:drive])
     assert all(r["eps_armed"] for r in pull[drive - angle.STANDBY_HOLD_FRAMES:drive])
     assert abs(pull[drive]["target"] / 10. - pull[drive]["sas"]) <= 0.1
-    # 0.3 m/s to the EPS steering: the stock gate's 3.0 s at 1 km/h, then the re-arm (3.64 s measured)
-    assert 3.0 <= (steer - i03) * DT_CTRL <= 4.0
+    # 0.3 m/s to the EPS steering: the gate's seed_n ticks at 1 km/h (3.0 s stock), then the re-arm (rev25 stopgo25.py:
+    # 0.74 / 1.14 / 3.64 s for 25 / 125 / 750)
+    assert lo <= (steer - i03) * DT_CTRL <= hi
     assert all(r["mode"] == angle.MODE_DRIVE for r in pull[drive:])
+
+  @pytest.mark.parametrize("case", ["first_after_ignition", "permit_off", "stock_frame"])
+  def test_seed_conditions_keep_stock_debounce(self, case):
+    # the seed needs the stop latch (a drop-out at a stop; not the first engagement after ignition), the permit
+    # (calibration valid, no fault, reference latched) and the last K 0x243 angle frames: without any one, stock's 3.0 s
+    def ramp(v, dv, lim):
+      return min(v + dv, lim) if dv > 0 else max(v + dv, lim)
+    sim = seeded(125)
+    if case == "first_after_ignition":
+      sim.gate_open = sim.seed_stop = False
+      recs = run([("stopped", 300, True, lambda i: 0., None),
+                  ("pull", 1500, True, lambda i: 5., lambda s, i: s.state.update(v=ramp(s.state["v"], 0.015, 12.)))],
+                 v=0., sim=sim, controlsd=True)
+    elif case == "permit_off":
+      sim.cal_valid = False
+      _, recs = stop_and_go(sim)
+    else:
+      # the EPS not taking angle frames through the debounce (stock frames: the camera's, forwarded): the history of K
+      # frames never fills while the counter is below 750 - N, so no seed (one stock frame only delays it: the routine
+      # may seed on any qualifying tick while the counter is below 750 - N)
+      def refuse(s, i):
+        s.seed_frames = s.seed_frames if s.gate_open else 0
+      _, recs = stop_and_go(sim, pull_setup=refuse)
+    pull = phase(recs, "pull")
+    i1k = next(r["i"] for r in pull if r["v_ego"] >= 1. / 3.6)
+    steer = next(r["i"] for r in pull if r["eps_drive"] and r["reason"] == Reason.STEERING)
+    assert sim.seeds == 0 and 3.0 <= (steer - i1k) * DT_CTRL <= 4.0
+    assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
+
+  @pytest.mark.parametrize("seed_n", [25, 125, 750])
+  def test_block_from_a_stop_is_quiet_however_long(self, seed_n):
+    # the fault follows the bus, not a model of the gate: a block that began at a stop is the engage debounce, however
+    # long it lasts (here the camera's fields keep it closed for 8 s into road speed) and whatever seed_n is
+    def hold(s, i):
+      s.stock_exit = i < 800
+    sim, recs = stop_and_go(seeded(seed_n), pull_setup=hold)
+    pull = phase(recs, "pull")
+    assert any(r["v_ego"] >= 12. * 0.44704 and not r["eps_drive"] for r in pull)
+    assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
+    assert any(r["mode"] == angle.MODE_DRIVE for r in pull[800:])
 
 
 class TestSteeringPressed:

@@ -79,16 +79,17 @@ class CarControllerParams:
   ANGLE_REF_PENDING_ALERT_T = 5.0
   ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's non-delivery alert speed
   # The stock LKAS state the angle loop runs in (state 6) is left below 0.5 km/h of the EPS's own 0x202 speed and entered
-  # again only after 3.0 s in a row at 1.0 km/h or more (KSD5 0x4AD52 / 0x4AC66, ROM 0x56438 = 750 ticks; a 1.5 s driver
-  # override also drops it to that gate) [read in the EPS listing, eps_angle verify/standstill; owner logs: LKAS_BLOCK
-  # clears a median 3.04 s after 1 km/h in 386 starts]. Through that the EPS reports STOCK_INHIBIT, then nothing once
-  # stock's fade ends, as designed, so the no-DRIVE fault waits it out. Seen three ways, any one is enough: 0x241
-  # LKAS_BLOCK (as the torque path: a block that began below STEER_UNDELIVERED_ALERT_ORIGIN_SPEED is the standby from a
-  # stop, a block that began rolling gets ANGLE_STOCK_GATE_T from its onset or from the last steeringPressed), the
-  # telemetry's STOCK_INHIBIT (the same rule), and ENGINE_DATA at or above ANGLE_STOCK_GATE_SPEED for less than
-  # ANGLE_STOCK_GATE_T in a row (a model of the gate for the silence after the fade), and no steeringPressed for
+  # again only after a debounce at 1.0 km/h or more (KSD5 0x4AD52 / 0x4AC66, ROM 0x56438 = 750 ticks, 3.0 s; a 1.5 s
+  # driver override also drops it to that gate) [read in the EPS listing, eps_angle verify/standstill; owner logs:
+  # LKAS_BLOCK clears a median 3.04 s after 1 km/h in 386 starts]. Revision 2.5's engage seed shortens that debounce
+  # after a stop to the calibration's seed_n ticks (25 to 750; 125 = 0.5 s on cal_fd_r5 and cal_target_r5) when its
+  # conditions hold; a driver override, the camera's fields and the first engagement after ignition keep stock's 3.0 s.
+  # Through it the EPS reports STOCK_INHIBIT, then nothing once stock's fade ends, as designed, so the no-DRIVE fault
+  # waits it out, judged on the bus and not on a model of the timing: 0x241 LKAS_BLOCK (stock state not 6) or the
+  # telemetry's STOCK_INHIBIT, as the torque path judges a block: one that began below STEER_UNDELIVERED_ALERT_ORIGIN_SPEED
+  # is the standby from a stop and never counts, whatever N is; one that began rolling counts after ANGLE_STOCK_GATE_T
+  # from its onset or from the last steeringPressed (stock's 3.0 s always applies there); and no steeringPressed for
   # ANGLE_STOCK_OVERRIDE_T.
-  ANGLE_STOCK_GATE_SPEED = 1.0 * CV.KPH_TO_MS
   ANGLE_STOCK_GATE_T = 3.5
   ANGLE_STOCK_OVERRIDE_T = 5.0
   # steeringPressed on the angle EPS (report-only: the EPS's override law owns the wheel; openpilot reads it for its
