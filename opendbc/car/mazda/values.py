@@ -72,12 +72,22 @@ class CarControllerParams:
   LKAS_REARM_T = 3.0           # no lift of the block counts before this
   LKAS_REARM_FAULT_T = 4.0     # the block it raises is not a fault for this long
 
-  # The angle EPS out of DRIVE this long with lateral active, at road speed, is steerFaultTemporary.
+  # The angle EPS not ready this long while openpilot's frames reach it, at road speed, is steerFaultTemporary.
   ANGLE_UNAVAILABLE_ALERT_T = 1.0
   # while the EPS is ready and only the reference check's still-wheel estimate (or the measured angle's slew
   # to it) is pending, the same alert waits this long: about 1.5 s is normal after each new run
   ANGLE_REF_PENDING_ALERT_T = 5.0
   ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's non-delivery alert speed
+  # The stock LKAS state the angle loop runs in (state 6) is left below 0.5 km/h of the EPS's own 0x202 speed and entered
+  # again only after 3.0 s in a row at 1.0 km/h or more (KSD5 0x4AD14 / 0x4AC54, ROM 0x56438 = 750 ticks; a 1.5 s driver
+  # override also drops it to that gate) [read in the EPS listing by the eps_angle authors, not on a car]. Through that the
+  # EPS sends no telemetry, as designed, so the no-DRIVE fault waits it out, with a margin: ENGINE_DATA at or above
+  # ANGLE_STOCK_GATE_SPEED for ANGLE_STOCK_GATE_T in a row, and no steeringPressed for ANGLE_STOCK_OVERRIDE_T.
+  ANGLE_STOCK_GATE_SPEED = 1.0 * CV.KPH_TO_MS
+  ANGLE_STOCK_GATE_T = 3.5
+  ANGLE_STOCK_OVERRIDE_T = 5.0
+  # openpilot's own frames count as reaching the EPS while the panda returned one (src 128) in this long
+  ANGLE_OWN_FRAME_T = 0.1
 
   # Both PEDALS cruise bits low this many samples (100 Hz) is a main-off; mazda.h's MAZDA_MAIN_OFF_DEBOUNCE.
   MAIN_OFF_DEBOUNCE_SAMPLES = 10

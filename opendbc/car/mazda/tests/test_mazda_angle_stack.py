@@ -88,6 +88,12 @@ class AngleEpsCar(SimCar):
     self.held_kph = None            # the EPS's speed from the last 0x202, while it is lost
     self.lost_frames = 0
     self.cal_id = 0xBC7B            # the IDENT page's CAL_ID: cal_first_drive, on the allow-list
+    # the stock LKAS gate around the angle loop (the EPS's state 6): left below 0.5 km/h of its 0x202 speed, entered again
+    # after 3.0 s in a row at 1.0 km/h or more [read in the KSD5 listing, 0x4AD14 / 0x4AC54, by the eps_angle authors].
+    # While it is closed the angle loop is not called: as a call gap, no telemetry, disarmed.
+    self.stock_gate = True
+    self.gate_open = True
+    self.gate_rolling_s = 0.
 
   def end_run(self):
     self.armed = self.drive = False
@@ -131,11 +137,18 @@ class AngleEpsCar(SimCar):
     self.sent.append((tick, fast, closing))
 
   def _eps_tick(self, msgs, tick):
-    if self.silent or self.stock:
+    if self.stock_gate:
+      kph = (self.held_kph if self.engine_data_lost and self.held_kph is not None else self.state["v"] * 3.6)
+      if kph < 0.5:
+        self.gate_open, self.gate_rolling_s = False, 0.
+      elif not self.gate_open:
+        self.gate_rolling_s = self.gate_rolling_s + self.TICK_MS / 1000. if kph >= 1.0 else 0.
+        self.gate_open = self.gate_rolling_s >= 3.0
+    if self.silent or self.stock or not self.gate_open:
       if self.in_run:
         # the last called tick before a gap (predicted), or the first stock-mode tick: a closing frame
         # with ARMED = 0, then nothing until the next run
-        if self.silent:
+        if self.silent or not self.gate_open:
           self.end_run()
           self.reason = Reason.STOCK_INHIBIT
         self._send(msgs, tick, True)
@@ -168,7 +181,7 @@ class AngleEpsCar(SimCar):
     for (addr, dat, bus), ok in zip(sends, allowed, strict=True):
       if addr != 0x243 or bus != 0:
         continue
-      if self.silent:
+      if self.silent or not self.gate_open:
         continue  # not called: the frame changes nothing
       if not ok:
         # the panda forwards the camera's stock frame instead: stock mode, the run ends (with a closing
@@ -208,9 +221,12 @@ def car_control(lat_active, angle_deg):
   return cc.as_reader()
 
 
-def run(phases, v=20., sim=None):
+def run(phases, v=20., sim=None, controlsd=False, pause=None):
   """phases: (name, frames, lat_active, desired(i) -> deg, sim setup(sim, i) or None). lat_active may be a
-  function of the records so far (selfdrived's view: it sees the previous carState)."""
+  function of the records so far (selfdrived's view: it sees the previous carState).
+  controlsd: lat_active is what openpilot wants (cruise or MADS lateral engaged, which the panda follows), and
+  CC.latActive is gated on it the way controlsd gates it: off on the previous carState's steerFaultTemporary or
+  steerFaultPermanent, and at |vEgo| <= max(minSteerSpeed, 0.3) or standstill (steerAtStandstill False)."""
   ci = stack_interface(CAR.MAZDA_CX5_2022, car_fw=eps_fw(ANGLE_FW))
   assert ci.CP.flags & MazdaFlags.ANGLE_EPS
   sim = AngleEpsCar() if sim is None else sim
@@ -228,6 +244,11 @@ def run(phases, v=20., sim=None):
         setup(sim, i)
       lat = lat_active(records) if callable(lat_active) else lat_active
       sim.state["active"] = lat
+      if controlsd:
+        prev = records[-1] if records else None
+        standstill = prev is not None and (abs(prev["v_ego"]) <= max(ci.CP.minSteerSpeed, 0.3) or prev["standstill"])
+        lat = lat and not (prev is not None and (prev["fault_temp"] or prev["fault_perm"])) and not (standstill and not ci.CP.steerAtStandstill)
+        lat = lat and not (pause is not None and pause(len(records)))
       t = int(sim.frame * DT_CTRL * 1e9)
       safety.set_timer(sim.frame * 10_000)
       msgs = sim.can()
@@ -237,7 +258,8 @@ def run(phases, v=20., sim=None):
       cs, _ = ci.update([(t, msgs + loopback)])
       actuators, sends = ci.apply(car_control(lat, desired(i)), car_control_sp(), t)
       allowed = [bool(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))) for addr, dat, bus in sends]
-      loopback = [(addr, dat, bus + 192) for (addr, dat, bus), ok in zip(sends, allowed, strict=True) if not ok]
+      # the panda reports what it refused (src 192) and returns what it sent (src 128)
+      loopback = [(addr, dat, bus + (128 if ok else 192)) for (addr, dat, bus), ok in zip(sends, allowed, strict=True)]
       lkas = [(dat, ok) for (addr, dat, bus), ok in zip(sends, allowed, strict=True) if addr == 0x243 and bus == 0]
       assert len(lkas) == 1
       f = angle.decode_m1(lkas[0][0])
@@ -247,7 +269,9 @@ def run(phases, v=20., sim=None):
                       "panda_lat": safety.get_controls_allowed(), "eps_runs": sim.runs, "eps_armed": sim.armed,
                       "sim_frame": sim.frame, "sas": cast(CarState, ci.CS).sas_deg,
                       "meas_offset": cast(CarState, ci.CS).angle_fb.meas_offset, "can_valid": cs.canValid,
-                      "lat": lat, "t_us": sim.frame * 10_000, "auth_clipped": cast(CarState, ci.CS).angle_auth_clipped})
+                      "lat": lat, "t_us": sim.frame * 10_000, "auth_clipped": cast(CarState, ci.CS).angle_auth_clipped,
+                      "v_ego": cs.vEgo, "standstill": cs.standstill, "reason": sim.reason, "eps_drive": sim.drive,
+                      "cause": ci.CC.angle_sender.cause})
       sim.react(sends, allowed)
   return records
 
@@ -300,17 +324,18 @@ class TestAngleStack:
 
   def test_silent_eps(self):
     # telemetry stops: DRIVE ends within a few frames, the panda refuses nothing because none is sent,
-    # and after a second at road speed the driver is told
+    # and after a second at road speed the driver is told (once carstate's model of the stock LKAS gate is open:
+    # 3.5 s at 1 km/h or more since ignition here)
     def silence(sim, i):
       sim.silent = True
-    recs = run([("engage", 200, True, lambda i: 2., None), ("silent", 200, True, lambda i: 2., silence)])
+    recs = run([("engage", 400, True, lambda i: 2., None), ("silent", 200, True, lambda i: 2., silence)])
     silent = phase(recs, "silent")
     drop = next(r["i"] for r in silent if r["mode"] == angle.MODE_STANDBY)
     # the closing frame of the predicting tick (ARMED = 0) ends DRIVE on the same frame
     assert drop == 0
     assert all(r["mode"] == angle.MODE_STANDBY and r["ok"] for r in silent[drop:])
     alert = next(r["i"] for r in silent if r["fault_temp"])
-    assert 100 <= alert - drop <= 105
+    assert 99 <= alert - drop <= 105
 
   def test_silent_eps_never_alerts_below_alert_speed(self):
     recs = run([("silent", 300, True, lambda i: 0., lambda sim, i: setattr(sim, "silent", True))], v=3.)
@@ -563,3 +588,57 @@ class TestEngineDataLoss:
     assert lat_off_ms == invalid_ms + 10.
     assert passed_ms <= 50. and standby_ms <= 70.
     assert all(r["ok"] for r in lost if r["mode"] == angle.MODE_STANDBY and r["lat"])
+
+
+class TestFaultHolds:
+  """P1: the angle EPS's temporary fault against controlsd's latActive gating (zoompilot-research
+  eps_angle/openpilot_side/fault_loop.py). controlsd clears latActive on the previous carState's steerFaultTemporary,
+  so a fault counted on latActive pulsed (10 of 600 frames in 5 pulses with the EPS silent)."""
+
+  def test_silent_eps_fault_holds(self):
+    sim = AngleEpsCar()
+    recs = run([("engage", 400, True, lambda i: 2., None),
+                ("silent", 600, True, lambda i: 2., lambda s, i: setattr(s, "silent", True))], sim=sim, controlsd=True)
+    silent = phase(recs, "silent")
+    first = next(r["i"] for r in silent if r["fault_temp"])
+    assert 99 <= first <= 105
+    # held from there on, while latActive is off and the sender stays in STANDBY at the wheel, which the panda passes
+    assert all(r["fault_temp"] for r in silent[first:])
+    assert not any(r["lat"] for r in silent[first + 1:])
+    assert all(r["mode"] == angle.MODE_STANDBY and r["ok"] for r in silent)
+
+  def test_fault_clears_when_the_eps_is_back(self):
+    def gap(s, i):
+      s.silent = i < 300
+    recs = run([("engage", 400, True, lambda i: 2., None), ("gap", 900, True, lambda i: 2., gap)], controlsd=True)
+    g = phase(recs, "gap")
+    assert all(r["fault_temp"] for r in g[110:300])
+    back = next(r["i"] for r in g[300:] if not r["fault_temp"])
+    # the EPS answers the STANDBY the sender kept sending: a new run, armed and the reference estimated again, then
+    # the fault clears (5 s window while only the estimate is pending), latActive returns and DRIVE follows
+    assert back < 300 + 200
+    assert any(r["mode"] == angle.MODE_DRIVE for r in g[back:])
+    assert not any(r["fault_temp"] for r in g[back:])
+
+  def test_reference_check_fault_holds(self):
+    sim = AngleEpsCar()
+    sim.theta_offset = 2.
+    recs = run([("x", 600, True, lambda i: 0., None)], sim=sim, controlsd=True)
+    first = next(i for i, r in enumerate(recs) if r["fault_temp"])
+    assert all(r["fault_temp"] for r in recs[first:])
+
+  def test_controlsd_pause_is_not_a_fault(self):
+    # lateral wanted and the panda engaged, but controlsd keeps latActive off (blinker pause): the sender sends STANDBY by
+    # choice, the EPS is ready, nothing is raised
+    sim = AngleEpsCar()
+    recs = run([("engage", 400, True, lambda i: 2., None)], sim=sim, controlsd=True)
+    assert not any(r["fault_temp"] for r in recs)
+    recs = run([("paused", 800, True, lambda i: 2., None)], sim=sim, controlsd=True, pause=lambda i: 200 <= i < 700)
+    paused = recs[205:700]
+    assert all(r["mode"] == angle.MODE_STANDBY and not r["lat"] for r in paused)
+    assert not any(r["fault_temp"] for r in recs)
+
+  def test_disengaged_is_not_a_fault(self):
+    # the panda not letting openpilot own 0x243: the EPS is silent by design, no frame of openpilot's is returned
+    recs = run([("engage", 400, True, lambda i: 2., None), ("off", 600, False, lambda i: 2., None)], controlsd=True)
+    assert not any(r["fault_temp"] for r in recs)

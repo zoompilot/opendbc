@@ -21,6 +21,9 @@ LKAS_REARM_FAULT_FRAMES = round(CarControllerParams.LKAS_REARM_FAULT_T / DT_CTRL
 # The angle EPS could not be put in DRIVE for this long while lateral is active: steerFaultTemporary
 ANGLE_UNAVAILABLE_ALERT_FRAMES = round(CarControllerParams.ANGLE_UNAVAILABLE_ALERT_T / DT_CTRL)
 ANGLE_REF_PENDING_ALERT_FRAMES = round(CarControllerParams.ANGLE_REF_PENDING_ALERT_T / DT_CTRL)
+ANGLE_STOCK_GATE_FRAMES = round(CarControllerParams.ANGLE_STOCK_GATE_T / DT_CTRL)
+ANGLE_STOCK_OVERRIDE_FRAMES = round(CarControllerParams.ANGLE_STOCK_OVERRIDE_T / DT_CTRL)
+ANGLE_OWN_FRAME_FRAMES = round(CarControllerParams.ANGLE_OWN_FRAME_T / DT_CTRL)
 # Bus witnesses: vehicle messages whose silence means the bus is gone, not the radar, over the
 # CANParser's own ten-period validity window. {message: (signal, fresh frames)}
 MAIN_CAN_WITNESSES = {"PEDALS": ("ACC_ACTIVE", round(0.2 / DT_CTRL)), "ENGINE_DATA": ("SPEED", round(0.1 / DT_CTRL))}
@@ -123,6 +126,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.angle_fb = AngleFeedback()
     self.angle_drive_rejected = 0
     self.angle_unavailable_frames = 0
+    self.angle_own_frames = 0        # openpilot's own 0x243 the panda returned (src 128) in the latest CAN batch (interface)
+    self.angle_own_age = ANGLE_OWN_FRAME_FRAMES   # frames since the last of them
+    self.angle_rolling_frames = 0    # frames in a row with ENGINE_DATA at ANGLE_STOCK_GATE_SPEED or more
+    self.angle_unpressed_frames = ANGLE_STOCK_OVERRIDE_FRAMES  # frames since steeringPressed (none yet)
     self.angle_cause = 0         # angle.Cause: why DRIVE is not available (set by the controller), for an alert
     self.angle_auth_clipped = False   # the EPS's authority table has limited the steering for about 0.5 s (AUTH_CLIP)
     self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
@@ -404,13 +411,26 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     if self.lkas_arming and self.lkas_arming_frames < LKAS_REARM_FAULT_FRAMES:
       ret.steerFaultTemporary = False
     if self.angle_eps:
-      # Lateral is active and the angle EPS has not been in DRIVE for a while at road speed: no or stale
-      # telemetry, not ARMED, reference not latched, an EPS fault, or the EPS not steering on DRIVE. Below the speed
-      # the stock LKAS may be in standby at a crawl, as for the torque path's non-delivery alert.
-      # (the reference check's estimate, the measured angle's slew and then the hold take about 1.5 s after each
-      # new run: the alert waits longer while that is all that is missing)
-      waiting = self.angle_fb.ref_pending or self.angle_fb.ready
-      alert_frames = ANGLE_REF_PENDING_ALERT_FRAMES if waiting else ANGLE_UNAVAILABLE_ALERT_FRAMES
+      # The EPS side of the angle path is not ready while openpilot's frames reach it: no or stale telemetry, not ARMED,
+      # reference not latched, an EPS fault, its speed not trusted or not agreeing, or the reference check pending. Judged
+      # on the bus alone, never on CC.latActive: controlsd clears latActive on this very fault, so a fault counted on
+      # latActive switched itself off (fault_loop.py). openpilot's frames reach the EPS whenever the panda lets openpilot
+      # own 0x243 (cruise or MADS lateral engaged), latActive or not: a frame the panda returned (src 128) is the proof.
+      # A STANDBY openpilot sends by choice (blinker pause, latActive off) finds the EPS ready, so it never counts.
+      # Not counted while the stock LKAS gate keeps the EPS silent by design (a stop, the 3 s re-arm after it, a driver
+      # override), nor below the torque path's non-delivery alert speed. The sender's own drops (panda refused, the EPS
+      # not steering on DRIVE, TGT_CLAMP) retry by themselves and are causes, not this fault.
+      self.angle_own_age = 0 if self.angle_own_frames else min(self.angle_own_age + 1, ANGLE_OWN_FRAME_FRAMES)
+      self.angle_rolling_frames = min(self.angle_rolling_frames + 1, ANGLE_STOCK_GATE_FRAMES) \
+        if self.eps_speed >= CarControllerParams.ANGLE_STOCK_GATE_SPEED else 0
+      self.angle_unpressed_frames = 0 if ret.steeringPressed else min(self.angle_unpressed_frames + 1, ANGLE_STOCK_OVERRIDE_FRAMES)
+      owned = self.angle_own_age < ANGLE_OWN_FRAME_FRAMES
+      stock_gate_open = self.angle_rolling_frames >= ANGLE_STOCK_GATE_FRAMES and self.angle_unpressed_frames >= ANGLE_STOCK_OVERRIDE_FRAMES
+      counting = owned and stock_gate_open and not self.angle_fb.ready
+      self.angle_unavailable_frames = min(self.angle_unavailable_frames + 1, 10000) if counting else 0
+      # (the reference check's estimate and the measured angle's slew take about 1.5 s after each new run: the alert
+      # waits longer while that is all that is missing)
+      alert_frames = ANGLE_REF_PENDING_ALERT_FRAMES if self.angle_fb.ref_pending else ANGLE_UNAVAILABLE_ALERT_FRAMES
       ret.steerFaultTemporary |= (self.angle_unavailable_frames >= alert_frames and
                                   ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED)
       # openpilot's reference check refuses DRIVE (angle.RefCheck): the EPS's latched offset is too large, or
