@@ -677,3 +677,46 @@ def test_controller_writes_nothing_into_carstate():
   finally:
     carcontroller.CarController.update = orig
   assert len(seen) == 350 and all(seen)
+
+
+def stop_and_go(sim=None):
+  """Owner refinement 2026-12-07: engaged at 8 m/s, brake to a stop at 2 m/s^2, 3 s stopped, pull away at 1.5 m/s^2 while
+  the plan asks for a turn from the first frame (30 deg/s up to 90 deg). controlsd gates latActive (steerAtStandstill
+  False, minSteerSpeed 0: off at |vEgo| <= 0.3 m/s); the stand-in models the stock LKAS gate (closed below 0.5 km/h,
+  open again after 3.0 s at 1.0 km/h or more)."""
+  def ramp(v, dv, lim):
+    return min(v + dv, lim) if dv > 0 else max(v + dv, lim)
+  sim = sim or AngleEpsCar()
+  recs = run([("cruise", 400, True, lambda i: 3. * math.sin(i / 50.), None),
+              ("brake", 500, True, lambda i: 0., lambda s, i: s.state.update(v=ramp(s.state["v"], -0.02, 0.))),
+              ("stopped", 300, True, lambda i: 0., lambda s, i: s.state.update(v=0.)),
+              ("pull", 1500, True, lambda i: min(i * 0.3, 90.), lambda s, i: s.state.update(v=ramp(s.state["v"], 0.015, 12.)))],
+             v=8., sim=sim, controlsd=True)
+  return sim, recs
+
+
+class TestStopAndGo:
+  def test_stop_and_go(self):
+    sim, recs = stop_and_go()
+    # nothing refused by the panda, no DRIVE the EPS was not armed for, no fault, from the stop to the pull-away
+    assert all(r["ok"] for r in recs) and sim.drive_unarmed == 0
+    assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
+    brake = phase(recs, "brake")
+    off = next(r["i"] for r in brake if not r["lat"])
+    # (controlsd sees the previous carState)
+    assert brake[off - 2]["v_ego"] > 0.3 >= brake[off - 1]["v_ego"] and not brake[off - 1]["standstill"]
+    # latActive dropping at the stop: STANDBY at the wheel from the next frame on, through the stop
+    assert all(r["mode"] == angle.MODE_STANDBY and abs(r["target"] / 10. - r["sas"]) <= 0.1 for r in brake[off + 1:])
+    assert all(r["mode"] == angle.MODE_STANDBY for r in phase(recs, "stopped"))
+    pull = phase(recs, "pull")
+    i03 = next(r["i"] for r in pull if r["v_ego"] > 0.3)
+    drive = next(r["i"] for r in pull if r["mode"] == angle.MODE_DRIVE)
+    steer = next(r["i"] for r in pull if r["eps_drive"] and r["reason"] == Reason.STEERING)
+    # re-armed through STANDBY (a new run, armed on the frames before), DRIVE from the measured angle
+    assert sim.runs == 2
+    assert all(r["mode"] == angle.MODE_STANDBY for r in pull[:drive])
+    assert all(r["eps_armed"] for r in pull[drive - angle.STANDBY_HOLD_FRAMES:drive])
+    assert abs(pull[drive]["target"] / 10. - pull[drive]["sas"]) <= 0.1
+    # 0.3 m/s to the EPS steering: the stock gate's 3.0 s at 1 km/h, then the re-arm (3.64 s measured)
+    assert 3.0 <= (steer - i03) * DT_CTRL <= 4.0
+    assert all(r["mode"] == angle.MODE_DRIVE for r in pull[drive:])
