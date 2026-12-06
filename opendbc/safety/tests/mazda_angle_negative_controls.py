@@ -5,7 +5,7 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 4, spec revision 2.3): each
+Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 4, spec revision 2.4): each
 mutant below is a deliberate, plausible bug in the angle path, built from a temp copy (the worktree is
 never edited). The safety library is rebuilt from a patched copy of
 opendbc/safety in a temp dir and the Mazda safety tests run against it; every mutant must make at
@@ -80,9 +80,19 @@ MUTANTS = [
   ("page_last_4", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    4U"),
   ("page_last_6", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    6U"),
   ("page_range_ignored", M, "(page <= MAZDA_ANGLE_PAGE_LAST);", "((page <= MAZDA_ANGLE_PAGE_LAST) || true);"),
-  ("build_ignored_on_ident", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);",
-   "status_ok = status_ok && ((msg->data[4] == MAZDA_ANGLE_BUILD) || true);"),
-  ("build_value_rev22", M, "#define MAZDA_ANGLE_BUILD        0x05U", "#define MAZDA_ANGLE_BUILD        0x04U"),
+  ("build_ignored_on_ident", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD) && mazda_angle_cal_known(cal_id);",
+   "status_ok = status_ok && ((msg->data[4] == MAZDA_ANGLE_BUILD) || true) && mazda_angle_cal_known(cal_id);"),
+  ("build_value_rev23", M, "#define MAZDA_ANGLE_BUILD        0x06U", "#define MAZDA_ANGLE_BUILD        0x05U"),
+  # revision 2.4: the CAL_ID allow-list (F12)
+  ("cal_ignored", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD) && mazda_angle_cal_known(cal_id);",
+   "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD) && (mazda_angle_cal_known(cal_id) || true);"),
+  ("cal_any_listed_byte", M, "known = known || (MAZDA_ANGLE_CAL_IDS[i] == cal_id);",
+   "known = known || ((MAZDA_ANGLE_CAL_IDS[i] & 0xFFU) == (cal_id & 0xFFU));"),
+  ("cal_low_byte_read", M, "const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 5, 2);",
+   "const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 4, 2);"),
+  ("cal_list_extra", M, "    0x083AU,  // cal_target_v3\n", "    0x083AU,  // cal_target_v3\n    0x150DU,\n"),
+  ("cal_list_first_only", M, "for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_CAL_IDS) / sizeof(MAZDA_ANGLE_CAL_IDS[0])); i++) {",
+   "for (unsigned int i = 0U; i < 1U; i++) {"),
   ("build_checked_on_every_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
    "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && (msg->data[4] == MAZDA_ANGLE_BUILD);"),
   ("run_may_start_on_any_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",

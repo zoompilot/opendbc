@@ -5,7 +5,7 @@ This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
 In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 4
-(zoompilot-research eps_angle/spec23/protocol_m1.md, revision 2.3).
+(zoompilot-research eps_angle/spec24/protocol_m1.md, revision 2.4).
 
 openpilot sends a target steering angle in the existing LKAS frame 0x243 and a position loop inside the
 modified EPS turns it into torque. The EPS answers with 0x6B2 and 0x6B3, both every 3rd EPS tick (12 ms),
@@ -19,8 +19,8 @@ The contract with the EPS:
   frame of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again
   (the second 0 of a run is the same restart).
 - STANDBY (mode 1), target = the wheel angle (0x082), until a fresh 0x6B2 shows ARMED, REF_LATCHED and no FAULT,
-  and a 0x6B3 IDENT page shows BUILD 0x04 (every 0x6B3: LAYOUT 3). STANDBY_HOLD_FRAMES of that, answered
-  with NO_REQUEST, are kept as an extra on top of ARMED.
+  and a 0x6B3 IDENT page shows BUILD 0x06 and a CAL_ID on this side's list (every 0x6B3: LAYOUT 4).
+  STANDBY_HOLD_FRAMES of that, answered with NO_REQUEST, are kept as an extra on top of ARMED.
 - openpilot's own check of the EPS's latched reference (RefCheck): THETA (0x6B2) against 0x082. No DRIVE
   until a still-wheel estimate of the latched offset exists and is small, and none while |THETA - 0x082 -
   offset| stays above a rate-dependent bound; both clear by themselves.
@@ -39,6 +39,7 @@ from enum import IntEnum
 import numpy as np
 
 from opendbc.car import DT_CTRL, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.lateral import AngleSteeringLimitsVM, apply_steer_angle_limits_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
 
@@ -56,9 +57,22 @@ DEG_TO_CAN = 10
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-BUILD_ID = 0x05           # the only EPS build this code speaks to (revision 2.3), 0x6B3 page IDENT
+BUILD_ID = 0x06           # the only EPS build this code speaks to (revision 2.4), 0x6B3 page IDENT
 LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
+# The calibrations DRIVE is allowed with, by CAL_ID (0x6B3 page IDENT: the CRC-16/CCITT-FALSE of the calibration block,
+# spec consts.cal_id_of). Two images with the same BUILD_ID and CAL_ID have the same code and calibration (protocol_m1.md
+# section 5), so this list is what pins the tune openpilot steers with (review F12). An EPS reporting any other CAL_ID
+# never gets DRIVE (steerFaultPermanent, Cause.CAL_UNKNOWN), and neither does the panda (mazda.h MAZDA_ANGLE_CAL_IDS,
+# the same list, checked by test). A new calibration is a new entry here and there, in the same change.
+# Revision 2.4 (spec24 cal_sources.py; test_mazda_angle.py recomputes them from the spec when it is beside this repo).
+# All three are still refused by the spec's own serialise_cal(for_car=True) (the lock angle is [open], and the v3 tunes
+# wait for the owner): the list says which blocks this code accepts, not that any of them is ready.
+CAL_IDS = {
+  0xBC7B: "cal_first_drive",
+  0x7010: "cal_fd_v3",
+  0x083A: "cal_target_v3",
+}
 
 
 class Page(IntEnum):
@@ -89,6 +103,12 @@ class Reason(IntEnum):
   ANGLE_MISMATCH = 9
   CAL_INVALID = 10        # never clears on the EPS
   SPEED_INVALID = 11      # the EPS does not trust its speed (0xFFF8A168): gated to zero, not latched, stays ARMED
+  # revision 2.4: a call gap the EPS did not predict, on the first call after it: disarmed, slot 0, both frames at once
+  # with counter 0 and IDENT (a new run). Needs STANDBY then DRIVE
+  CALL_GAP = 12
+  # revision 2.4: a state word outside its invariant: slot 0, disarmed, both frames at once with the ordinary counter;
+  # the block re-initialises on the next call (counter 0, reference re-latch)
+  STATE_FAULT = 13
 
 
 # Reasons under which a DRIVE stream is working as intended
@@ -110,6 +130,9 @@ class Cause(IntEnum):
   TARGET_CLAMP = 10       # the EPS clamped the target (TGT_CLAMP) on TGT_CLAMP_FRAMES 0x6B3 in a row
   PANDA_REFUSED = 11      # the panda refused a DRIVE frame
   NOT_RUNNING = 12        # the EPS never reported STEERING after DRIVE
+  CALL_GAP = 13           # reason 12: the EPS detected a call gap it did not predict and restarted its run (re-arm)
+  STATE_FAULT = 14        # reason 13: the EPS found its own state corrupt and re-initialises (logged; STANDBY re-arms)
+  CAL_UNKNOWN = 15        # an IDENT page with a CAL_ID not in CAL_IDS: never DRIVE (permanent)
 
 # ---- the panda's row: mazda.h MAZDA_ANGLE_LIMITS / MAZDA_ANGLE_PARAMS, the spec's consts.panda_row() ----
 # The EPS clamp and jump rows were generated never tighter than this model, so the panda is the
@@ -441,6 +464,9 @@ class AngleFeedback:
     self.restarts = 0                 # runs started (counter 0), for logs
     self.build_ok = False             # an IDENT page with BUILD_ID
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
+    self.cal_bad = False              # an IDENT page with a CAL_ID not in CAL_IDS: sticky
+    self.call_gaps = 0                # 0x6B2 with reason CALL_GAP / STATE_FAULT this ignition, for logs
+    self.state_faults = 0
     self.mismatch_frames = 0
     self.bad_frames = 0               # checksum or length failures, for logs
     self.ref = RefCheck()
@@ -490,6 +516,16 @@ class AngleFeedback:
       self.counter = c
       self.seen = True
       self.fast = fast
+      if fast["reason"] in (Reason.CALL_GAP, Reason.STATE_FAULT):
+        # revision 2.4: the EPS has already dropped to slot 0 and disarmed on this frame (ARMED 0 ends DRIVE here and
+        # in the panda); a call gap also started a new run (counter 0). Logged: neither should happen on a healthy EPS.
+        gap = fast["reason"] == Reason.CALL_GAP
+        if gap:
+          self.call_gaps += 1
+        else:
+          self.state_faults += 1
+        (carlog.warning if gap else carlog.error)({"event": "mazdaAngleEps" + ("CallGap" if gap else "StateFault"),
+                                                   "count": self.call_gaps if gap else self.state_faults, "counter": c})
       self.fast_ns = t
       if fast["ref_latched"]:
         self.pending.append((fast["theta_deg"], fast["rate_deg_s"]))
@@ -508,6 +544,8 @@ class AngleFeedback:
         self.build_bad = True
       elif slow["page"] == Page.IDENT:
         self.build_ok = True
+        if slow["cal_id"] not in CAL_IDS:
+          self.cal_bad = True
       elif slow["page"] == Page.SPEED:
         self.speed, self.speed_ns, self.speed_new = slow, t, True
 
@@ -605,7 +643,7 @@ class AngleFeedback:
     """The EPS's side, what the panda also checks: a fresh 0x6B2 with ARMED, REF_LATCHED and no FAULT, the
     right build; and no gross mismatch."""
     return (self.fresh and self.fast["armed"] and self.fast["ref_latched"] and not self.fast["fault"] and self.build_ok
-            and not self.build_bad and not self.mismatch)
+            and not self.build_bad and not self.cal_bad and not self.mismatch)
 
   @property
   def ready(self) -> bool:
@@ -645,6 +683,10 @@ class AngleFeedback:
     """The first reason, in this order, that DRIVE is not available on the feedback's side; NONE if it is."""
     if self.build_bad or not self.build_ok:
       return Cause.BUILD
+    if self.cal_bad:
+      return Cause.CAL_UNKNOWN
+    if self.eps_event is not None:
+      return self.eps_event
     if not self.fresh:
       return Cause.NO_TELEMETRY
     if self.fast["fault"] or self.mismatch:
@@ -666,9 +708,19 @@ class AngleFeedback:
     return Cause.NONE
 
   @property
+  def eps_event(self) -> Cause | None:
+    """CALL_GAP or STATE_FAULT while the latest 0x6B2 (within the host age limit) carries reason 12 or 13: the frame the EPS
+    sends on the call it detected one. The next frame says what follows (a new run, a re-initialised block)."""
+    if self.fast is None or self.fast_ns is None or self.now_ns - self.fast_ns > FB_HOST_MAX_AGE_S * 1e9:
+      return None
+    return {Reason.CALL_GAP: Cause.CALL_GAP, Reason.STATE_FAULT: Cause.STATE_FAULT}.get(self.fast["reason"])
+
+  @property
   def permanent_fault(self) -> bool:
-    """Nothing this ignition can fix: a build or layout this code does not speak, or a bad EPS calibration."""
-    return self.build_bad or (self.fast is not None and self.fast["fault"] and self.fast["reason"] == Reason.CAL_INVALID)
+    """Nothing this ignition can fix: a build or layout this code does not speak, a calibration not on the list, or a
+    calibration the EPS refuses (CAL_INVALID)."""
+    return (self.build_bad or self.cal_bad or
+            (self.fast is not None and self.fast["fault"] and self.fast["reason"] == Reason.CAL_INVALID))
 
 
 class AngleSender:
@@ -703,7 +755,8 @@ class AngleSender:
     clamped = fb.tgt_clamp_frames >= TGT_CLAMP_FRAMES
     clamp_hold = self.clamp_block_ns is not None and fb.now_ns - self.clamp_block_ns < TGT_CLAMP_HOLD_S * 1e9
     if self.drive:
-      keep = lat_active and fb.ready and not drive_rejected and not clamped
+      # a CALL_GAP or STATE_FAULT frame ends DRIVE at once, inside the engage grace too (the EPS has disarmed)
+      keep = lat_active and fb.ready and not drive_rejected and not clamped and fb.eps_event is None
       running = (fb.reason in DRIVE_REASONS or self.drive_frames < ENGAGE_GRACE_FRAMES
                  or fb.now_ns - self.drive_start_ns < ENGAGE_GRACE_S * 1e9)
       self.not_running = keep and not running

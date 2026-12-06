@@ -87,6 +87,7 @@ class AngleEpsCar(SimCar):
     self.engine_data_lost = False   # 0x202 stops (spec22 ERRATA E4): the EPS holds its last speed
     self.held_kph = None            # the EPS's speed from the last 0x202, while it is lost
     self.lost_frames = 0
+    self.cal_id = 0xBC7B            # the IDENT page's CAL_ID: cal_first_drive, on the allow-list
 
   def end_run(self):
     self.armed = self.drive = False
@@ -112,7 +113,7 @@ class AngleEpsCar(SimCar):
     fast = b + bytes([angle.fb_checksum(angle.FB_FAST_ADDR, b)])
     msgs.append((angle.FB_FAST_ADDR, fast, 0))
     if page == angle.Page.IDENT:
-      payload = [angle.BUILD_ID, 0x15, 0x0D]
+      payload = [angle.BUILD_ID, *self.cal_id.to_bytes(2, "big")]
     elif page == angle.Page.SPEED:
       # 0x202 lost: SPD_USED holds the last frame's speed until the EPS's ~1.0 s rx timeout (A14C bit 22), then
       # SPEED_BAD (spec22 ERRATA E4)

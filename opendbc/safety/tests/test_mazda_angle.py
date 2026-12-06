@@ -11,8 +11,8 @@ mazda.h with MAZDA_PARAM_ANGLE: the angle EPS (wire protocol M1, opendbc car/maz
 CX-5 2022 vehicle model at speed - 1 m/s (3.6 m/s^2, 3.6 m/s^3), 250 deg/s, the EPS's 470 deg cap, and is
 gated on telemetry layout 4: the latest fresh 0x6B2 (the second of an unbroken counter sequence or later;
 counter 0 starts one, next(c) = c % 15 + 1) at most 36 ms old, showing ARMED, REF_LATCHED and no FAULT, and
-no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with BUILD 0x05 and no 0x6B3
-this mode does not speak (sticky); and a fresh 0x082. No 0x243 repeats the counter of the last one on the bus.
+no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with BUILD 0x06 and a listed CAL_ID
+(spec revision 2.4), and no 0x6B3 this mode does not speak (sticky); and a fresh 0x082. No 0x243 repeats the counter of the last one on the bus.
 0x6B2 / 0x6B3 are not rx checks: their absence keeps DRIVE out and nothing else.
 """
 import json
@@ -41,6 +41,7 @@ ANGLE = MazdaSafetyFlags.ANGLE
 TORQUE_PARAMS = (0, MazdaSafetyFlags.EPS_HW, MazdaSafetyFlags.EPS_HW | MazdaSafetyFlags.LONG)
 DT_US = 10000  # 100 Hz
 RATE_MAX = 25  # 0.1 deg per frame, mazda.h MAZDA_ANGLE_RATE_MAX: 250 deg/s
+CAL_ID = 0xBC7B  # cal_first_drive: on the allow-list (mazda.h MAZDA_ANGLE_CAL_IDS, angle.CAL_IDS)
 
 
 def angle_frame(ctr, mode, target, req=0x800, marker=5, reserved=0, b2=0, p7=0, pc=0, p13=0, low=0, chk=None):
@@ -73,7 +74,7 @@ def fast_bytes(counter, ref_latched=True, fault=False, reason=1, armed=True):
 def slow_bytes(counter=0, page=angle.Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION, payload=None):
   """A layout 4 0x6B3; payload is bytes 4-6, by default the IDENT page's build and a CAL_ID."""
   if payload is None:
-    payload = [build, 0x15, 0x0D] if page == angle.Page.IDENT else [0, 0, 0]
+    payload = [build, *CAL_ID.to_bytes(2, "big")] if page == angle.Page.IDENT else [0, 0, 0]
   return fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF), (page << 5) & 0xFF, 0, 0, *payload])
 
 
@@ -585,11 +586,39 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._gate_case(lambda p=page: (self._fast(), self._slow(page=p), self._fast(), self._fast())), page)
 
   def test_gate_wrong_build_on_ident(self):
-    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x06, 0xFF):  # 0x04: revision 2.2
+    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0xFF):  # 0x05: revision 2.3
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), build)
       # sticky: a right build after a wrong one does not clear it, nor a wrong one after a right one
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), self._slow(), [self._fast() for _ in range(3)])), build)
       self.assertFalse(self._gate_case(lambda b=build: (self._arm(), self._slow(build=b), self._fast())), build)
+
+  def test_gate_listed_cal_ids(self):
+    # revision 2.4: the IDENT page's CAL_ID must be on the list (angle.CAL_IDS), each of them passes
+    for cal_id in angle.CAL_IDS:
+      payload = [angle.BUILD_ID, *cal_id.to_bytes(2, "big")]
+      self.assertTrue(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])), hex(cal_id))
+
+  def test_gate_unknown_cal_id(self):
+    # any other CAL_ID is refused like a wrong build, and sticky the same way: 0x4586 / 0xB3F7 / 0x07B6 are the same
+    # tunes as built for revision 2.3, one bit off a listed id, 0 and 0xFFFF
+    for cal_id in (0x0000, 0x150D, 0x4586, 0xB3F7, 0x07B6, 0xBC7A, 0xBC7F, 0x3C7B, 0x7011, 0x083B, 0xFFFF):
+      payload = [angle.BUILD_ID, *cal_id.to_bytes(2, "big")]
+      self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])), hex(cal_id))
+      self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), self._slow(), [self._fast() for _ in range(3)])),
+                       hex(cal_id))
+      self.assertFalse(self._gate_case(lambda p=payload: (self._arm(), self._slow(payload=p), self._fast())), hex(cal_id))
+
+  def test_gate_cal_id_only_on_ident(self):
+    # bytes 5-6 are the CAL_ID on IDENT only: any value on another page is payload
+    for page in (angle.Page.LAW, angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR, angle.Page.SPEED):
+      self.assertTrue(self._gate_case(lambda p=page: (self._arm(), self._slow(page=p, payload=[0x06, 0x12, 0x34]), self._fast())), page)
+
+  def test_gate_event_reasons(self):
+    # revision 2.4: reason 12 CALL_GAP comes on a restart frame (counter 0) and reason 13 STATE_FAULT with ARMED 0:
+    # neither is fresh on its own, and either ends DRIVE at once (the panda reads the flags and the counter only)
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._slow(counter=0), self._fast_ctr(0, reason=12, armed=False))))
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._slow(counter=0), self._fast_ctr(0, reason=12, armed=True))))
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._fast(reason=13, armed=False))))
 
   def test_gate_build_byte_only_on_ident(self):
     # byte 4 is payload on every other page: any value there is fine
@@ -660,11 +689,13 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     # refused by can_transmit missing, two counter-0 frames per run), 4 ms per EPS tick: after every row, DRIVE passes exactly when the
     # contract (car/mazda/tests/test_mazda_angle.py contract_ready) says so, and so it does 36 ms after the
     # last row of each stream (the age window, checked to the microsecond by test_gate_stale_armed)
-    from opendbc.car.mazda.tests.test_mazda_angle import _telemetry, contract_ready
+    from opendbc.car.mazda.tests.test_mazda_angle import _telemetry, contract_ready, rebadge
     data, _ = _telemetry()
     allowed = closing = 0
     for name, stream in data["streams"].items():
       expect = contract_ready(stream)
+      # the spec's vectors use test calibrations: the gate's contract is under test here, the CAL_ID list has its own
+      stream = rebadge(stream, CAL_ID)
       self.setUp()
       self.auto_fb = False
       self._reset_speed_measurement(20)
@@ -680,8 +711,10 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
         if fh is not None:
           self._rx_raw(angle.FB_FAST_ADDR, bytes.fromhex(fh))
         self.safety.set_desired_angle_last(0)
-        # the gate is under test, not the counter: never repeat the last counter that went out
+        # the gate is under test, not the counter: never repeat the last counter that went out; nor the message rate:
+        # a probe on every row is up to 250 Hz where every call is a gap (golden stress, 4 ms rows)
         self.cmd_ctr = self.safety.safety_a.state.mazda_angle_tx_ctr
+        self.safety.safety_a.state.rt_angle_msgs = self.safety.safety_b.state.rt_angle_msgs = 0   # both redundant copies
         ok = self._drive(0, increment_timer=False)
         self.assertEqual(exp, ok, (name, tick))
         # a frame with ARMED = 0 after one that allowed DRIVE (a closing frame among them) ends it at once

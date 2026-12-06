@@ -5,7 +5,7 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Regenerates golden_m1/ from the angle EPS spec (zoompilot-research eps_angle/spec23, revision 2.3), which it
+Regenerates golden_m1/ from the angle EPS spec (zoompilot-research eps_angle/spec24, revision 2.4), which it
 only reads:
 
 - frames_m1.json, logged_243.json: byte-for-byte copies of spec/tests/golden/ (0x243 frames).
@@ -23,7 +23,7 @@ only reads:
   [EPS_SPEC_DIR=<spec folder>] python opendbc/car/mazda/tests/gen_golden_m1.py [--check]
 
 EPS_SPEC_DIR is the one switch for every spec import in these tests (SPEC_DIR below); it defaults to
-../zoompilot-research/eps_angle/spec23 beside this repo. spec/ (2.1) and spec22/ (2.2) must not be used. --check
+../zoompilot-research/eps_angle/spec24 beside this repo. spec/ (2.1), spec22/ (2.2) and spec23/ (2.3) must not be used. --check
 writes nothing and exits 1 if any output would change.
 """
 import hashlib
@@ -34,7 +34,7 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GOLDEN = os.path.join(HERE, "golden_m1")
-DEFAULT_SPEC = os.path.join(HERE, "../../../../../zoompilot-research/eps_angle/spec23")
+DEFAULT_SPEC = os.path.join(HERE, "../../../../../zoompilot-research/eps_angle/spec24")
 SPEC_DIR = os.path.abspath(os.environ.get("EPS_SPEC_DIR", DEFAULT_SPEC))
 COPIES = ("frames_m1.json", "logged_243.json")
 FB_FAST_ADDR, FB_SLOW_ADDR = 0x6B2, 0x6B3

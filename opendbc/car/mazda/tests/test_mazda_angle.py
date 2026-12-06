@@ -8,8 +8,8 @@ The angle EPS (wire protocol M1), car side: the frame builder against the spec's
 telemetry decode against the spec's own decode, detection, the feedback interlock, openpilot's reference
 check and the sender.
 
-golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec23/tests/golden/frames_m1.json and
-logged_243.json (SHA256 below), and telemetry_m1.json (layout 4, spec revision 2.3): the 0x6B2 / 0x6B3
+golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec24/tests/golden/frames_m1.json and
+logged_243.json (SHA256 below), and telemetry_m1.json (layout 4, spec revision 2.4): the 0x6B2 / 0x6B3
 streams of the spec's tick vectors as they reach the bus (closing frames included, frames can_transmit
 refused left out) and the spec's own decode of every frame. All three come from gen_golden_m1.py; never edit
 them by hand.
@@ -38,6 +38,7 @@ SOURCE_SHA256 = {
 }
 ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
 STOCK_FW = b'KSD5-3210X-C-00' + b'\x00' * 9
+CAL_ID = 0xBC7B   # cal_first_drive: on the allow-list (angle.CAL_IDS)
 
 
 def _load(name):
@@ -61,7 +62,7 @@ def slow(counter=0, page=Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_V
          auth_clip=False):
   """A layout 4 0x6B3. payload: bytes 4-6, default the IDENT page's BUILD and a CAL_ID (zeros on other pages)."""
   if payload is None:
-    payload = [build, 0x15, 0x0D] if page == Page.IDENT else [0, 0, 0]
+    payload = [build, *CAL_ID.to_bytes(2, "big")] if page == Page.IDENT else [0, 0, 0]
   return _fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF),
                                         ((page << 5) | (int(tgt_clamp) << 4) | (int(auth_clip) << 3)) & 0xFF, 0, 0, *payload])
 
@@ -174,9 +175,9 @@ SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 class TestTelemetry:
   def test_golden_is_layout_4(self):
     data, frames = _telemetry()
-    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x05)
+    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x06)
     assert len(frames) > 1000
-    assert len(data["streams"]) == len(data["sources_sha256"]) == 25
+    assert len(data["streams"]) == len(data["sources_sha256"]) == 35
 
   def test_speed_margin_is_the_specs(self):
     # the speed allowance the EPS rows were made with (spec consts.CLAMP_SPEED_MARGIN_RAW), carried by the golden:
@@ -270,7 +271,8 @@ class TestTelemetry:
     # ends after it), and the divider restarts there. A frame can_transmit refused is missing from the
     # bus: the counters jump over it, and only there.
     data, _ = _telemetry()
-    restarts = closing = short = pairs = 0
+    restarts = closing = short = pairs = blind = gap_runs = 0
+    zero_start = zero_gaps = 0
     for name, stream in data["streams"].items():
       refused = {tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs}
       rows = []
@@ -290,13 +292,16 @@ class TestTelemetry:
           (prev[1]["armed"] and not f["armed"]) or (f["fault"] and not prev[1]["fault"]) or nxt is None or nxt["counter"] == angle.CTR_RESTART)
         if f["counter"] == angle.CTR_RESTART:
           if zeros == 0:
-            zero_start = prev[0] if prev is not None else -1
+            zero_start, zero_gaps = (prev[0] if prev is not None else -1), 0
           zeros += 1
+          zero_gaps += f["reason"] == Reason.CALL_GAP
         elif zeros:
-          # two counter-0 frames per run, one of them only where can_transmit refused the other
+          # two counter-0 frames per run, one of them only where can_transmit refused the other; revision 2.4: more
+          # where every call is a detected call gap (reason 12 on each, golden stress), since each restarts the run
           lost = sum(1 for t in refused if zero_start < t < tick)
-          assert zeros == 2 or (zeros == 1 and lost >= 1), (name, tick, zeros)
+          assert zeros == 2 or (zeros == 1 and lost >= 1) or zero_gaps >= zeros - 1, (name, tick, zeros)
           pairs += zeros == 2
+          gap_runs += zeros > 2
           zeros = 0
         closing += is_closing
         if f["counter"] == angle.CTR_RESTART:
@@ -311,7 +316,12 @@ class TestTelemetry:
           for _ in range(missed + 1):
             c = angle.next_counter(c)
           assert f["counter"] == c, (name, tick)
-          if missed == 0:
+          if missed == 0 and name == "alias50" and gap > 3:
+            # revision 2.4's documented blind case (alias50 episode B): the words a gap of 51200 passes leaves, forced,
+            # so the run goes on with the next counter after the silence. The receiver's age limits and the sender's
+            # STANDBY hold cover it (TestRevision24.test_silence_without_restart_needs_standby)
+            blind += 1
+          elif missed == 0:
             assert gap == 3 or (gap in (1, 2) and is_closing), (name, tick, gap)
             short += gap in (1, 2)
         if f["reason"] == Reason.STEERING:
@@ -321,6 +331,7 @@ class TestTelemetry:
     # some of them off the 3-tick divider
     assert restarts > len(data["streams"])
     assert closing > 10 and short >= 5 and pairs >= len(data["streams"])
+    assert blind == 1 and gap_runs >= 1
 
 
 # ---- detection ----
@@ -552,7 +563,7 @@ class TestFeedback:
     assert not fb.ready
 
   def test_build_and_layout(self):
-    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x06), slow(4, build=0x00),  # wrong build
+    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x05), slow(0, build=0x07), slow(4, build=0x00),  # wrong build
            slow(4, Page.LAW, layout=1), slow(4, layout=2), slow(4, Page.SPEED, layout=3), slow(4, layout=3), slow(4, layout=5),
            slow(4, layout=0),  # wrong layout (3 is revision 2.2's)
            slow(0, Page.LOOP), slow(0, Page.LAW), slow(0, Page.SPEED),  # a run that does not start on IDENT
@@ -577,7 +588,7 @@ class TestFeedback:
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, Page.LAW, payload=[0x80, 0x85, 0xFE]))])
     assert fb.pages[Page.LAW]["authority"] == 0x80
     assert fb.pages[Page.LAW]["law_latched"] and fb.pages[Page.LAW]["law_gain"] == 5 and fb.pages[Page.LAW]["driver"] == -2
-    assert fb.cal_id == 0x150D
+    assert fb.cal_id == CAL_ID
 
   def test_cal_invalid_is_permanent(self):
     fb = _ready_fb()
@@ -1007,6 +1018,21 @@ def _hex(h):
   return bytes.fromhex(h) if h is not None else None
 
 
+def rebadge(stream, cal_id=CAL_ID):
+  """The stream with every IDENT page's CAL_ID set to cal_id (checksum redone). The spec's vectors use many test
+  calibrations; the receiver contract is what the stream tests are about, the allow-list has its own tests."""
+  out = []
+  for tick, fh, sh in stream:
+    if sh is not None:
+      d = bytearray(bytes.fromhex(sh))
+      if d[1] >> 5 == Page.IDENT:
+        d[5:7] = cal_id.to_bytes(2, "big")
+        d[7] = angle.fb_checksum(angle.FB_SLOW_ADDR, d)
+      sh = bytes(d).hex()
+    out.append([tick, fh, sh])
+  return out
+
+
 class TestSpecStreams:
   """The spec's own telemetry streams through AngleFeedback, frame by frame, against the contract."""
 
@@ -1017,6 +1043,7 @@ class TestSpecStreams:
       expect = contract_ready(stream, jump_drops=True)
       panda = contract_ready(stream)
       assert all(p or not e for e, p in zip(expect, panda, strict=True)), name   # never looser than the panda
+      stream = rebadge(stream)
       fb = AngleFeedback()
       sas = 0.
       for (_tick, fh, sh), exp in zip(stream, expect, strict=True):
@@ -1551,3 +1578,143 @@ class TestCause22:
     _feed(fb, [(angle.FB_FAST_ADDR, fast(2, fault=True))])
     assert fb.cause == angle.Cause.EPS_FAULT
     assert _ready_fb().cause == angle.Cause.NONE
+
+
+def _spec24_cal_ids():
+  """{name: CAL_ID} recomputed from the spec's own calibrations (cal_sources.load, serialise_cal, cal_id_of)."""
+  import importlib.util
+  import sys
+  sys.dont_write_bytecode = True
+  sys.path.insert(0, SPEC)
+  try:
+    mods = {}
+    for name in ("consts", "cal_sources"):
+      s = importlib.util.spec_from_file_location(name, os.path.join(SPEC, name + ".py"))
+      assert s is not None and s.loader is not None
+      mods[name] = importlib.util.module_from_spec(s)
+      sys.modules[name] = mods[name]
+      s.loader.exec_module(mods[name])
+    C, S = mods["consts"], mods["cal_sources"]
+    return {name: C.cal_id_of(C.serialise_cal(S.load(name))) for name in angle.CAL_IDS.values()}
+  finally:
+    sys.path.remove(SPEC)
+    for name in ("consts", "cal_sources"):
+      sys.modules.pop(name, None)
+
+
+class TestRevision24:
+  """Spec revision 2.4: BUILD 0x06, reasons 12 CALL_GAP and 13 STATE_FAULT, the CAL_ID allow-list."""
+
+  @pytest.mark.skipif(not os.path.isfile(os.path.join(SPEC, "cal_sources.py")), reason="the eps_angle spec is not beside this repo")
+  def test_cal_ids_are_the_specs(self):
+    assert _spec24_cal_ids() == {name: cid for cid, name in angle.CAL_IDS.items()}
+
+  def test_cal_ids_match_the_panda(self):
+    # mazda.h MAZDA_ANGLE_CAL_IDS is the same list, in the same order
+    import re
+    with open(os.path.join(os.path.dirname(angle.__file__), "../../safety/modes/mazda.h")) as f:
+      src = f.read()
+    body = re.search(r"MAZDA_ANGLE_CAL_IDS\[\] = \{(.*?)\};", src, re.S).group(1)
+    assert [int(x, 16) for x in re.findall(r"0x([0-9A-F]{4})U", body)] == list(angle.CAL_IDS)
+
+  @pytest.mark.parametrize("cal_id", [0x0000, 0x150D, 0xBC7A, 0x4586, 0xB3F7, 0x07B6, 0xFFFF])
+  def test_unknown_cal_refuses_drive(self, cal_id):
+    # 0x4586 / 0xB3F7 / 0x07B6: the same tunes built for revision 2.3 (CAL_VERSION 4)
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[angle.BUILD_ID, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
+    assert not fb.ready and not fb.eps_ready and fb.permanent_fault and fb.cause == angle.Cause.CAL_UNKNOWN
+    # sticky: a listed CAL_ID afterwards does not clear it
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(4)), (angle.FB_FAST_ADDR, fast(4))])
+    assert not fb.ready and fb.permanent_fault
+
+  @pytest.mark.parametrize("cal_id", list(angle.CAL_IDS))
+  def test_listed_cal_is_accepted(self, cal_id):
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[angle.BUILD_ID, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
+    assert fb.ready and not fb.permanent_fault and fb.cal_id == cal_id
+
+  def test_spec_streams_by_their_own_cal_id(self):
+    # unrebadged, every spec stream on a listed calibration is accepted and every other one refused for good
+    data, _ = _telemetry()
+    listed = refused = 0
+    for name, stream in data["streams"].items():
+      fb = AngleFeedback()
+      for _tick, fh, sh in stream:
+        _feed(fb, [(a, d) for a, d in ((angle.FB_SLOW_ADDR, _hex(sh)), (angle.FB_FAST_ADDR, _hex(fh))) if d is not None])
+      assert fb.cal_id is not None, name
+      if fb.cal_id in angle.CAL_IDS:
+        assert not fb.cal_bad and not fb.permanent_fault, name
+        listed += 1
+      else:
+        assert fb.cal_bad and fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.CAL_UNKNOWN, name
+        refused += 1
+    assert listed >= 15 and refused >= 10
+
+  def _engaged(self):
+    r = Run()
+    for _ in range(angle.STANDBY_HOLD_FRAMES + 1):
+      r.step()
+    assert r.s.drive
+    for _ in range(3):
+      assert r.step(reason=Reason.STEERING)[0] == angle.MODE_DRIVE
+    return r
+
+  @pytest.mark.parametrize("armed", [False, True])
+  def test_call_gap_ends_drive_and_rearms(self, armed):
+    # reason 12 comes on a restart frame (counter 0, IDENT): ARMED 0 as protocol_m1.md says, or ARMED 1 where that call
+    # also took a STANDBY (spec golden alias50, ticks 200 and 670). Either way: STANDBY at once, named, then the run
+    # restarts and DRIVE needs the reference estimate and the STANDBY hold again
+    r = self._engaged()
+    r.fb.add_frame(angle.FB_SLOW_ADDR, slow(0))
+    assert r.restart(reason=Reason.CALL_GAP, armed=armed) == (angle.MODE_STANDBY, 0)
+    assert r.s.cause == angle.Cause.CALL_GAP and r.fb.cause == angle.Cause.CALL_GAP and r.fb.call_gaps == 1
+    assert not r.fb.ready and not r.fb.permanent_fault
+    r.ctr = 0   # the run's second counter-0 frame
+    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES + 1)]
+    first = modes.index(angle.MODE_DRIVE)
+    assert first >= angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES - 2 and r.fb.cause == angle.Cause.NONE
+
+  def test_state_fault_ends_drive_and_rearms(self):
+    # reason 13 comes with the ordinary counter and ARMED 0; the next call restarts the run (counter 0) with the
+    # reference re-latched (REF_LATCHED 0 until it is)
+    r = self._engaged()
+    assert r.step(reason=Reason.STATE_FAULT, armed=False)[0] == angle.MODE_STANDBY
+    assert r.s.cause == angle.Cause.STATE_FAULT and r.fb.state_faults == 1 and not r.fb.permanent_fault
+    r.fb.add_frame(angle.FB_SLOW_ADDR, slow(0))
+    r.restart(reason=Reason.MODE_SWITCH_PENDING, armed=False, ref_latched=False)
+    r.ctr = 0
+    for _ in range(2):
+      assert r.step(reason=Reason.MODE_SWITCH_PENDING, armed=False, ref_latched=False)[0] == angle.MODE_STANDBY
+    assert r.fb.cause == angle.Cause.ANGLE_INVALID
+    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES + 1)]
+    assert modes[-1] == angle.MODE_DRIVE and modes.index(angle.MODE_DRIVE) >= angle.REF_OFFSET_SAMPLES
+
+  @pytest.mark.parametrize("reason", [Reason.CALL_GAP, Reason.STATE_FAULT])
+  def test_event_reasons_never_keep_drive(self, reason):
+    assert reason not in angle.DRIVE_REASONS
+    r = self._engaged()
+    # even with the flags right and the counter continuing (not a frame the spec sends), and inside the engage grace,
+    # the reason alone ends DRIVE at once
+    assert r.s.drive_frames < angle.ENGAGE_GRACE_FRAMES
+    assert r.step(reason=reason)[0] == angle.MODE_STANDBY
+    assert r.s.cause == {Reason.CALL_GAP: angle.Cause.CALL_GAP, Reason.STATE_FAULT: angle.Cause.STATE_FAULT}[reason]
+
+  def test_event_cause_ages_out(self):
+    r = self._engaged()
+    r.fb.add_frame(angle.FB_SLOW_ADDR, slow(0))
+    r.restart(reason=Reason.CALL_GAP, armed=False)
+    assert r.fb.cause == angle.Cause.CALL_GAP
+    for _ in range(round(angle.FB_HOST_MAX_AGE_S / 0.01) + 1):
+      r.step(fresh=False)
+    assert r.fb.cause == angle.Cause.NO_TELEMETRY
+
+  def test_silence_without_restart_needs_standby(self):
+    # revision 2.4's blind case (alias50 episode B): after 212 ms of silence the run goes on with the next counter,
+    # ARMED, as if nothing happened. The host age limit ends DRIVE during the silence, and the sender then needs
+    # STANDBY_HOLD_FRAMES of STANDBY taken before any DRIVE: the EPS gets a fresh STANDBY first
+    r = self._engaged()
+    for _ in range(21):
+      r.step(reason=Reason.STEERING, fresh=False)
+    assert not r.s.drive
+    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(4 * angle.STANDBY_HOLD_FRAMES)]
+    assert angle.MODE_DRIVE in modes and modes.index(angle.MODE_DRIVE) >= angle.STANDBY_HOLD_FRAMES

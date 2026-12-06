@@ -854,14 +854,14 @@ CM_ SG_ 1714 THETA "EPS angle relative to its latched reference, sign of 0x082; 
 CM_ SG_ 1714 REF "shaped reference of the EPS loop, sign of 0x082";
 CM_ SG_ 1714 RUNNING "the EPS is steering (REASON 0)";
 CM_ SG_ 1714 ARMED "a DRIVE frame would be acted on now: a good STANDBY since the last exit, no latched fault, calibration valid. Layout 1 had CLAMP here";
-CM_ SG_ 1714 REASON "0 STEERING, 1 NO_REQUEST, 2 MODE_SWITCH_PENDING, 3 PROTOCOL, 4 JUMP, 5 STALE, 6 ANGLE_INVALID, 7 AUTHORITY_ZERO, 8 STOCK_INHIBIT, 9 ANGLE_MISMATCH, 10 CAL_INVALID, 11 SPEED_INVALID";
+CM_ SG_ 1714 REASON "0 STEERING, 1 NO_REQUEST, 2 MODE_SWITCH_PENDING, 3 PROTOCOL, 4 JUMP, 5 STALE, 6 ANGLE_INVALID, 7 AUTHORITY_ZERO, 8 STOCK_INHIBIT, 9 ANGLE_MISMATCH, 10 CAL_INVALID, 11 SPEED_INVALID, 12 CALL_GAP (revision 2.4), 13 STATE_FAULT (revision 2.4)";
 CM_ SG_ 1714 COUNTER "0 on the first two frames of a run (after power-up, a stock-mode tick or a call gap), then 1..15, next = c % 15 + 1";
 CM_ BO_ 1715 "EPS angle mode M1 status, layout 4, on the same EPS tick as 1714, paged on PAGE: LOOP, MOTOR, TBAR, LAW, LOOP, MOTOR, SPEED, IDENT; a run starts with two IDENT. CHECKSUM = ~(bytes 0-6 + 0x06 + 0xB3)";
 CM_ SG_ 1715 LAYOUT "telemetry layout, 4";
 CM_ SG_ 1715 COUNTER "same value as the 1714 of the same EPS tick";
 CM_ SG_ 1715 PAGE "0 IDENT, 1 LAW, 2 LOOP, 3 MOTOR, 4 TBAR, 5 SPEED";
 CM_ SG_ 1715 SLOT "torque slot written this tick, native EPS sign (opposite of 0x082), for logging only";
-CM_ SG_ 1715 BUILD "EPS angle firmware build, 0x05 = revision 2.3 (0x04 = revision 2.2, 0x03 = revision 2.1, 0x02 = revision 2)";
+CM_ SG_ 1715 BUILD "EPS angle firmware build, 0x06 = revision 2.4 (0x05 = revision 2.3, 0x04 = revision 2.2, 0x03 = revision 2.1, 0x02 = revision 2)";
 CM_ SG_ 1715 AUTH_CLIP "layout 4: the loop output saturated on the authority table A(v), which was below both d_max and the stock limit (layout 3 had SHAPER_CLAMP here)";
 CM_ SG_ 1715 CAL_ID "CRC-16/CCITT-FALSE of the EPS calibration block";
 CM_ SG_ 1715 DRIVER "driver torque, 0x240 counts, sign of 0x082";
@@ -907,3 +907,4 @@ VAL_ 540 RADAR_HAS_LEAD 0 "NO LEAD" 1 "HAS LEAD" ;
 VAL_ 540 RADAR_LEAD_RELATIVE_DISTANCE 0 "NO LEAD" 1 "FARTHEST" 2 "4" 3 "3" 4 "2" 5 "NEAREST" ;
 VAL_ 1143 LEFT_BS_STATUS 0 "No object detected" 1 "Object detected in left blindspot" 2 "Object detected in left blindspot with blinker - warning"
 VAL_ 1143 RIGHT_BS_STATUS 0 "No object detected" 1 "Object detected in right blindspot" 2 "Object detected in right blindspot with blinker - warning"
+VAL_ 1714 REASON 0 "STEERING" 1 "NO_REQUEST" 2 "MODE_SWITCH_PENDING" 3 "PROTOCOL" 4 "JUMP" 5 "STALE" 6 "ANGLE_INVALID" 7 "AUTHORITY_ZERO" 8 "STOCK_INHIBIT" 9 "ANGLE_MISMATCH" 10 "CAL_INVALID" 11 "SPEED_INVALID" 12 "CALL_GAP" 13 "STATE_FAULT" ;

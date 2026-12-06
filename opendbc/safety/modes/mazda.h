@@ -60,8 +60,8 @@
 // forwarded, openpilot's STANDBY at the wheel (the inactive frame other brands may always send) still reaches the
 // EPS: it steers nothing and ends the angle loop at once. DRIVE stays refused, and 0x440 stays the camera's.
 #define MAZDA_ANGLE_RELEASE_MAX 100000U  // us
-// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD on page IDENT
-#define MAZDA_ANGLE_BUILD        0x05U
+// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (spec revision 2.4)
+#define MAZDA_ANGLE_BUILD        0x06U
 #define MAZDA_ANGLE_LAYOUT       0x4U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
 #define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 4
@@ -141,6 +141,21 @@ static bool mazda_angle_fb_checksum_valid(const CANPacket_t *msg) {
 
 static bool mazda_openpilot_controlling(void);
 
+// The calibrations DRIVE is allowed with (car/mazda/angle.py CAL_IDS, the same list, checked by test): the IDENT page's
+// CAL_ID is the calibration block's CRC, so any other block (another tune, a test calibration) is refused like a wrong build
+static bool mazda_angle_cal_known(uint16_t cal_id) {
+  static const uint16_t MAZDA_ANGLE_CAL_IDS[] = {
+    0xBC7BU,  // cal_first_drive
+    0x7010U,  // cal_fd_v3
+    0x083AU,  // cal_target_v3
+  };
+  bool known = false;
+  for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_CAL_IDS) / sizeof(MAZDA_ANGLE_CAL_IDS[0])); i++) {
+    known = known || (MAZDA_ANGLE_CAL_IDS[i] == cal_id);
+  }
+  return known;
+}
+
 // The angle EPS's telemetry. Not an rx check: it exists only while the EPS is in angle mode on the
 // stock LKAS output path, and its absence must not invalidate the mode, only keep DRIVE out.
 static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
@@ -189,10 +204,12 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       const uint8_t counter = msg->data[0] & 0xFU;
       const uint8_t page = msg->data[1] >> 5;
       const bool ident = (page == MAZDA_ANGLE_PAGE_IDENT);
-      // LAYOUT on every frame, a page layout 4 has, the build on IDENT, and a run that starts on IDENT
+      // LAYOUT on every frame, a page layout 4 has, the build and a known calibration on IDENT, and a run that
+      // starts on IDENT
       bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);
       if (ident) {
-        status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);
+        const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 5, 2);
+        status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD) && mazda_angle_cal_known(cal_id);
       } else {
         status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);
       }

@@ -3,10 +3,11 @@
 Status: written and bench-tested only (unit, stack and negative-control tests in this repo). Nothing here
 has run on a car, an EPS, a comma device or a CAN bus.
 
-The wire protocol is zoompilot-research `eps_angle/spec23/protocol_m1.md`, revision 2.3: the 0x243 command
+The wire protocol is zoompilot-research `eps_angle/spec24/protocol_m1.md`, revision 2.4: the 0x243 command
 frame of revision 1, telemetry layout 4 (0x6B2 ARMED, two counter-0 frames per run, paged 0x6B3 with page 5
 SPEED, `AUTH_CLIP` in 0x6B3 byte 1 bit 3, `SHAPER_CLAMP` on page MOTOR), closing frames, reason 11 SPEED_INVALID,
-the 4-count (2.0 km/h) speed allowance of the EPS rows, and BUILD 0x05. This page covers what this repo adds on top of it: detection, the frame builder, the
+the 4-count (2.0 km/h) speed allowance of the EPS rows, reasons 12 CALL_GAP and 13 STATE_FAULT, BUILD 0x06, and this
+side's CAL_ID allow-list. This page covers what this repo adds on top of it: detection, the frame builder, the
 controller's state machine, the telemetry interlock, openpilot's own reference check and the panda rules.
 
 ## What was added
@@ -44,7 +45,7 @@ The modified image reports F188 `KSD5+3210X+C+00` (stock `KSD5-3210X-C-00`). The
 - any other EPS version with a `+` in it, or the angle image in any other body: `dashcamOnly`. The panda row is the CX-5 2022's vehicle model, and an unknown modified image's torque behaviour is unknown.
 - every stock EPS: unchanged.
 
-F188 is the same for every build of the angle image, so the build is checked at run time, on both the car side and the panda: DRIVE needs a 0x6B3 IDENT page with `BUILD 0x05` (revision 2.3; 0x04 and older are refused), and every 0x6B3 must be `LAYOUT 4` (layout 3 is revision 2.2's), a page layout 4 has (0-5), and IDENT if its counter is 0 (a run starts with IDENT). Any other 0x6B3 blocks DRIVE until the panda mode is set again (car side: `steerFaultPermanent`). A revision 1 EPS (layout 1) fails this on its first 0x6B3.
+F188 is the same for every build of the angle image, so the build is checked at run time, on both the car side and the panda: DRIVE needs a 0x6B3 IDENT page with `BUILD 0x06` (revision 2.4; 0x05 and older are refused) and a `CAL_ID` on the list (`angle.CAL_IDS` and `mazda.h` `MAZDA_ANGLE_CAL_IDS`, the same three: 0xBC7B cal_first_drive, 0x7010 cal_fd_v3, 0x083A cal_target_v3, recomputed from the spec by test; any other id is refused and sticky like a wrong build, car side `steerFaultPermanent` with `Cause.CAL_UNKNOWN`), and every 0x6B3 must be `LAYOUT 4` (layout 3 is revision 2.2's), a page layout 4 has (0-5), and IDENT if its counter is 0 (a run starts with IDENT). Any other 0x6B3 blocks DRIVE until the panda mode is set again (car side: `steerFaultPermanent`). A revision 1 EPS (layout 1) fails this on its first 0x6B3.
 
 ## The frame
 
@@ -112,6 +113,9 @@ Car side (DRIVE drops to STANDBY on the next frame, then the hold starts over):
 | no 0x6B3 IDENT page yet | no DRIVE |
 | 0x6B3 with another layout, another build on IDENT, page 5-7, or a run not starting on IDENT | no DRIVE for the drive, `steerFaultPermanent` |
 | `REASON CAL_INVALID` with `FAULT` | `steerFaultPermanent` |
+| an IDENT page with a `CAL_ID` not on the list | no DRIVE for the drive, `steerFaultPermanent`, `Cause.CAL_UNKNOWN` |
+| reason 12 `CALL_GAP` (a restart frame: counter 0, IDENT, normally `ARMED` 0) | STANDBY at once, inside the engage window too; `Cause.CALL_GAP` while it is the latest frame, logged (`carlog`, `call_gaps`); then a new run: reference estimate and hold again |
+| reason 13 `STATE_FAULT` (ordinary counter, `ARMED` 0; the EPS re-initialises on its next call) | STANDBY at once; `Cause.STATE_FAULT`, logged as an error (`state_faults`); the next run re-latches the reference |
 | reason 11 `SPEED_INVALID`, or `SPEED_BAD` on the SPEED page (the EPS stays ARMED; not a fault) | no DRIVE, `Cause.SPEED_INVALID` |
 | no SPEED page in this run yet, or the latest older than 250 ms | no DRIVE, `Cause.SPEED_UNKNOWN` |
 | `|SPD_USED - ENGINE_DATA|` over 2.0 km/h (the spec's allowance), judged on each SPEED page; back at or under 1.0 km/h | no DRIVE until then, `Cause.SPEED_MISMATCH` |
@@ -135,7 +139,7 @@ Panda (`MAZDA_PARAM_ANGLE`), every 0x243 on bus 0 is refused unless all of:
 - DRIVE only: absolute target at most 4700 (the model alone allows more below about 5 m/s), and at most 25 (2.5 deg) from its last angle (250 deg/s at 100 Hz; the model alone allows 100 deg a frame at a crawl), checked before the model moves the last angle.
 - not controlling: refused, so the camera owns 0x243, except a STANDBY at the wheel (the inactive frame, which passes every check above) for at most 100 ms after openpilot's last 0x243 while it was steering and only until the camera's first 0x243 is forwarded (`MAZDA_ANGLE_RELEASE_MAX`, review F5). Without camera frames the EPS otherwise steered toward its last target until its 100 ms STALE window (188.6 ms until its output was 0 at 5 m/s, 9.7 deg of reference travel in the co-simulation); with the release frame it stops at once (at most 2 ticks, 0.6 deg). 0x440 and DRIVE stay refused. With camera frames the window closes on the first one, so at most one or two of openpilot's frames precede it, as at any disengage today.
 - every frame: its counter differs from the last 0x243 that reached the EPS (openpilot's last passed frame, or the camera's last forwarded one while openpilot was not controlling). The EPS ignores a repeat and latches STALE after 100 ms of them (review F8). Frames the panda refused do not count. Torque configs: no counter rule.
-- DRIVE only, the gate (`mazda_angle_drive_ready`): the latest good 0x6B2 fresh by the counter rule above (`MAZDA_ANGLE_FB_STREAK` 2), at most 36 ms old (`MAZDA_ANGLE_FB_MAX_AGE`), with `ARMED` 1, `REF_LATCHED` 1, `FAULT` 0 and no counter 0 or bad flags since; a good 0x6B3 IDENT page with `BUILD 0x05` seen and no good 0x6B3 this mode does not speak (sticky, see Detection); a 0x082 with a good checksum at most 50 ms old; a 0x202 ENGINE_DATA at most 50 ms old (`MAZDA_ANGLE_SPEED_MAX_AGE`).
+- DRIVE only, the gate (`mazda_angle_drive_ready`): the latest good 0x6B2 fresh by the counter rule above (`MAZDA_ANGLE_FB_STREAK` 2), at most 36 ms old (`MAZDA_ANGLE_FB_MAX_AGE`), with `ARMED` 1, `REF_LATCHED` 1, `FAULT` 0 and no counter 0 or bad flags since; a good 0x6B3 IDENT page with `BUILD 0x06` and a listed `CAL_ID` seen and no good 0x6B3 this mode does not speak (sticky, see Detection); a 0x082 with a good checksum at most 50 ms old; a 0x202 ENGINE_DATA at most 50 ms old (`MAZDA_ANGLE_SPEED_MAX_AGE`).
 - why the 0x202 age (spec22 ERRATA E4): 0x202 is the EPS's speed as well as the panda's. When it stops, both hold the last speed and evaluate their rows there while the car may be accelerating; the EPS notices after about 1.0 s, the generic rx check after 1.0 to 2.0 s (1 s lag, read in the 1 Hz `safety_tick`). 0x202 is 100 Hz, so 50 ms is five periods: one or two frames late or lost on a loaded bus never trip it, and it ends inside the 60 ms the panda's six-sample speed window spans. STANDBY is not gated on it. Measured in the stack harness (rev22_checks `e4_speed_loss.py`), a sender that keeps DRIVE on a dead 0x202 gets its last DRIVE through 50 ms after the last frame (1000 ms without the gate, where the harness ticks safety at 100 Hz).
 - openpilot controlling (unchanged rule).
 
