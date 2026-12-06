@@ -180,8 +180,8 @@ MUTANTS = [
   ("meas_offset", M, "from_offset(GET_BYTES_BE(msg, 2, 2) >> 1, 16000)", "from_offset(GET_BYTES_BE(msg, 2, 2) >> 1, 16001)"),
   ("meas_not_rx_check", M,
    ("    {.msg = {{MAZDA_STEER,        0, 8, 67U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, " +
-    "{ 0 }, { 0 }}},\n  };\n\n  // CRZ_CTRL"),
-   "  };\n\n  // CRZ_CTRL"),
+    "{ 0 }, { 0 }}},\n" + WHEEL_SPEEDS_RX + "  };\n\n  // CRZ_CTRL"),
+   WHEEL_SPEEDS_RX + "  };\n\n  // CRZ_CTRL"),
   ("row_steer_ratio", M, ".steer_ratio = 18.1f,", ".steer_ratio = 18.0f,"),
   ("row_wheelbase", M, ".wheelbase = 2.698f,", ".wheelbase = 2.7f,"),
   ("row_slip_factor", M, ".slip_factor = -0.0006216761363459784f,", ".slip_factor = -0.0005f,"),
