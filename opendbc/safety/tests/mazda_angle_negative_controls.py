@@ -5,7 +5,7 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 2): each
+Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 3, spec revision 2.2): each
 mutant below is a deliberate, plausible bug in the angle path, built from a temp copy (the worktree is
 never edited). The safety library is rebuilt from a patched copy of
 opendbc/safety in a temp dir and the Mazda safety tests run against it; every mutant must make at
@@ -43,40 +43,46 @@ MUTANTS = [
   ("gate_fb_age_doubled", M, "safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE)",
    "safety.mazda_angle_fb_ts) <= (2U * MAZDA_ANGLE_FB_MAX_AGE))"),
   ("gate_fb_age_off_by_one", M, "safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE)", "safety.mazda_angle_fb_ts) < MAZDA_ANGLE_FB_MAX_AGE)"),
-  # telemetry layout 2: counters, ARMED, freshness
+  # telemetry: counters, ARMED, freshness (the receiver contract, revision 2.2)
   ("ctr_next_layout1", M, "(counter == ((safety.mazda_angle_fb_counter % 15U) + 1U))",
    "(counter == ((safety.mazda_angle_fb_counter + 1U) & 0xFU))"),
   ("ctr_next_no_wrap", M, "(counter == ((safety.mazda_angle_fb_counter % 15U) + 1U))", "(counter == (safety.mazda_angle_fb_counter + 1U))"),
   ("ctr_seen_ignored", M, "} else if (safety.mazda_angle_fb_counter_seen && (counter ==", "} else if ((counter =="),
-  ("restart_alone_fresh", M, "        safety.mazda_angle_fb_streak = 1U;", "        safety.mazda_angle_fb_streak = 2U;"),
-  ("restart_continues_sequence", M, "        safety.mazda_angle_fb_streak = 1U;",
-   "        safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 0U);"),
+  # (a restart's streak of 1 vs 2, or kept, is now equivalent: a counter-0 frame drops the window by itself and the
+  # counter-1 frame after it is fresh in all three; restart_keeps_window below is the restart rule that matters)
+  ("restart_keeps_window", M, "if ((counter == MAZDA_ANGLE_CTR_RESTART) || !armed || !ref_latched || fault) {",
+   "if (!armed || !ref_latched || fault) {"),
   ("restart_is_a_jump", M, "if (counter == MAZDA_ANGLE_CTR_RESTART) {", "if (counter == 16U) {"),
   ("jump_keeps_streak", M, "        safety.mazda_angle_fb_streak = 0U;",
    "        safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 0U);"),
   ("streak_one", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    1U"),
   ("streak_three", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    3U"),
-  ("ok_ignores_streak", M, " && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK);", ";"),
-  ("armed_ignored", M, "safety.mazda_angle_fb_ok = armed && ref_latched", "safety.mazda_angle_fb_ok = (armed || true) && ref_latched"),
+  ("armed_ignored", M, "|| !armed || !ref_latched || fault) {", "|| (!armed && false) || !ref_latched || fault) {"),
   ("armed_wrong_bit", M, "const bool armed = GET_BIT(msg, 41U);", "const bool armed = GET_BIT(msg, 43U);"),
-  ("gate_ref_latched_ignored", M, "armed && ref_latched && !fault", "armed && (ref_latched || true) && !fault"),
-  ("gate_fault_ignored", M, "armed && ref_latched && !fault", "armed && ref_latched && (!fault || true)"),
-  # revision 2.1 closing frame: an unarmed frame must end the permission at once, not only stop renewing it
-  ("unarmed_frame_keeps_ok", M,
-   "safety.mazda_angle_fb_ok = armed && ref_latched && !fault && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK);",
-   ("safety.mazda_angle_fb_ok = (safety.mazda_angle_fb_ok && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK)) || " +
-    "(armed && ref_latched && !fault && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK));")),
+  ("gate_ref_latched_ignored", M, "|| !armed || !ref_latched || fault) {", "|| !armed || (!ref_latched && false) || fault) {"),
+  ("gate_fault_ignored", M, "|| !armed || !ref_latched || fault) {", "|| !armed || !ref_latched || (fault && false)) {"),
+  # an unarmed frame out of sequence must still end the permission at once (the closing frame)
+  ("unarmed_frame_keeps_ok_out_of_sequence", M,
+   "if ((counter == MAZDA_ANGLE_CTR_RESTART) || !armed || !ref_latched || fault) {",
+   "if ((counter == MAZDA_ANGLE_CTR_RESTART) || ((!armed || !ref_latched || fault) && (safety.mazda_angle_fb_streak >= 1U))) {"),
+  # F9: an out-of-sequence frame neither renews nor revokes; fresh only far enough into a sequence
+  ("fresh_out_of_sequence", M, "} else if (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK) {\n        safety.mazda_angle_fb_ok = true;",
+   "} else if (true) {\n        safety.mazda_angle_fb_ok = true;"),
+  ("jump_drops_window", M, "        safety.mazda_angle_fb_ts = safety_ts;\n      } else {\n      }",
+   "        safety.mazda_angle_fb_ts = safety_ts;\n      } else {\n        safety.mazda_angle_fb_ok = false;\n      }"),
   ("gate_fb_age_layout1", M, "#define MAZDA_ANGLE_FB_MAX_AGE   36000U", "#define MAZDA_ANGLE_FB_MAX_AGE   50000U"),
   # telemetry layout 2: 0x6B3
   ("layout_ignored", M, "bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);",
    "bool status_ok = ((layout == MAZDA_ANGLE_LAYOUT) || true) && (page <= MAZDA_ANGLE_PAGE_LAST);"),
   ("layout_only_on_ident", M, "bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);",
    "bool status_ok = ((layout == MAZDA_ANGLE_LAYOUT) || !ident) && (page <= MAZDA_ANGLE_PAGE_LAST);"),
-  ("layout_value_1", M, "#define MAZDA_ANGLE_LAYOUT       0x2U", "#define MAZDA_ANGLE_LAYOUT       0x1U"),
+  ("layout_value_2", M, "#define MAZDA_ANGLE_LAYOUT       0x3U", "#define MAZDA_ANGLE_LAYOUT       0x2U"),
+  ("page_last_4", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    4U"),
+  ("page_last_6", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    6U"),
   ("page_range_ignored", M, "(page <= MAZDA_ANGLE_PAGE_LAST);", "((page <= MAZDA_ANGLE_PAGE_LAST) || true);"),
   ("build_ignored_on_ident", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);",
    "status_ok = status_ok && ((msg->data[4] == MAZDA_ANGLE_BUILD) || true);"),
-  ("build_value_rev2", M, "#define MAZDA_ANGLE_BUILD        0x03U", "#define MAZDA_ANGLE_BUILD        0x02U"),
+  ("build_value_rev21", M, "#define MAZDA_ANGLE_BUILD        0x04U", "#define MAZDA_ANGLE_BUILD        0x03U"),
   ("build_checked_on_every_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
    "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && (msg->data[4] == MAZDA_ANGLE_BUILD);"),
   ("run_may_start_on_any_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
@@ -84,16 +90,33 @@ MUTANTS = [
   ("build_ok_from_any_page", M, "} else if (ident) {\n        safety.mazda_angle_build_ok = true;",
    "} else if (true) {\n        safety.mazda_angle_build_ok = true;"),
   ("gate_flag_bits_swapped", M, "const bool ref_latched = GET_BIT(msg, 42U);", "const bool ref_latched = GET_BIT(msg, 43U);"),
-  ("fb_checksum_ignored", M, "  return ((~sum) & 0xFFU) == (uint32_t)msg->data[7];\n}\n\n// The angle EPS's telemetry",
-   "  SAFETY_UNUSED(sum);\n  return true;\n}\n\n// The angle EPS's telemetry"),
+  ("fb_checksum_ignored", M, "  return ((~sum) & 0xFFU) == (uint32_t)msg->data[7];\n}\n\nstatic bool mazda_openpilot_controlling(void);",
+   "  SAFETY_UNUSED(sum);\n  return true;\n}\n\nstatic bool mazda_openpilot_controlling(void);"),
   ("fb_any_bus", M, "(msg->bus == (unsigned char)MAZDA_MAIN) && (GET_LEN(msg) == 8U) &&", "(GET_LEN(msg) == 8U) &&"),
-  ("gate_build_ignored", M, "return fb_fresh && meas_fresh && safety.mazda_angle_build_ok && !safety.mazda_angle_build_bad;",
-   "return fb_fresh && meas_fresh;"),
-  ("gate_build_not_sticky", M, "return fb_fresh && meas_fresh && safety.mazda_angle_build_ok && !safety.mazda_angle_build_bad;",
-   "return fb_fresh && meas_fresh && safety.mazda_angle_build_ok;"),
-  ("gate_meas_age_ignored", M, "return fb_fresh && meas_fresh &&", "return fb_fresh && (meas_fresh || true) &&"),
+  ("gate_build_ignored", M, "return fb_fresh && meas_fresh && speed_fresh && safety.mazda_angle_build_ok && !safety.mazda_angle_build_bad;",
+   "return fb_fresh && meas_fresh && speed_fresh;"),
+  ("gate_build_not_sticky", M, "return fb_fresh && meas_fresh && speed_fresh && safety.mazda_angle_build_ok && !safety.mazda_angle_build_bad;",
+   "return fb_fresh && meas_fresh && speed_fresh && safety.mazda_angle_build_ok;"),
+  # spec22 ERRATA E4: 0x202 is the EPS's speed too
+  ("speed_age_missing", M, "return fb_fresh && meas_fresh && speed_fresh &&", "return fb_fresh && meas_fresh && (speed_fresh || true) &&"),
+  ("speed_age_doubled", M, "#define MAZDA_ANGLE_SPEED_MAX_AGE 50000U", "#define MAZDA_ANGLE_SPEED_MAX_AGE 100000U"),
+  ("speed_ts_never_set", M, "      safety.mazda_angle_speed_ts = safety_ts;\n", ""),
+  ("gate_meas_age_ignored", M, "return fb_fresh && meas_fresh && speed_fresh &&", "return fb_fresh && (meas_fresh || true) && speed_fresh &&"),
   ("cap_removed", M, "const bool cap_violation = drive && safety_max_limit_check(desired_angle, MAZDA_ANGLE_MAX, -MAZDA_ANGLE_MAX);",
    "const bool cap_violation = false;"),
+  # revision 2.2 (review F10): 250 deg/s in panda, DRIVE only
+  ("rate_cap_removed", M, "const bool rate_violation = drive && safety_max_limit_check(", "const bool rate_violation = false && safety_max_limit_check("),
+  ("rate_cap_26", M, "#define MAZDA_ANGLE_RATE_MAX     25", "#define MAZDA_ANGLE_RATE_MAX     26"),
+  ("rate_cap_on_standby", M, "const bool rate_violation = drive && safety_max_limit_check(", "const bool rate_violation = safety_max_limit_check("),
+  # revision 2.2 (review F8): no 0x243 counter repeats the last one on the bus
+  ("counter_check_removed", M, "const bool ctr_violation = safety.mazda_angle_tx_ctr_seen && (ctr == safety.mazda_angle_tx_ctr);",
+   "const bool ctr_violation = false && (ctr == safety.mazda_angle_tx_ctr);"),
+  ("counter_never_recorded", M, "if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN) && tx) {",
+   "if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN) && tx && false) {"),
+  ("counter_recorded_when_refused", M, "if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN) && tx) {",
+   "if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {"),
+  ("counter_ignores_camera", M, "msg_matches(msg, MAZDA_LKAS, MAZDA_CAM) && !mazda_openpilot_controlling()) {",
+   "msg_matches(msg, MAZDA_LKAS, MAZDA_CAM) && false) {"),
   ("cap_raised", M, "#define MAZDA_ANGLE_MAX          4700", "#define MAZDA_ANGLE_MAX          4800"),
   ("standby_steers", M, "steer_angle_cmd_checks_vm(desired_angle, drive,", "steer_angle_cmd_checks_vm(desired_angle, true,"),
   ("target_unsigned", M, "const int desired_angle = to_signed(target_raw, 14);", "const int desired_angle = (int)target_raw;"),
@@ -174,6 +197,9 @@ def child(name, all_failures=False):
     except subprocess.CalledProcessError:
       print("BUILD FAILED")
       return 3
+    except AssertionError as e:
+      print(f"STALE PATTERN: {e}")
+      return 4
     from opendbc.safety.tests.libsafety import libsafety_py
     libsafety_py.load(lib)
     suite = unittest.defaultTestLoader.loadTestsFromNames(TEST_MODULES)
@@ -212,7 +238,7 @@ def main():
   survivors = 0
   with ThreadPoolExecutor(args.j) as pool:
     for name, code, out in pool.map(run, names):
-      verdict = {0: "SURVIVED", 1: "killed", 3: "build failed"}.get(code, f"error {code}")
+      verdict = {0: "SURVIVED", 1: "killed", 3: "build failed", 4: "stale pattern"}.get(code, f"error {code}")
       survivors += code != 1
       print(f"{name:32s} {verdict:12s} {out if code == 1 else ''}")
   print(f"{len(names) - survivors}/{len(names)} killed")

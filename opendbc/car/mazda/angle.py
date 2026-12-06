@@ -4,8 +4,8 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 2
-(zoompilot-research eps_angle/spec/protocol_m1.md, revision 2.1).
+In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 3
+(zoompilot-research eps_angle/spec22/protocol_m1.md, revision 2.2).
 
 openpilot sends a target steering angle in the existing LKAS frame 0x243 and a position loop inside the
 modified EPS turns it into torque. The EPS answers with 0x6B2 and 0x6B3, both every 3rd EPS tick (12 ms),
@@ -14,11 +14,12 @@ On the tick ARMED falls, a call gap is predicted or a fault latches it sends a c
 after the last), so the last frame before any silence shows ARMED 0.
 
 The contract with the EPS:
-- Both telemetry counters are 0 on the first frame of a run (after power-up, a stock-mode tick or a call
-  gap), then 1..15 with next(c) = c % 15 + 1. A 0x6B2 counts as fresh only as the second continuous frame
-  of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again.
+- Both telemetry counters are 0 on the first two frames of a run (after power-up, a stock-mode tick or a
+  call gap), then 1..15 with next(c) = c % 15 + 1. A 0x6B2 counts as fresh only as the second continuous
+  frame of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again
+  (the second 0 of a run is the same restart).
 - STANDBY (mode 1), target = the wheel angle (0x082), until a fresh 0x6B2 shows ARMED, REF_LATCHED and no FAULT,
-  and a 0x6B3 IDENT page shows BUILD 0x03 (every 0x6B3: LAYOUT 2). STANDBY_HOLD_FRAMES of that, answered
+  and a 0x6B3 IDENT page shows BUILD 0x04 (every 0x6B3: LAYOUT 3). STANDBY_HOLD_FRAMES of that, answered
   with NO_REQUEST, are kept as an extra on top of ARMED.
 - openpilot's own check of the EPS's latched reference (RefCheck): THETA (0x6B2) against 0x082. No DRIVE
   until a still-wheel estimate of the latched offset exists and is small, and none while |THETA - 0x082 -
@@ -55,8 +56,8 @@ DEG_TO_CAN = 10
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-BUILD_ID = 0x03           # the only EPS build this code speaks to (revision 2.1), 0x6B3 page IDENT
-LAYOUT_VERSION = 2        # telemetry layout, every 0x6B3 byte 0 [7:4]
+BUILD_ID = 0x04           # the only EPS build this code speaks to (revision 2.2), 0x6B3 page IDENT
+LAYOUT_VERSION = 3        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
 
 
@@ -67,6 +68,7 @@ class Page(IntEnum):
   LOOP = 2                # I_TERM, D_PRE
   MOTOR = 3               # MOTOR (0xFFF850DE)
   TBAR = 4                # TBAR (-0xFFF8500C)
+  SPEED = 5               # SPEED_BAD, SUBST, SPD_TARGET, SPD_USED (layout 3)
 
 
 def next_counter(c: int) -> int:
@@ -86,10 +88,28 @@ class Reason(IntEnum):
   STOCK_INHIBIT = 8
   ANGLE_MISMATCH = 9
   CAL_INVALID = 10        # never clears on the EPS
+  SPEED_INVALID = 11      # the EPS does not trust its speed (0xFFF8A168): gated to zero, not latched, stays ARMED
 
 
 # Reasons under which a DRIVE stream is working as intended
 DRIVE_REASONS = (Reason.STEERING, Reason.AUTHORITY_ZERO)
+
+
+class Cause(IntEnum):
+  """Why DRIVE is not available, for logs and a user-facing alert (AngleFeedback.cause, AngleSender.cause)."""
+  NONE = 0
+  NO_TELEMETRY = 1        # no fresh 0x6B2 (stock mode, a call gap, a new run, lost frames)
+  BUILD = 2               # no IDENT page yet, or a build / layout this code does not speak
+  EPS_FAULT = 3           # FAULT, or ARMED 0 / a gross THETA vs 0x082 mismatch
+  ANGLE_INVALID = 4       # REF_LATCHED 0: the EPS has no angle reference yet
+  SPEED_INVALID = 5       # reason 11 / SPEED_BAD: the EPS does not trust its speed (not a fault)
+  SPEED_UNKNOWN = 6       # no SPEED page this run yet
+  SPEED_MISMATCH = 7      # SPD_USED and ENGINE_DATA disagree beyond the spec's 3.5 km/h
+  REF_PENDING = 8         # the reference check's estimate, or the measured angle's slew to it
+  REF_CHECK = 9           # the reference check refused (offset over the gate, or THETA - 0x082 tripped)
+  TARGET_CLAMP = 10       # the EPS clamped the target (TGT_CLAMP) on TGT_CLAMP_FRAMES 0x6B3 in a row
+  PANDA_REFUSED = 11      # the panda refused a DRIVE frame
+  NOT_RUNNING = 12        # the EPS never reported STEERING after DRIVE
 
 # ---- the panda's row: mazda.h MAZDA_ANGLE_LIMITS / MAZDA_ANGLE_PARAMS, the spec's consts.panda_row() ----
 # The EPS clamp and jump rows were generated never tighter than this model, so the panda is the
@@ -117,6 +137,24 @@ STANDBY_HOLD_FRAMES = 5     # STANDBY frames with ARMED and NO_REQUEST before an
 ENGAGE_GRACE_FRAMES = 10    # DRIVE frames the EPS gets to report STEERING (0x6B2 lags by up to 3 EPS ticks)
 ENGAGE_GRACE_S = 0.1        # and at least this much host time, whatever the frame cadence
 MISMATCH_FRAMES = 10        # the gross THETA vs 0x082 check must fail this long (Honda's 100 ms)
+
+# ---- the EPS's speed (0x6B3 page SPEED, layout 3) ----
+# The EPS indexes its clamp, jump and rate rows with its own slewed speed (SPD_USED). The rows assume it reads
+# at most 3.5 km/h above the panda's (spec22 consts.CLAMP_SPEED_MARGIN_RAW, 7 x 0.5 km/h): beyond that its
+# clamp can bind on panda-legal targets (review F2, F3). DRIVE is withheld while |SPD_USED - ENGINE_DATA| is
+# above SPEED_MISMATCH_KPH, judged on each SPEED page (every 8th 0x6B3, 96 ms), and comes back once it is
+# within SPEED_MATCH_KPH. Either sign: reading low, the EPS's rows are looser than the panda's (which still
+# binds), but its speed is then not the one the spec's margins were made for.
+SPEED_MISMATCH_KPH = 3.5
+SPEED_MATCH_KPH = 2.5
+SPEED_PAGE_MAX_AGE_S = 0.25     # two SPEED pages may be lost; older than that, the speed counts as unknown
+# The EPS's clamp row at SPD_USED (spec22 consts.gen_clamp_and_jump): the panda's lateral-accel angle at the
+# lowest speed the panda can then hold, SPD_USED - 3.5 km/h, plus 0.2 deg. The sender keeps its target inside
+# that row without the + 0.2 and the panda's + 1 count, so it never pushes past the clamp; TGT_CLAMP set on
+# TGT_CLAMP_FRAMES 0x6B3 in a row anyway (this side's copy of the row is wrong, or the speed moved) drops to
+# STANDBY, and DRIVE waits TGT_CLAMP_HOLD_S before it comes back.
+TGT_CLAMP_FRAMES = 3
+TGT_CLAMP_HOLD_S = 1.
 
 # ---- openpilot's reference check: d = THETA - 0x082 (RefCheck) ----
 # Sources: zoompilot-research eps_angle/angle_tol/REPORT.md sections 4 and 5 (owner's car, 454 routes, 82.7 h
@@ -175,9 +213,20 @@ MAX_ANGLE_RATE_DEG_S = 250.
 
 class AngleLimits:
   # apply_steer_angle_limits_vm's view: the 3.6 m/s^2 and 3.6 m/s^3 limits, the EPS cap, and the rate cap
-  # (MAX_ANGLE_RATE is per frame)
+  # (MAX_ANGLE_RATE is per frame; the panda checks the same 2.5 deg, MAZDA_ANGLE_RATE_MAX)
   STEER_STEP = 1
   ANGLE_LIMITS = AngleSteeringLimitsVM(PANDA_MAX_ANGLE / DEG_TO_CAN, MAX_ANGLE_RATE=MAX_ANGLE_RATE_DEG_S * DT_CTRL * STEER_STEP)
+
+
+_CLAMP_VM: VehicleModel | None = None
+
+
+def eps_clamp_vm(floor_ms: float) -> float:
+  """The panda's lateral-accel angle limit (deg) at panda speed floor_ms, i.e. with its own 1 m/s fudge."""
+  global _CLAMP_VM
+  if _CLAMP_VM is None:
+    _CLAMP_VM = VehicleModel(get_safety_CP())
+  return get_max_angle_vm(max(floor_ms - 1., 1.), _CLAMP_VM, AngleLimits)
 
 
 # ---- checksums ----
@@ -217,7 +266,7 @@ def _s12(x: int) -> int:
 
 
 def decode_fast(dat: bytes | bytearray) -> dict:
-  """0x6B2, layout 2 (protocol_m1.md 3.1)."""
+  """0x6B2, layout 3 (protocol_m1.md 3.1; unchanged since layout 2)."""
   theta = int.from_bytes(dat[0:2], "big", signed=True)
   ref = int.from_bytes(dat[2:4], "big", signed=True)
   rate = _s12((dat[4] << 4) | (dat[5] >> 4))
@@ -227,7 +276,7 @@ def decode_fast(dat: bytes | bytearray) -> dict:
 
 
 def decode_slow(dat: bytes | bytearray) -> dict:
-  """0x6B3, layout 2 (protocol_m1.md 3.2): the flags and the slot in every frame, then the page payload.
+  """0x6B3, layout 3 (protocol_m1.md 3.2): the flags and the slot in every frame, then the page payload.
   Raw units: slot and MOTOR native EPS sign, I_TERM / D_PRE output units, TBAR and DRIVER 0x082 sign."""
   page = dat[1] >> 5
   d = {"layout": dat[0] >> 4, "counter": dat[0] & 0xF, "page": page,
@@ -245,11 +294,15 @@ def decode_slow(dat: bytes | bytearray) -> dict:
     d.update(motor=int.from_bytes(dat[4:6], "big", signed=True))
   elif page == Page.TBAR:
     d.update(tbar=int.from_bytes(dat[4:6], "big", signed=True))
+  elif page == Page.SPEED:
+    w = int.from_bytes(dat[4:7], "big")
+    d.update(speed_bad=bool(w >> 23 & 1), speed_subst=bool(w >> 22 & 1), speed_target_kph=(w >> 10 & 0x3FF) * 0.5,
+             speed_used_kph=(w & 0x3FF) * 0.5)
   return d
 
 
 def slow_frame_ok(slow: dict) -> bool:
-  """A 0x6B3 this code speaks (mazda.h mazda_angle_rx_unchecked): LAYOUT 2 on every frame, a page layout 2
+  """A 0x6B3 this code speaks (mazda.h mazda_angle_rx_unchecked): LAYOUT 3 on every frame, a page layout 3
   has, BUILD_ID on IDENT pages, and a run (counter 0) that starts on IDENT. Anything else is sticky."""
   if slow["layout"] != LAYOUT_VERSION or slow["page"] > max(Page):
     return False
@@ -382,6 +435,11 @@ class AngleFeedback:
     self.sas_ctr: int | None = None
     self.pending: list[tuple[float, float]] = []   # (THETA, RATE) of latched 0x6B2 since that 0x082
     self.pairs: list[tuple[float, float, float]] = []  # (d, RATE, 0x082) not yet given to RefCheck
+    self.speed: dict | None = None    # latest SPEED page of this run
+    self.speed_ns: int | None = None
+    self.speed_new = False            # a SPEED page arrived since the last update
+    self.speed_mismatch = False       # |SPD_USED - ENGINE_DATA| beyond SPEED_MISMATCH_KPH, with hysteresis
+    self.tgt_clamp_frames = 0         # 0x6B3 in a row with TGT_CLAMP
 
   def add_frame(self, addr: int, dat: bytes, t_ns: int | None = None) -> None:
     t = self.now_ns if t_ns is None else t_ns
@@ -396,11 +454,16 @@ class AngleFeedback:
       fast = decode_fast(dat)
       c = fast["counter"]
       if c == CTR_RESTART:
-        # resumed after a call gap or a stock period: a new run, nothing before it counts
+        # resumed after a call gap or a stock period: a new run, nothing before it counts. Since revision 2.2 a
+        # run starts on two counter-0 frames and each restarts again (protocol_m1.md 3), so one lost or refused
+        # frame cannot make the new run's 1 look continuous; the first fresh frame is the counter-1 one.
         self.streak = 1
         self.restart_this_frame = True
-        self.restarts += 1
+        self.restarts += self.counter != CTR_RESTART   # runs, for logs: the second zero is the same run
         self.mismatch_frames = 0
+        self.speed = self.speed_ns = None
+        self.speed_mismatch = False
+        self.tgt_clamp_frames = 0
         # a new run may carry a reference latched while no telemetry was sent: estimate it again
         self.ref.reset(keep_trip=True)
         self.pairs.clear()
@@ -424,10 +487,13 @@ class AngleFeedback:
       slow = decode_slow(dat)
       self.slow = slow
       self.pages[slow["page"]] = slow
+      self.tgt_clamp_frames = min(self.tgt_clamp_frames + 1, 255) if slow["tgt_clamp"] else 0
       if not slow_frame_ok(slow):
         self.build_bad = True
       elif slow["page"] == Page.IDENT:
         self.build_ok = True
+      elif slow["page"] == Page.SPEED:
+        self.speed, self.speed_ns, self.speed_new = slow, t, True
 
   def _add_sas(self, dat: bytes) -> None:
     sas = sas_angle(dat)
@@ -440,11 +506,19 @@ class AngleFeedback:
     self.pending.clear()
     self.sas, self.sas_ctr = sas, ctr
 
-  def update(self, sas_deg: float, torque: float = 0., now_ns: int | None = None) -> None:
+  def update(self, sas_deg: float, torque: float = 0., now_ns: int | None = None, speed_kph: float | None = None) -> None:
     """Once per carState frame, after the frame's 0x6B2 / 0x6B3 / 0x082 were added. sas_deg: 0x082 as parsed,
-    torque: 0x240 counts, now_ns: the newest CAN batch time of this frame."""
+    torque: 0x240 counts, now_ns: the newest CAN batch time of this frame, speed_kph: ENGINE_DATA (the panda's
+    speed source) for the comparison with the EPS's own."""
     if now_ns is not None:
       self.now_ns = max(self.now_ns, now_ns)
+    if self.speed_new and self.speed is not None and speed_kph is not None:
+      diff = abs(self.speed["speed_used_kph"] - speed_kph)
+      if diff > SPEED_MISMATCH_KPH:
+        self.speed_mismatch = True
+      elif diff <= SPEED_MATCH_KPH:
+        self.speed_mismatch = False
+    self.speed_new = False
     for d, rate, sas in self.pairs:
       self.ref.add(d, rate, sas, torque)
     self.pairs.clear()
@@ -519,9 +593,56 @@ class AngleFeedback:
 
   @property
   def ready(self) -> bool:
-    """DRIVE may be sent: eps_ready, openpilot's reference check passed, and openpilot's measured angle is in
-    THETA's frame (meas_offset settled on the estimate)."""
-    return self.eps_ready and self.ref.ok and self.meas_settled
+    """DRIVE may be sent: eps_ready, openpilot's reference check passed, openpilot's measured angle is in THETA's
+    frame (meas_offset settled on the estimate), and the EPS's speed is known, trusted and agrees with ours."""
+    return self.eps_ready and self.ref.ok and self.meas_settled and self.speed_ok
+
+  @property
+  def speed_known(self) -> bool:
+    return self.speed is not None and self.speed_ns is not None and self.now_ns - self.speed_ns <= SPEED_PAGE_MAX_AGE_S * 1e9
+
+  @property
+  def speed_invalid(self) -> bool:
+    """Reason 11 in the latest 0x6B2, or SPEED_BAD on the latest SPEED page (in STANDBY the EPS reports
+    NO_REQUEST over it, so the page is what tells). Not a fault: the EPS stays ARMED."""
+    return self.reason == Reason.SPEED_INVALID or (self.speed is not None and self.speed["speed_bad"])
+
+  @property
+  def speed_ok(self) -> bool:
+    return self.speed_known and not self.speed_invalid and not self.speed_mismatch
+
+  @property
+  def eps_clamp_deg(self) -> float | None:
+    """The EPS's target clamp at its SPD_USED, without its + 0.2 deg (a lower bound of what it accepts)."""
+    if self.speed is None:
+      return None
+    floor_ms = max(self.speed["speed_used_kph"] - SPEED_MISMATCH_KPH, 0.) / 3.6
+    return min(eps_clamp_vm(floor_ms), PANDA_MAX_ANGLE / DEG_TO_CAN)
+
+  @property
+  def cause(self) -> Cause:
+    """The first reason, in this order, that DRIVE is not available on the feedback's side; NONE if it is."""
+    if self.build_bad or not self.build_ok:
+      return Cause.BUILD
+    if not self.fresh:
+      return Cause.NO_TELEMETRY
+    if self.fast["fault"] or self.mismatch:
+      return Cause.EPS_FAULT
+    if not self.fast["ref_latched"]:
+      return Cause.ANGLE_INVALID
+    if self.speed_invalid:
+      return Cause.SPEED_INVALID
+    if not self.fast["armed"]:
+      return Cause.EPS_FAULT
+    if not self.speed_known:
+      return Cause.SPEED_UNKNOWN
+    if self.speed_mismatch:
+      return Cause.SPEED_MISMATCH
+    if self.ref_blocked:
+      return Cause.REF_CHECK
+    if not (self.ref.ok and self.meas_settled):
+      return Cause.REF_PENDING
+    return Cause.NONE
 
   @property
   def permanent_fault(self) -> bool:
@@ -542,6 +663,9 @@ class AngleSender:
     self.standby_target = 0         # 0.1 deg: the last STANDBY target sent, the EPS's and the panda's last angle
     self.drive_start_ns = 0
     self.not_running = False        # the last DRIVE ended because the EPS never reported STEERING
+    self.clamp_block_ns: int | None = None   # a TGT_CLAMP drop: no DRIVE until TGT_CLAMP_HOLD_S after it
+    self.resyncing = False          # the last DRIVE frame followed the wheel (AUTHORITY_ZERO)
+    self.cause = Cause.NONE
 
   def max_angle(self, v_ego_raw: float) -> float:
     return min(get_max_angle_vm(max(v_ego_raw, 1.), self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX)
@@ -555,29 +679,51 @@ class AngleSender:
       # steering. Whatever was held before it does not count, even if the run is already fresh again.
       self.drive = False
       self.standby_frames = 0
+    clamped = fb.tgt_clamp_frames >= TGT_CLAMP_FRAMES
+    clamp_hold = self.clamp_block_ns is not None and fb.now_ns - self.clamp_block_ns < TGT_CLAMP_HOLD_S * 1e9
     if self.drive:
-      keep = lat_active and fb.ready and not drive_rejected
+      keep = lat_active and fb.ready and not drive_rejected and not clamped
       running = (fb.reason in DRIVE_REASONS or self.drive_frames < ENGAGE_GRACE_FRAMES
                  or fb.now_ns - self.drive_start_ns < ENGAGE_GRACE_S * 1e9)
       self.not_running = keep and not running
       if not (keep and running):
         self.drive = False
         self.standby_frames = 0
+        if clamped:
+          self.clamp_block_ns = fb.now_ns
+        self.cause = (Cause.PANDA_REFUSED if drive_rejected else Cause.TARGET_CLAMP if clamped else
+                      Cause.NOT_RUNNING if self.not_running else fb.cause)
     elif (lat_active and fb.ready and fb.reason == Reason.NO_REQUEST and self.standby_frames >= STANDBY_HOLD_FRAMES
-          and not drive_rejected and abs(wheel_deg) <= self.max_angle(v_ego_raw)):
+          and not drive_rejected and not clamp_hold and abs(wheel_deg) <= self.max_angle(v_ego_raw)
+          and abs(wheel_deg) <= (fb.eps_clamp_deg or 0.)):
       # Resume from the wheel: the first DRIVE target is exactly the last STANDBY target, which the EPS took
       # as its last accepted target and the panda holds as its last angle; the rate limits apply from there.
       self.drive = True
       self.drive_frames = 1
       self.drive_start_ns = fb.now_ns
+      self.resyncing = False
+      self.cause = Cause.NONE
       self.apply_angle_last = self.standby_target / DEG_TO_CAN
       return MODE_DRIVE, self.standby_target
 
     if self.drive:
-      self.apply_angle_last = apply_steer_angle_limits_vm(desired_deg, self.apply_angle_last, v_ego_raw, wheel_deg, True,
-                                                          AngleLimits, self.VM)
+      # While the EPS's override law holds the gain at zero (AUTHORITY_ZERO) it accepts any target and pins its
+      # reference to the wheel; it closes whatever gap is left when the law lets go (review F6, Honda's sender).
+      # So the target follows the EPS's own angle, THETA, under the same limits, and on the release the plan
+      # takes over from there, under the same limits again.
+      self.resyncing = fb.reason == Reason.AUTHORITY_ZERO
+      want = fb.fast["theta_deg"] if self.resyncing else desired_deg
+      # never past what the EPS's clamp accepts at its own speed (TGT_CLAMP)
+      clamp = fb.eps_clamp_deg
+      if clamp is not None:
+        want = float(np.clip(want, -clamp, clamp))
+      angle = apply_steer_angle_limits_vm(want, self.apply_angle_last, v_ego_raw, wheel_deg, True, AngleLimits, self.VM)
+      # on the 0.1 deg grid the panda sees, so the next step is measured from what went out (the panda's 2.5 deg
+      # cap is exact: a float step of 2.5 must never round to 26 counts)
+      target = int(np.clip(round(angle * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
+      self.apply_angle_last = target / DEG_TO_CAN
       self.drive_frames += 1
-      return MODE_DRIVE, int(round(self.apply_angle_last * DEG_TO_CAN))
+      return MODE_DRIVE, target
 
     # STANDBY: the wheel angle, which the EPS takes as its last accepted target and the panda requires.
     # ARMED in a fresh 0x6B2 (part of fb.ready) is the EPS's own word that it took a STANDBY. The hold
@@ -585,6 +731,14 @@ class AngleSender:
     # active, so the panda passes them), reporting ready and NO_REQUEST, and starts over on any other.
     taking = lat_active and not drive_rejected and fb.ready and fb.reason == Reason.NO_REQUEST and not fb.restarted
     self.standby_frames = min(self.standby_frames + 1, 255) if taking else 0
+    self.resyncing = False
+    # what keeps DRIVE away now; with nothing on the feedback's side, the reason the last DRIVE ended
+    if not lat_active:
+      self.cause = Cause.NONE
+    elif clamp_hold:
+      self.cause = Cause.TARGET_CLAMP
+    elif fb.cause != Cause.NONE:
+      self.cause = fb.cause
     self.apply_angle_last = wheel_deg
     self.standby_target = int(np.clip(round(wheel_deg * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
     return MODE_STANDBY, self.standby_target

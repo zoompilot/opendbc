@@ -40,7 +40,7 @@
 // The angle EPS (MazdaSafetyFlags.ANGLE): 0x243 carries M1 angle frames only. 4 is retired.
 #define MAZDA_PARAM_ANGLE 8U
 
-// The M1 angle frame on 0x243 (zoompilot-research eps_angle/spec/protocol_m1.md, opendbc car/mazda/angle.py)
+// The M1 angle frame on 0x243 (zoompilot-research eps_angle/spec22/protocol_m1.md, opendbc car/mazda/angle.py)
 #define MAZDA_ANGLE_REQ_ZERO     0x800U  // LKAS_REQUEST held at zero torque
 #define MAZDA_ANGLE_MARKER       0x5U    // P+8 [11:8]
 #define MAZDA_ANGLE_MODE_STANDBY 1U
@@ -49,11 +49,17 @@
 // DRIVE needs a fresh 0x6B2 no older than three of its periods (3 x 12 ms) and a 0x082 (every 15 ms)
 #define MAZDA_ANGLE_FB_MAX_AGE   36000U  // us
 #define MAZDA_ANGLE_MEAS_MAX_AGE 50000U  // us
-// Telemetry layout 2: 0x6B3 LAYOUT on every frame, BUILD on page IDENT
-#define MAZDA_ANGLE_BUILD        0x03U
-#define MAZDA_ANGLE_LAYOUT       0x2U
+// 0x202 ENGINE_DATA is the EPS's speed source as well as the panda's (spec22 ERRATA E4): if it stops, both hold the
+// last speed, the EPS for about 1 s, the generic rx check for 1-2 s. 100 Hz, so 50 ms is five periods: one or two
+// frames lost to a busy RX FIFO or host jitter never trip it, and it is inside the 60 ms the panda's own speed
+// window (six samples) already spans.
+#define MAZDA_ANGLE_SPEED_MAX_AGE 50000U  // us
+// Telemetry layout 3: 0x6B3 LAYOUT on every frame, BUILD on page IDENT
+#define MAZDA_ANGLE_BUILD        0x04U
+#define MAZDA_ANGLE_LAYOUT       0x3U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
-#define MAZDA_ANGLE_PAGE_LAST    4U      // TBAR; 5-7 do not exist in layout 2
+#define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 3
+#define MAZDA_ANGLE_RATE_MAX     25      // 0.1 deg per frame: 250 deg/s at 100 Hz, on top of the vehicle model
 // Both counters: 0 on the first frame of a run, then 1..15 with next(c) = c % 15 + 1. A 0x6B2 counts
 // as fresh only as the second frame of an unbroken sequence or later; counter 0 counts as the first.
 #define MAZDA_ANGLE_CTR_RESTART  0U
@@ -127,9 +133,17 @@ static bool mazda_angle_fb_checksum_valid(const CANPacket_t *msg) {
   return ((~sum) & 0xFFU) == (uint32_t)msg->data[7];
 }
 
+static bool mazda_openpilot_controlling(void);
+
 // The angle EPS's telemetry. Not an rx check: it exists only while the EPS is in angle mode on the
 // stock LKAS output path, and its absence must not invalidate the mode, only keep DRIVE out.
 static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
+  // the camera's 0x243 that panda forwards to the EPS (openpilot not steering): its counter is the one the
+  // EPS saw last, which openpilot's first frame must not repeat
+  if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_CAM) && !mazda_openpilot_controlling()) {
+    safety.mazda_angle_tx_ctr = msg->data[0] >> 4;
+    safety.mazda_angle_tx_ctr_seen = true;
+  }
   if (safety_setup.mazda_angle && (msg->bus == (unsigned char)MAZDA_MAIN) && (GET_LEN(msg) == 8U) &&
       mazda_angle_fb_checksum_valid(msg)) {
     if (msg->addr == MAZDA_ANGLE_FB) {
@@ -150,11 +164,16 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       }
       safety.mazda_angle_fb_counter = counter;
       safety.mazda_angle_fb_counter_seen = true;
-      // only the latest frame counts, and only from far enough into an unbroken sequence: any other
-      // frame, or any of its flags not as needed, takes DRIVE away at once
-      safety.mazda_angle_fb_ok = armed && ref_latched && !fault && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK);
-      if (safety.mazda_angle_fb_ok) {
+      // The receiver contract: DRIVE rests on the latest fresh frame (far enough into an unbroken sequence) and
+      // its flags. A counter 0 drops it, and so does any good frame with ARMED 0, REF_LATCHED 0 or FAULT 1, in
+      // sequence or not (the contract names ARMED 0 only). A frame out of sequence with its flags right adds no
+      // freshness and takes none away: the last fresh frame keeps its 36 ms.
+      if ((counter == MAZDA_ANGLE_CTR_RESTART) || !armed || !ref_latched || fault) {
+        safety.mazda_angle_fb_ok = false;
+      } else if (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK) {
+        safety.mazda_angle_fb_ok = true;
         safety.mazda_angle_fb_ts = safety_ts;
+      } else {
       }
     }
     if (msg->addr == MAZDA_ANGLE_STATUS) {
@@ -162,7 +181,7 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       const uint8_t counter = msg->data[0] & 0xFU;
       const uint8_t page = msg->data[1] >> 5;
       const bool ident = (page == MAZDA_ANGLE_PAGE_IDENT);
-      // LAYOUT on every frame, a page layout 2 has, the build on IDENT, and a run that starts on IDENT
+      // LAYOUT on every frame, a page layout 3 has, the build on IDENT, and a run that starts on IDENT
       bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);
       if (ident) {
         status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);
@@ -179,12 +198,14 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
   }
 }
 
-// DRIVE may be sent: a fresh 0x6B2 with ARMED, REF_LATCHED and no FAULT from a build this mode speaks, and a fresh angle
+// DRIVE may be sent: a fresh 0x6B2 with ARMED, REF_LATCHED and no FAULT from a build this mode speaks, a fresh angle and a fresh speed
 static bool mazda_angle_drive_ready(void) {
   const bool fb_fresh = safety.mazda_angle_fb_ok && (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE);
   const bool meas_fresh = safety.mazda_angle_meas_seen &&
                           (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_meas_ts) <= MAZDA_ANGLE_MEAS_MAX_AGE);
-  return fb_fresh && meas_fresh && safety.mazda_angle_build_ok && !safety.mazda_angle_build_bad;
+  const bool speed_fresh = safety.mazda_angle_speed_seen &&
+                           (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_speed_ts) <= MAZDA_ANGLE_SPEED_MAX_AGE);
+  return fb_fresh && meas_fresh && speed_fresh && safety.mazda_angle_build_ok && !safety.mazda_angle_build_bad;
 }
 
 // track msgs coming from OP so that we know what CAM msgs to drop and what to forward
@@ -193,6 +214,8 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
     if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {
       // the speed carstate's eps_speed and the angle limits read: 0.01 kph
       UPDATE_VEHICLE_SPEED((float)GET_BYTES_BE(msg, 2, 2) * 0.01f * KPH_TO_MS);
+      safety.mazda_angle_speed_ts = safety_ts;
+      safety.mazda_angle_speed_seen = true;
     }
     if (msg_matches(msg, MAZDA_STEER, MAZDA_MAIN) && mazda_steer_checksum_valid(msg)) {
       // 0.05 deg - 1600 deg on the wire, its LSB always 0: 0.1 deg
@@ -401,14 +424,24 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
     const int desired_angle = to_signed(target_raw, 14);
     const bool drive = ((p8 >> 6) & 0x3U) == MAZDA_ANGLE_MODE_DRIVE;
 
+    // the step from the last angle, read before the vehicle-model check moves it: at most 250 deg/s at any
+    // speed (the model allows 100 deg a frame at a crawl)
+    const int angle_last = safety.desired_angle_last;
+    const bool rate_violation = drive && safety_max_limit_check(desired_angle, angle_last + MAZDA_ANGLE_RATE_MAX,
+                                                                angle_last - MAZDA_ANGLE_RATE_MAX);
     // STANDBY is the inactive state: its target must be the wheel angle
     const bool vm_violation = steer_angle_cmd_checks_vm(desired_angle, drive, MAZDA_ANGLE_LIMITS, MAZDA_ANGLE_PARAMS);
     // the vehicle model allows any angle at a crawl: the EPS's cap holds there
     const bool cap_violation = drive && safety_max_limit_check(desired_angle, MAZDA_ANGLE_MAX, -MAZDA_ANGLE_MAX);
     const bool gate_violation = drive && !mazda_angle_drive_ready();
-    if (!frame_valid || vm_violation || cap_violation || gate_violation) {
+    // the EPS ignores a 0x243 whose counter repeats the previous one on the bus (stock's repeat flag): never
+    // send one, whichever of openpilot or the camera sent the previous
+    const uint8_t ctr = msg->data[0] >> 4;
+    const bool ctr_violation = safety.mazda_angle_tx_ctr_seen && (ctr == safety.mazda_angle_tx_ctr);
+    if (!frame_valid || rate_violation || vm_violation || cap_violation || gate_violation || ctr_violation) {
       tx = false;
-      // the next DRIVE starts from the wheel again
+      // panda measures the next step from the wheel, the EPS from its last accepted target: after a block the
+      // sender must send STANDBY at the wheel before any DRIVE (protocol_m1.md 2.4), or the EPS can reject it
       safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -MAZDA_ANGLE_MAX, MAZDA_ANGLE_MAX);
     }
   }
@@ -433,6 +466,12 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   // Run after steering checks, which reset rate-limit state while disengaged.
   if ((msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN) || msg_matches(msg, MAZDA_LKAS_HUD, MAZDA_MAIN)) && !mazda_openpilot_controlling()) {
     tx = false;
+  }
+
+  // the counter of the 0x243 that reached the EPS, for the next frame's repeat check
+  if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN) && tx) {
+    safety.mazda_angle_tx_ctr = msg->data[0] >> 4;
+    safety.mazda_angle_tx_ctr_seen = true;
   }
 
   // longitudinal replaces the radar's frames on both sides of the harness: MAZDA_LONG_TX_MSGS

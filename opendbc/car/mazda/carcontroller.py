@@ -192,6 +192,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                                     CS.eps_speed, CS.angle_fb, CS.angle_drive_rejected > 0)
       # carstate's steerFaultTemporary: lateral active and no DRIVE
       CS.angle_unavailable_frames = CS.angle_unavailable_frames + 1 if CC.latActive and mode != angle.MODE_DRIVE else 0
+      CS.angle_cause = int(self.angle_sender.cause)
       can_sends.append(mazdacan.create_angle_control(self.packer, self.frame, mode, angle_target))
 
     # Suppress ICBM while cancel/resume is active or the MRCC cleanup owns CRZ_BTNS:

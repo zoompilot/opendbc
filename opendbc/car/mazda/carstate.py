@@ -116,13 +116,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # The body ECU owns the standstill brake hold.
     self.body_hold = False
 
-    # The angle EPS (angle.py): its 0x6B2 / 0x6B3 telemetry (layout 2), fed raw by the interface and
+    # The angle EPS (angle.py): its 0x6B2 / 0x6B3 telemetry (layout 3), fed raw by the interface and
     # decoded there, every 0x6B3 page included (angle_fb.pages, angle_fb.cal_id), the DRIVE frames the
     # panda refused, and how long the controller has wanted DRIVE and could not send it.
     self.angle_eps = bool(CP.flags & MazdaFlags.ANGLE_EPS)
     self.angle_fb = AngleFeedback()
     self.angle_drive_rejected = 0
     self.angle_unavailable_frames = 0
+    self.angle_cause = 0         # angle.Cause: why DRIVE is not available (set by the controller), for an alert
     self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
 
   @property
@@ -257,7 +258,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
                                       if marker == MARKER and mode == MODE_DRIVE)
       # 0x082 as parsed: the panda's measurement, the sender's STANDBY target and the reference check's input
       self.sas_deg = ret.steeringAngleDeg
-      self.angle_fb.update(self.sas_deg, ret.steeringTorque)
+      self.angle_fb.update(self.sas_deg, ret.steeringTorque, speed_kph=self.eps_speed * CV.MS_TO_KPH)
       # openpilot's measured angle in THETA's frame, the one the EPS closes its loop in (angle.py
       # REF_MEAS_*): 0x082 plus the slewed offset estimate, so a latched offset is absorbed by the
       # lateral stack (paramsd's angle offset) instead of standing as a target error

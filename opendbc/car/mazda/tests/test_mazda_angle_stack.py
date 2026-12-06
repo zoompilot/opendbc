@@ -6,9 +6,10 @@ See the LICENSE.md file in the root directory for more details.
 
 The angle EPS end to end: synthetic CAN through CarInterface.update and apply, every frame through
 the panda's safety model in the angle configuration, and a behavioural stand-in for the M1 EPS that
-answers on 0x6B2 / 0x6B3 as the spec says (protocol_m1.md revision 2.1, telemetry layout 2): it arms on
+answers on 0x6B2 / 0x6B3 as the spec says (protocol_m1.md revision 2.2, telemetry layout 3): it arms on
 STANDBY, steers on DRIVE once armed, reports ARMED, sends both frames every 3rd 4 ms EPS tick only in angle
-mode, starts every run (after stock frames or a call gap) with counter 0 and the IDENT page, and can be
+mode, starts every run (after stock frames or a call gap) with two counter-0 frames on the IDENT page,
+reports its speed on page SPEED (ENGINE_DATA's, plus a settable offset), and can be
 told to fault or to stop being called (a call gap). On the tick ARMED falls, a fault latches, a call gap is
 predicted or the EPS leaves angle mode it sends a closing frame at once, off the divider, with the next
 counter and page, and restarts the divider (protocol_m1.md 3.3).
@@ -43,12 +44,13 @@ def steer_frame(angle_01deg, ctr):
   return bytes(d)
 
 
-PAGE_SEQ = (angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR, angle.Page.LAW, angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR,
+PAGE_SEQ = (angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR, angle.Page.LAW, angle.Page.LOOP, angle.Page.MOTOR, angle.Page.SPEED,
             angle.Page.IDENT)
+RESTART_FRAMES = 2   # counter-0 frames per run (revision 2.2)
 
 
 class AngleEpsCar(SimCar):
-  """SimCar with a wheel angle on 0x082 and the M1 EPS's contract, telemetry layout 2, revision 2.1."""
+  """SimCar with a wheel angle on 0x082 and the M1 EPS's contract, telemetry layout 3, revision 2.2."""
 
   TICK_MS = 4
   DIVIDER = 3
@@ -77,6 +79,13 @@ class AngleEpsCar(SimCar):
     self.sent = []           # (tick, 0x6B2 bytes, closing) of every frame pair sent
     self.theta_offset = 0.   # a latched reference error, deg: THETA = theta_sign x wheel + offset
     self.theta_sign = 1
+    self.restart_left = 0    # counter-0 frames still to send in this run
+    self.speed_offset_kph = 0.   # SPD_USED - ENGINE_DATA
+    self.speed_bad = False
+    self.tgt_clamp = False
+    self.engine_data_lost = False   # 0x202 stops (spec22 ERRATA E4): the EPS holds its last speed
+    self.held_kph = None            # the EPS's speed from the last 0x202, while it is lost
+    self.lost_frames = 0
 
   def end_run(self):
     self.armed = self.drive = False
@@ -84,14 +93,16 @@ class AngleEpsCar(SimCar):
   def _send(self, msgs, tick, closing):
     if not self.in_run:
       self.in_run = True
-      self.ctr = angle.CTR_RESTART
-      self.page_ix = len(PAGE_SEQ) - 1
+      self.restart_left = RESTART_FRAMES
       self.runs += 1
+    # the spec's stage_telemetry: the run's counter-0 frames on IDENT, then the page sequence from its start
+    if self.restart_left:
+      self.restart_left -= 1
+      self.ctr, page, self.page_ix = angle.CTR_RESTART, angle.Page.IDENT, 0
     else:
       self.ctr = angle.next_counter(self.ctr)
-    # the spec's stage_telemetry: page_ix is the next page, a restart points it at IDENT
-    page = PAGE_SEQ[self.page_ix]
-    self.page_ix = (self.page_ix + 1) % len(PAGE_SEQ)
+      page = PAGE_SEQ[self.page_ix]
+      self.page_ix = (self.page_ix + 1) % len(PAGE_SEQ)
     armed = self.armed and not self.fault
     theta = int(round((self.theta_sign * self.wheel + self.theta_offset) * 16)) & 0xFFFF
     flags = ((int(self.drive and self.reason == Reason.STEERING) << 3) | (int(self.latched) << 2) |
@@ -99,8 +110,19 @@ class AngleEpsCar(SimCar):
     b = bytes([theta >> 8, theta & 0xFF, 0, 0, 0, flags, (int(self.reason) << 4) | self.ctr])
     fast = b + bytes([angle.fb_checksum(angle.FB_FAST_ADDR, b)])
     msgs.append((angle.FB_FAST_ADDR, fast, 0))
-    payload = [angle.BUILD_ID, 0x15, 0x0D] if page == angle.Page.IDENT else [0, 0, 0]
-    b = bytes([(angle.LAYOUT_VERSION << 4) | self.ctr, page << 5, 0, 0, *payload])
+    if page == angle.Page.IDENT:
+      payload = [angle.BUILD_ID, 0x15, 0x0D]
+    elif page == angle.Page.SPEED:
+      # 0x202 lost: SPD_USED holds the last frame's speed until the EPS's ~1.0 s rx timeout (A14C bit 22), then
+      # SPEED_BAD (spec22 ERRATA E4)
+      kph = self.held_kph if self.engine_data_lost and self.held_kph is not None else self.state["v"] * 3.6
+      timed_out = self.engine_data_lost and self.lost_frames > 100
+      used = max(0, min(0x3FF, round((kph + self.speed_offset_kph) * 2)))
+      w = (int(self.speed_bad or timed_out) << 23) | (used << 10) | used
+      payload = list(w.to_bytes(3, "big"))
+    else:
+      payload = [0, 0, 0]
+    b = bytes([(angle.LAYOUT_VERSION << 4) | self.ctr, (page << 5) | (int(self.tgt_clamp) << 4), 0, 0, *payload])
     msgs.append((angle.FB_SLOW_ADDR, b + bytes([angle.fb_checksum(angle.FB_SLOW_ADDR, b)]), 0))
     self.armed_sent, self.fault_sent, self.div = armed, self.fault, 0
     self.sent.append((tick, fast, closing))
@@ -123,7 +145,11 @@ class AngleEpsCar(SimCar):
       self._send(msgs, tick, closing)
 
   def can(self):
-    msgs = [m for m in super().can() if m[0] != 0x082]
+    msgs = [m for m in super().can() if m[0] != 0x082 and not (self.engine_data_lost and m[0] == 0x202)]
+    if self.engine_data_lost:
+      self.lost_frames += 1
+    else:
+      self.held_kph, self.lost_frames = self.state["v"] * 3.6, 0
     if self.frame % 2 == 0:
       self.steer_ctr = (self.steer_ctr + 1) & 0xF
       msgs.append((0x082, steer_frame(int(round(self.wheel * 10)), self.steer_ctr), 0))
@@ -180,7 +206,8 @@ def car_control(lat_active, angle_deg):
 
 
 def run(phases, v=20., sim=None):
-  """phases: (name, frames, lat_active, desired(i) -> deg, sim setup(sim, i) or None)."""
+  """phases: (name, frames, lat_active, desired(i) -> deg, sim setup(sim, i) or None). lat_active may be a
+  function of the records so far (selfdrived's view: it sees the previous carState)."""
   ci = stack_interface(CAR.MAZDA_CX5_2022, car_fw=eps_fw(ANGLE_FW))
   assert ci.CP.flags & MazdaFlags.ANGLE_EPS
   sim = AngleEpsCar() if sim is None else sim
@@ -196,7 +223,8 @@ def run(phases, v=20., sim=None):
     for i in range(n):
       if setup is not None:
         setup(sim, i)
-      sim.state["active"] = lat_active
+      lat = lat_active(records) if callable(lat_active) else lat_active
+      sim.state["active"] = lat
       t = int(sim.frame * DT_CTRL * 1e9)
       safety.set_timer(sim.frame * 10_000)
       msgs = sim.can()
@@ -204,7 +232,7 @@ def run(phases, v=20., sim=None):
         safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
       safety.safety_tick()
       cs, _ = ci.update([(t, msgs + loopback)])
-      actuators, sends = ci.apply(car_control(lat_active, desired(i)), car_control_sp(), t)
+      actuators, sends = ci.apply(car_control(lat, desired(i)), car_control_sp(), t)
       allowed = [bool(safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))) for addr, dat, bus in sends]
       loopback = [(addr, dat, bus + 192) for (addr, dat, bus), ok in zip(sends, allowed, strict=True) if not ok]
       lkas = [(dat, ok) for (addr, dat, bus), ok in zip(sends, allowed, strict=True) if addr == 0x243 and bus == 0]
@@ -215,7 +243,8 @@ def run(phases, v=20., sim=None):
                       "fault_temp": cs.steerFaultTemporary, "fault_perm": cs.steerFaultPermanent, "wheel": cs.steeringAngleDeg,
                       "panda_lat": safety.get_controls_allowed(), "eps_runs": sim.runs, "eps_armed": sim.armed,
                       "sim_frame": sim.frame, "sas": cast(CarState, ci.CS).sas_deg,
-                      "meas_offset": cast(CarState, ci.CS).angle_fb.meas_offset})
+                      "meas_offset": cast(CarState, ci.CS).angle_fb.meas_offset, "can_valid": cs.canValid,
+                      "lat": lat, "t_us": sim.frame * 10_000})
       sim.react(sends, allowed)
   return records
 
@@ -462,3 +491,59 @@ class TestAngleStack:
       steps = [abs(recs[j + 1]["target"] - recs[j]["target"]) for j in range(i, i + 20) if recs[j + 1]["mode"] == angle.MODE_DRIVE]
       assert max(steps) <= round(angle.MAX_ANGLE_RATE_DEG_S * DT_CTRL * 10) + 1
     assert all(r["ok"] for r in recs if r["mode"] == angle.MODE_DRIVE)
+
+
+def test_engine_data_mismatch_blocks_drive():
+  # carstate hands ENGINE_DATA to the comparison: an EPS reading 5 km/h above it never gets DRIVE
+  sim = AngleEpsCar()
+  sim.speed_offset_kph = 5.
+  recs = run([("engaged", 300, True, lambda i: 2., None)], sim=sim)
+  assert not any(r["mode"] == angle.MODE_DRIVE for r in recs)
+  sim = AngleEpsCar()
+  sim.speed_offset_kph = 3.
+  recs = run([("engaged", 300, True, lambda i: 2., None)], sim=sim)
+  assert any(r["mode"] == angle.MODE_DRIVE for r in recs)
+
+
+class TestEngineDataLoss:
+  """spec22 ERRATA E4: 0x202 ENGINE_DATA is the EPS's speed source and the panda's. When it stops while DRIVE is steady
+  and the car accelerates, the panda's age gate (MAZDA_ANGLE_SPEED_MAX_AGE, 50 ms) ends DRIVE even for a sender that
+  ignores it; the car port's own path is CANParser's timeout -> canValid False -> selfdrived's canError (immediate
+  disable, modelled here as latActive following the previous carState's canValid) -> STANDBY."""
+
+  @staticmethod
+  def _run(v, accel, compliant):
+    def lose(sim, i):
+      sim.engine_data_lost = True
+      sim.state["v"] = v + accel * (i + 1) * DT_CTRL
+
+    def lat(recs):
+      return not compliant or not recs or recs[-1]["can_valid"]
+    recs = run([("engage", 300, True, lambda i: 2., None), ("lost", 300, lat, lambda i: 2., lose)], v=v)
+    engage, lost = phase(recs, "engage"), phase(recs, "lost")
+    assert engage[-1]["mode"] == angle.MODE_DRIVE and engage[-1]["ok"]
+    t0 = engage[-1]["t_us"]   # the last 0x202 went out with this frame
+    last_drive = max((r["t_us"] for r in lost if r["mode"] == angle.MODE_DRIVE and r["ok"]), default=t0)
+    can_invalid = next((r["t_us"] for r in lost if not r["can_valid"]), None)
+    return (last_drive - t0) / 1e3, None if can_invalid is None else (can_invalid - t0) / 1e3, lost
+
+  @pytest.mark.parametrize("v, accel", [(10., 4.), (30., 2.)])
+  def test_panda_ends_drive_within_its_age(self, v, accel):
+    # a sender that keeps DRIVE on a dead 0x202: the panda's own gate, about 50 ms (1-2 s without it)
+    passed_ms, _, lost = self._run(v, accel, compliant=False)
+    assert 40. <= passed_ms <= 50., passed_ms
+    assert not any(r["mode"] == angle.MODE_DRIVE and r["ok"] for r in lost[10:])
+
+  @pytest.mark.parametrize("v, accel", [(10., 4.), (30., 2.)])
+  def test_car_port_drops_to_standby(self, v, accel):
+    # the car port's own reaction, measured: canValid falls about 150 ms after the last 0x202 and lateral ends on
+    # the next frame; before that the panda's gate has already refused a DRIVE, and the sender's drop on a
+    # refusal puts it in STANDBY at about 60 ms. STANDBY at the wheel keeps passing.
+    passed_ms, invalid_ms, lost = self._run(v, accel, compliant=True)
+    t_lost = lost[0]["t_us"] - 10_000
+    standby_ms = (next(r for r in lost if r["mode"] == angle.MODE_STANDBY)["t_us"] - t_lost) / 1e3
+    lat_off_ms = (next(r for r in lost if not r["lat"])["t_us"] - t_lost) / 1e3
+    assert invalid_ms is not None and 100. <= invalid_ms <= 200., invalid_ms
+    assert lat_off_ms == invalid_ms + 10.
+    assert passed_ms <= 50. and standby_ms <= 70.
+    assert all(r["ok"] for r in lost if r["mode"] == angle.MODE_STANDBY and r["lat"])

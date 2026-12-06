@@ -8,8 +8,8 @@ The angle EPS (wire protocol M1), car side: the frame builder against the spec's
 telemetry decode against the spec's own decode, detection, the feedback interlock, openpilot's reference
 check and the sender.
 
-golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec/tests/golden/frames_m1.json and
-logged_243.json (SHA256 below), and telemetry_m1.json (layout 2, spec revision 2.1): the 0x6B2 / 0x6B3
+golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec22/tests/golden/frames_m1.json and
+logged_243.json (SHA256 below), and telemetry_m1.json (layout 3, spec revision 2.2): the 0x6B2 / 0x6B3
 streams of the spec's tick vectors as they reach the bus (closing frames included, frames can_transmit
 refused left out) and the spec's own decode of every frame. All three come from gen_golden_m1.py; never edit
 them by hand.
@@ -57,11 +57,19 @@ def fast(counter, reason=Reason.NO_REQUEST, ref_latched=True, fault=False, theta
   return _fb_frame(angle.FB_FAST_ADDR, [theta >> 8, theta & 0xFF, 0, 0, 0, flags, (int(reason) << 4) | (counter & 0xF)])
 
 
-def slow(counter=0, page=Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION, payload=None):
-  """A layout 2 0x6B3. payload: bytes 4-6, default the IDENT page's BUILD and a CAL_ID (zeros on other pages)."""
+def slow(counter=0, page=Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION, payload=None, tgt_clamp=False):
+  """A layout 3 0x6B3. payload: bytes 4-6, default the IDENT page's BUILD and a CAL_ID (zeros on other pages)."""
   if payload is None:
     payload = [build, 0x15, 0x0D] if page == Page.IDENT else [0, 0, 0]
-  return _fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF), (page << 5) & 0xFF, 0, 0, *payload])
+  return _fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF), ((page << 5) | (int(tgt_clamp) << 4)) & 0xFF, 0, 0,
+                                        *payload])
+
+
+def speed_payload(used_kph=0., target_kph=None, bad=False, subst=False):
+  """Page SPEED's bytes 4-6: SPEED_BAD, SUBST, SPD_TARGET, SPD_USED (0.5 km/h)."""
+  target_kph = used_kph if target_kph is None else target_kph
+  w = (int(bad) << 23) | (int(subst) << 22) | ((round(target_kph * 2) & 0x3FF) << 10) | (round(used_kph * 2) & 0x3FF)
+  return list(w.to_bytes(3, "big"))
 
 
 # ---- golden frames ----
@@ -159,15 +167,15 @@ def _telemetry():
   return data, frames
 
 
-SPEC = os.environ.get("ZOOMPILOT_EPS_ANGLE_SPEC", gen_golden_m1.DEFAULT_SPEC)
+SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 
 
 class TestTelemetry:
-  def test_golden_is_layout_2(self):
+  def test_golden_is_layout_3(self):
     data, frames = _telemetry()
-    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID)
+    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (3, 0x04)
     assert len(frames) > 1000
-    assert len(data["streams"]) == len(data["sources_sha256"]) == 16
+    assert len(data["streams"]) == len(data["sources_sha256"]) == 21
     # revision 2.1: tx_refused holds only what reached the bus, the refused frames are listed apart
     refused = {tick: set(addrs) for tick, addrs in data["tx_refused"]["tx_refused"]}
     assert list(data["tx_refused"]) == ["tx_refused"] and len(refused) == 11
@@ -206,13 +214,16 @@ class TestTelemetry:
                 Page.LAW: (("authority", "auth"), ("law_latched", "law_latched"), ("law_gain", "gl"), ("driver", "driver_counts")),
                 Page.LOOP: (("i_term", "i_units"), ("d_pre", "d_pre")),
                 Page.MOTOR: (("motor", "motor_cmd"),),
-                Page.TBAR: (("tbar", "tbar"),)}[o["page"]]
+                Page.TBAR: (("tbar", "tbar"),),
+                Page.SPEED: (("speed_bad", "speed_bad"), ("speed_subst", "speed_subst"))}[o["page"]]
         for mine, theirs in page:
           assert o[mine] == e[theirs], (o["page"], mine)
+        if o["page"] == Page.SPEED:
+          assert (o["speed_target_kph"], o["speed_used_kph"]) == (e["speed_target"] * 0.5, e["speed_used"] * 0.5)
         seen_pages.add(o["page"])
         assert angle.slow_frame_ok(o)
     # the vectors cover the reasons the controller acts on, and every page
-    assert {Reason.STEERING, Reason.NO_REQUEST, Reason.AUTHORITY_ZERO} <= seen_reasons
+    assert {Reason.STEERING, Reason.NO_REQUEST, Reason.AUTHORITY_ZERO, Reason.SPEED_INVALID} <= seen_reasons
     assert seen_pages == set(Page)
 
   def test_dbc_matches_decode(self):
@@ -237,19 +248,21 @@ class TestTelemetry:
                 Page.LAW: {"AUTH": "authority", "LAW_LATCHED": "law_latched", "LAW_GL": "law_gain", "DRIVER": "driver"},
                 Page.LOOP: {"I_TERM": "i_term", "D_PRE": "d_pre"},
                 Page.MOTOR: {"MOTOR": "motor"},
-                Page.TBAR: {"TBAR": "tbar"}}[o["page"]]
+                Page.TBAR: {"TBAR": "tbar"},
+                Page.SPEED: {"SPD_BAD": "speed_bad", "SPD_SUBST": "speed_subst", "SPD_TARGET": "speed_target_kph",
+                             "SPD_USED": "speed_used_kph"}}[o["page"]]
         for sig, key in page.items():
           assert v[sig] == o[key], (o["page"], sig)
 
   def test_streams_follow_the_contract(self):
-    # what the receiver relies on, in every spec stream (revision 2.1): both counters equal; 0 only at the
-    # start of a run (the first frame, and the first after a call gap or a stock period), then next();
+    # what the receiver relies on, in every spec stream (revision 2.2): both counters equal; 0 only at the
+    # start of a run (the first two frames, and the first two after a call gap or a stock period), then next();
     # every run starts with an IDENT page; reason STEERING implies ARMED. Frames are 3 ticks (12 ms) apart,
     # or 1-2 ticks (4-8 ms) when the later one is a closing frame (ARMED fell, FAULT latched, or the run
     # ends after it), and the divider restarts there. A frame can_transmit refused is missing from the
     # bus: the counters jump over it, and only there.
     data, _ = _telemetry()
-    restarts = closing = short = 0
+    restarts = closing = short = pairs = 0
     for name, stream in data["streams"].items():
       refused = {tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs}
       rows = []
@@ -260,12 +273,23 @@ class TestTelemetry:
           assert f["counter"] == sl["counter"], (name, tick)
         rows.append((tick, f, sl))
       prev = None
+      zeros, zero_start = 0, None   # counter-0 frames in a row on the bus, and the tick before the first of them
       for i, (tick, f, sl) in enumerate(rows):
         if f is None:
           continue
         nxt = next((r[1] for r in rows[i + 1:] if r[1] is not None), None)
-        is_closing = prev is not None and ((prev[1]["armed"] and not f["armed"]) or (f["fault"] and not prev[1]["fault"])
-                                           or nxt is None or nxt["counter"] == angle.CTR_RESTART)
+        is_closing = prev is not None and f["counter"] != angle.CTR_RESTART and (
+          (prev[1]["armed"] and not f["armed"]) or (f["fault"] and not prev[1]["fault"]) or nxt is None or nxt["counter"] == angle.CTR_RESTART)
+        if f["counter"] == angle.CTR_RESTART:
+          if zeros == 0:
+            zero_start = prev[0] if prev is not None else -1
+          zeros += 1
+        elif zeros:
+          # two counter-0 frames per run, one of them only where can_transmit refused the other
+          lost = sum(1 for t in refused if zero_start < t < tick)
+          assert zeros == 2 or (zeros == 1 and lost >= 1), (name, tick, zeros)
+          pairs += zeros == 2
+          zeros = 0
         closing += is_closing
         if f["counter"] == angle.CTR_RESTART:
           restarts += 1
@@ -288,7 +312,7 @@ class TestTelemetry:
     # every stream starts a run, and the gap / stock-period scenarios start more; closing frames exist,
     # some of them off the 3-tick divider
     assert restarts > len(data["streams"])
-    assert closing > 10 and short >= 5
+    assert closing > 10 and short >= 5 and pairs >= len(data["streams"])
 
 
 # ---- detection ----
@@ -354,18 +378,34 @@ def sas_frame(angle_deg, ctr):
   return bytes(d)
 
 
-def _feed(fb, frames, sas=0., torque=0., with_sas=True, dt=0.01):
+# the 0x6B3 page cycle of layout 3 (protocol_m1.md 3.2)
+PAGE_CYCLE = (Page.LOOP, Page.MOTOR, Page.TBAR, Page.LAW, Page.LOOP, Page.MOTOR, Page.SPEED, Page.IDENT)
+SPEED_EVERY = 8   # carState frames between the automatic SPEED pages (the EPS sends one every 96 ms)
+
+
+def _feed(fb, frames, sas=0., torque=0., with_sas=True, dt=0.01, speed=0., eps_speed=None):
   """One carState frame, one CAN batch dt after the last: the given frames, then (with_sas) a 0x082 at sas with
-  the next 0x082 counter."""
+  the next 0x082 counter. speed: ENGINE_DATA in km/h. Every SPEED_EVERY frames that carry a 0x6B2 with a
+  non-zero counter and no 0x6B3, a SPEED page at eps_speed (default speed) goes with it, unless fb._test_no_speed."""
   t = getattr(fb, "_test_t", 0) + int(dt * 1e9)
   fb._test_t = t
+  ctrs = [d[6] & 0xF for addr, d in frames if addr == angle.FB_FAST_ADDR and len(d) == 8]
+  if angle.CTR_RESTART in ctrs:
+    fb._test_n = 0   # a new run: its first SPEED page with the next non-zero counter
+  if (not getattr(fb, "_test_no_speed", False) and ctrs and ctrs[0] != angle.CTR_RESTART
+      and not any(addr == angle.FB_SLOW_ADDR for addr, _ in frames)):
+    n = getattr(fb, "_test_n", 0)
+    fb._test_n = n + 1
+    if n % SPEED_EVERY == 0:
+      frames = [(angle.FB_SLOW_ADDR, slow(ctrs[0], Page.SPEED, payload=speed_payload(speed if eps_speed is None else eps_speed))),
+                *frames]
   for addr, d in frames:
     fb.add_frame(addr, d, t)
   if with_sas:
     ctr = (getattr(fb, "_test_sas_ctr", -1) + 1) % 16
     fb._test_sas_ctr = ctr
     fb.add_frame(angle.SAS_ADDR, sas_frame(sas, ctr), t)
-  fb.update(sas, torque, t)
+  fb.update(sas, torque, t, speed_kph=speed)
 
 
 READY_CTRS = (1, 2) + (angle.REF_OFFSET_SAMPLES // 15 + 1) * (tuple(range(3, 16)) + (1, 2))  # enough quiet pairs, ending on 2
@@ -504,10 +544,10 @@ class TestFeedback:
     assert not fb.ready
 
   def test_build_and_layout(self):
-    bad = [slow(0, build=0x01), slow(0, build=0x02), slow(0, build=0x04), slow(4, build=0x00),  # wrong build on IDENT
-           slow(4, Page.LAW, layout=1), slow(4, layout=3), slow(4, layout=0),  # wrong layout, any page
-           slow(0, Page.LOOP), slow(0, Page.LAW),  # a run that does not start on IDENT
-           slow(4, 5), slow(4, 7),  # pages layout 2 does not have
+    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x05), slow(4, build=0x00),  # wrong build on IDENT
+           slow(4, Page.LAW, layout=1), slow(4, layout=2), slow(4, Page.SPEED, layout=2), slow(4, layout=0),  # wrong layout
+           slow(0, Page.LOOP), slow(0, Page.LAW), slow(0, Page.SPEED),  # a run that does not start on IDENT
+           slow(4, 6), slow(4, 7),  # pages layout 3 does not have
            _fb_frame(angle.FB_SLOW_ADDR, [0x10, 0x01, 0x7F, 0, 0, 0, 0])]  # a layout 1 frame
     for frame in bad:
       fb = _ready_fb()
@@ -864,7 +904,7 @@ class TestJitter:
     rng = random.Random(seed)
     fb, sender = AngleFeedback(), AngleSender()
     t_eps = t_sas = 0.     # ms, next 0x6B2 / 0x082 on the bus
-    eps_ctr, sas_ctr, first = 0, 0, True
+    eps_ctr, sas_ctr, zeros, n = 0, 0, 2, 0
     read_ms, batches, out, drive = 0., [], [], False
     while read_ms < seconds * 1000.:
       # pandad: a read every 10 ms, or a stall of up to 50 ms
@@ -874,10 +914,17 @@ class TestJitter:
         if t_eps <= t_sas:
           if stop_at is None or t_eps < stop_at * 1000.:
             reason = Reason.STEERING if drive else Reason.NO_REQUEST
-            if first:
-              frames.append((angle.FB_SLOW_ADDR, slow(0)))
+            # both frames, the run's two counter-0 frames on IDENT, then the layout 3 page cycle
+            page = Page.IDENT if zeros else PAGE_CYCLE[n % len(PAGE_CYCLE)]
+            payload = speed_payload(72.) if page == Page.SPEED else None
+            frames.append((angle.FB_SLOW_ADDR, slow(eps_ctr, page, payload=payload)))
             frames.append((angle.FB_FAST_ADDR, fast(eps_ctr, reason)))
-            eps_ctr, first = angle.next_counter(eps_ctr), False
+            if zeros:
+              zeros -= 1
+              eps_ctr = angle.CTR_RESTART if zeros else 1
+            else:
+              eps_ctr = angle.next_counter(eps_ctr)
+            n += 1
           t_eps += 12.
         else:
           frames.append((angle.SAS_ADDR, sas_frame(0., sas_ctr)))
@@ -888,7 +935,7 @@ class TestJitter:
         for t, fr in batches:
           for addr, d in fr:
             fb.add_frame(addr, d, t)
-        fb.update(0., 0., batches[-1][0])
+        fb.update(0., 0., batches[-1][0], speed_kph=72.)
         mode, _ = sender.update(True, 0., 0., 20., fb, False)
         drive = mode == angle.MODE_DRIVE
         out.append((batches[-1][0] / 1e6, len(batches), fb.eps_ready, drive, any(a == angle.FB_FAST_ADDR for _, fr in batches for a, _ in fr)))
@@ -919,12 +966,13 @@ EPS_TICK_MS = 4
 FB_MAX_AGE_MS = 36   # three 0x6B2 periods
 
 
-def contract_ready(stream):
-  """The receiver contract (protocol_m1.md 3, revision 2.1 wording: counter 0 is the first frame of a
-  sequence, never fresh alone), written out independently of AngleFeedback and mazda.h. stream: the golden
-  [tick, 0x6B2 hex or None, ...] rows; per row, whether the latest 0x6B2 allows DRIVE (build aside): the
-  latest good one was fresh with the flags right, and that is no older than 36 ms. A row without a 0x6B2
-  (refused by can_transmit) changes nothing but the age."""
+def contract_ready(stream, jump_drops=False):
+  """The receiver contract (protocol_m1.md 3, revision 2.2 wording: counter 0 starts a sequence, never fresh alone),
+  written out independently of AngleFeedback and mazda.h. stream: the golden [tick, 0x6B2 hex or None, ...] rows;
+  per row, whether DRIVE is allowed (build aside): the latest fresh 0x6B2 had the flags right and is no older than
+  36 ms, and no good 0x6B2 since then had counter 0 or any flag wrong (the contract names ARMED 0; mazda.h ends it
+  on any of the three). A row without a 0x6B2 (refused by can_transmit) changes nothing but the age.
+  jump_drops: AngleFeedback's stricter reading, where any good 0x6B2 that is not fresh ends it too."""
   out, prev, streak, ok, ok_tick = [], None, 0, False, None
   for tick, fh, *_ in stream:
     if fh is not None:
@@ -937,8 +985,11 @@ def contract_ready(stream):
       else:
         streak = 0
       prev = c
-      ok = streak >= 2 and f["armed"] and f["ref_latched"] and not f["fault"]
-      ok_tick = tick if ok else ok_tick
+      flags = f["armed"] and f["ref_latched"] and not f["fault"]
+      if c == 0 or not flags or (jump_drops and streak < 2):
+        ok = False
+      elif streak >= 2:
+        ok, ok_tick = True, tick
     out.append(ok and (tick - ok_tick) * EPS_TICK_MS <= FB_MAX_AGE_MS)
   return out
 
@@ -954,7 +1005,9 @@ class TestSpecStreams:
     data, _ = _telemetry()
     allowed_total = 0
     for name, stream in data["streams"].items():
-      expect = contract_ready(stream)
+      expect = contract_ready(stream, jump_drops=True)
+      panda = contract_ready(stream)
+      assert all(p or not e for e, p in zip(expect, panda, strict=True)), name   # never looser than the panda
       fb = AngleFeedback()
       sas = 0.
       for (_tick, fh, sh), exp in zip(stream, expect, strict=True):
@@ -975,20 +1028,24 @@ class TestSpecStreams:
     # every frame on which the spec's EPS reports STEERING also allows DRIVE under the contract (the
     # stricter counter-0 reading included): the receiver never takes away what the EPS is doing, with one
     # exception the spec makes (protocol_m1.md 3.0): a 0x6B2 can_transmit refused is a counter jump, and
-    # the two frames after it are not fresh, so DRIVE is withheld for up to 3 frame periods
+    # the two frames after it are not fresh. Under the contract (panda) the last fresh frame keeps its 36 ms
+    # through them; AngleFeedback withholds at once (jump_drops).
     data, _ = _telemetry()
-    steering = withheld = 0
-    for name, stream in data["streams"].items():
-      refused = [tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs]
-      expect = contract_ready(stream)
-      for (tick, fh, _), exp in zip(stream, expect, strict=True):
-        if fh is not None and angle.decode_fast(bytes.fromhex(fh))["reason"] == Reason.STEERING:
-          steering += 1
-          if not exp:
-            withheld += 1
-            assert any(0 < tick - t <= 3 * 3 for t in refused), (name, tick)
-    assert steering > 500
-    assert withheld == 4   # tx_refused: 105, 108 after the refused 102; 168, 171 after the refused 162, 165
+    for jump_drops, n in ((False, 1), (True, 4)):
+      steering = withheld = 0
+      for name, stream in data["streams"].items():
+        refused = [tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs]
+        expect = contract_ready(stream, jump_drops)
+        for (tick, fh, _), exp in zip(stream, expect, strict=True):
+          if fh is not None and angle.decode_fast(bytes.fromhex(fh))["reason"] == Reason.STEERING:
+            steering += 1
+            if not exp:
+              withheld += 1
+              assert any(0 < tick - t <= 3 * 3 for t in refused), (name, tick)
+      assert steering > 500
+      # contract: 171, three periods after the two refused 162, 165; AngleFeedback: also 105, 108 after the
+      # refused 102 and 168
+      assert withheld == n, jump_drops
 
 
 # ---- sender ----
@@ -1010,10 +1067,10 @@ class Run:
     if reason is not None:
       self.reason = reason
     if fresh:
-      _feed(self.fb, [(angle.FB_FAST_ADDR, fast(self.ctr, self.reason, **kw))], wheel, dt=dt)
+      _feed(self.fb, [(angle.FB_FAST_ADDR, fast(self.ctr, self.reason, **kw))], wheel, dt=dt, speed=v * 3.6)
       self.ctr = angle.next_counter(self.ctr)
     else:
-      _feed(self.fb, [], wheel, dt=dt)
+      _feed(self.fb, [], wheel, dt=dt, speed=v * 3.6)
     return self.s.update(lat_active, desired, wheel, v, self.fb, rejected)
 
 
@@ -1079,7 +1136,7 @@ class TestSender:
     monkeypatch.setattr(angle.AngleFeedback, "meas_settled", property(lambda self: True))
     r = self._engaged()
     r.fb.add_frame(angle.FB_FAST_ADDR, fast(0, Reason.STEERING))
-    r.ctr = 1
+    r.ctr, r.fb._test_n = 1, 0
     assert r.step(reason=Reason.STEERING)[0] == angle.MODE_STANDBY
     modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.STANDBY_HOLD_FRAMES + 1)]
     assert modes == [angle.MODE_STANDBY] * angle.STANDBY_HOLD_FRAMES + [angle.MODE_DRIVE]
@@ -1088,7 +1145,7 @@ class TestSender:
     # counter 0 and 1 arrive in the same carState frame: fresh at its end, and still a restart
     r = self._engaged()
     r.fb.add_frame(angle.FB_FAST_ADDR, fast(0, Reason.STEERING))
-    r.ctr = 1
+    r.ctr, r.fb._test_n = 1, 0
     assert r.step(reason=Reason.STEERING)[0] == angle.MODE_STANDBY
     assert r.step(reason=Reason.NO_REQUEST)[0] == angle.MODE_STANDBY
 
@@ -1106,7 +1163,7 @@ class TestSender:
       assert r.step(reason=reason)[0] == angle.MODE_DRIVE
 
   @pytest.mark.parametrize("reason", [Reason.PROTOCOL, Reason.JUMP, Reason.STALE, Reason.ANGLE_INVALID, Reason.STOCK_INHIBIT,
-                                      Reason.ANGLE_MISMATCH])
+                                      Reason.ANGLE_MISMATCH, Reason.SPEED_INVALID])
   def test_drops_on_reason(self, reason):
     r = self._engaged()
     for _ in range(angle.ENGAGE_GRACE_FRAMES + 1):
@@ -1180,4 +1237,260 @@ class TestSender:
       last = target
     assert max(deltas) <= round(step * angle.DEG_TO_CAN) + 1
     assert max(deltas) >= round(step * angle.DEG_TO_CAN) - 1   # and it is the limit that binds
+    # the panda's MAZDA_ANGLE_RATE_MAX is exact: never 26 counts from a rounded 2.5 deg step
+    assert max(deltas) <= 25
     assert (vm_delta > angle.MAX_ANGLE_RATE_DEG_S * DT_CTRL) == (v < 6.4)
+
+
+# ---- revision 2.2 ----
+def _spec_consts():
+  import importlib.util
+  path = os.path.join(SPEC, "consts.py")
+  if not os.path.isfile(path):
+    pytest.skip("the eps_angle spec is not beside this repo")
+  s = importlib.util.spec_from_file_location("eps_spec_consts", path)
+  assert s is not None and s.loader is not None
+  mod = importlib.util.module_from_spec(s)
+  s.loader.exec_module(mod)
+  return mod
+
+
+class TestRestart22:
+  def test_two_zeros_then_fresh_on_one(self):
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0))])
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0))])
+    assert not fb.eps_ready and fb.restarted
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(1))])
+    assert fb.eps_ready and fb.restarts == 2   # _ready_fb's run and this one: the second zero is the same run
+
+  def test_zero_never_fresh_however_often(self):
+    fb = _ready_fb()
+    for _ in range(5):
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(0))])
+      assert not fb.eps_ready
+
+  def test_one_lost_zero_cannot_fake_continuity(self):
+    # the old run ended on 15; the new run's first zero is lost: the second one still restarts it
+    fb = _ready_fb()
+    for c in range(3, 16):
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(c))])
+    assert fb.ready
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0, Reason.STEERING))])
+    assert not fb.eps_ready and fb.restarted
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(1))])
+    assert fb.eps_ready and not fb.ready   # a new run: the reference is estimated again
+
+
+class TestSpeed22:
+  def test_reason_11_is_not_a_fault(self):
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(3, Reason.SPEED_INVALID))])
+    assert fb.eps_ready and not fb.ready and not fb.permanent_fault
+    assert fb.speed_invalid and fb.cause == angle.Cause.SPEED_INVALID
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(4))])
+    assert fb.ready and fb.cause == angle.Cause.NONE
+
+  def test_speed_bad_on_the_page(self):
+    # in STANDBY the EPS reports NO_REQUEST over it: the SPEED page is what tells
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, Page.SPEED, payload=speed_payload(0., bad=True))), (angle.FB_FAST_ADDR, fast(3))])
+    assert not fb.ready and fb.cause == angle.Cause.SPEED_INVALID and not fb.permanent_fault
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(4, Page.SPEED, payload=speed_payload(0.))), (angle.FB_FAST_ADDR, fast(4))])
+    assert fb.ready
+
+  def test_speed_page_needed_and_fresh(self):
+    fb = _ready_fb()
+    fb._test_no_speed = True
+    c, n = 2, 0
+    while fb.ready:
+      c = angle.next_counter(c)
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(c))])
+      n += 1
+      assert n < 100
+    assert fb.cause == angle.Cause.SPEED_UNKNOWN and fb.eps_ready
+    assert angle.SPEED_PAGE_MAX_AGE_S - 0.1 <= n * 0.01 <= angle.SPEED_PAGE_MAX_AGE_S + 0.01
+    # a restart forgets it
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0))])
+    assert fb.speed is None
+
+  @pytest.mark.parametrize("sign", [1, -1])
+  def test_mismatch_with_hysteresis(self, sign):
+    fb = _ready_fb()
+    fb._test_c = 2
+
+    def page(eps_kph, ours=60.):
+      fb._test_c = angle.next_counter(fb._test_c)
+      _feed(fb, [(angle.FB_SLOW_ADDR, slow(fb._test_c, Page.SPEED, payload=speed_payload(eps_kph))),
+                 (angle.FB_FAST_ADDR, fast(fb._test_c))], speed=ours)
+      return fb.ready
+
+    assert page(60. + sign * 3.5)                      # the spec's allowance, 7 counts: still fine
+    assert not page(60. + sign * 4.)                   # beyond it
+    assert fb.cause == angle.Cause.SPEED_MISMATCH and not fb.permanent_fault
+    assert not page(60. + sign * 3.)                   # held until well inside
+    assert not page(60. + sign * 3.)
+    assert page(60. + sign * 2.5)
+    assert page(60. + sign * 3.5)
+
+  def test_engine_data_speed_reaches_the_comparison(self):
+    # carstate gives ENGINE_DATA (the panda's source) in km/h: a 0x6B3 alone, compared on the next update
+    fb = _ready_fb()
+    fb._test_no_speed = True
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, Page.SPEED, payload=speed_payload(30.))), (angle.FB_FAST_ADDR, fast(3))], speed=20.)
+    assert fb.speed_mismatch
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(4))], speed=30.)
+    assert fb.speed_mismatch   # judged on SPEED pages only
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(5, Page.SPEED, payload=speed_payload(30.))), (angle.FB_FAST_ADDR, fast(5))], speed=30.)
+    assert not fb.speed_mismatch
+
+  def test_sender_drops_on_mismatch(self):
+    r = TestSender()._engaged()
+    for _ in range(angle.ENGAGE_GRACE_FRAMES + 1):
+      r.step(reason=Reason.STEERING)
+    ctr = r.ctr
+    _feed(r.fb, [(angle.FB_SLOW_ADDR, slow(ctr, Page.SPEED, payload=speed_payload(72. + 5.))),
+                 (angle.FB_FAST_ADDR, fast(ctr, Reason.STEERING))], speed=72.)
+    r.ctr = angle.next_counter(ctr)
+    assert r.s.update(True, 0., 0., 20., r.fb, False)[0] == angle.MODE_STANDBY
+    assert r.s.cause == angle.Cause.SPEED_MISMATCH
+
+
+class TestTargetClamp22:
+  def test_own_clamp_is_inside_the_eps_row(self):
+    # the sender's copy of the EPS clamp (no + 0.2, float64 model) is never above the EPS's row at that speed
+    C = _spec_consts()
+    clamp, _ = C.gen_clamp_and_jump()
+    fb = AngleFeedback()
+    for raw in range(0, len(clamp), 3):
+      fb.speed = {"speed_used_kph": raw * 0.5}
+      assert fb.eps_clamp_deg * angle.DEG_TO_CAN <= clamp[raw], raw
+      assert fb.eps_clamp_deg * angle.DEG_TO_CAN >= clamp[raw] - 6, raw   # and not far below it
+
+  def test_target_kept_inside_the_eps_clamp(self):
+    # the sender's own limits use vEgoRaw (wheel speeds) without the panda's 1 m/s fudge and so normally stay
+    # inside the clamp; here vEgoRaw reads far low (1 m/s) while ENGINE_DATA and the EPS read 54 km/h, so only
+    # the clamp at SPD_USED keeps the target where the EPS accepts it
+    r = Run(Reason.STEERING)
+    for i in range(angle.STANDBY_HOLD_FRAMES + 300):
+      c = r.ctr
+      _feed(r.fb, [(angle.FB_SLOW_ADDR, slow(c, Page.SPEED, payload=speed_payload(54.))),
+                   (angle.FB_FAST_ADDR, fast(c, Reason.STEERING if r.s.drive else Reason.NO_REQUEST))], speed=54.)
+      r.ctr = angle.next_counter(c)
+      mode, target = r.s.update(True, 400., 0., 1., r.fb, False)
+      if i > angle.STANDBY_HOLD_FRAMES:
+        assert mode == angle.MODE_DRIVE
+    assert abs(target) <= r.fb.eps_clamp_deg * angle.DEG_TO_CAN + 0.5
+    assert abs(target) >= r.fb.eps_clamp_deg * angle.DEG_TO_CAN - 1   # it reached it
+
+  def test_tgt_clamp_drops_and_holds_off(self):
+    r = TestSender()._engaged()
+    for _ in range(angle.ENGAGE_GRACE_FRAMES + 1):
+      r.step(reason=Reason.STEERING)
+
+    def frame(clamp, reason=Reason.STEERING):
+      c = r.ctr
+      _feed(r.fb, [(angle.FB_SLOW_ADDR, slow(c, Page.SPEED, payload=speed_payload(72.), tgt_clamp=clamp)),
+                   (angle.FB_FAST_ADDR, fast(c, reason))], speed=72.)
+      r.ctr = angle.next_counter(c)
+      return r.s.update(True, 0., 0., 20., r.fb, False)[0]
+
+    # one or two in a row: a momentary clamp, keep going
+    assert [frame(True), frame(True), frame(False), frame(True)] == [angle.MODE_DRIVE] * 4
+    assert frame(True) == angle.MODE_DRIVE
+    assert frame(True) == angle.MODE_STANDBY and r.s.cause == angle.Cause.TARGET_CLAMP
+    # no DRIVE for TGT_CLAMP_HOLD_S, however ready
+    n = 1
+    while frame(False, Reason.NO_REQUEST) == angle.MODE_STANDBY:
+      n += 1
+      assert n < 200
+    assert angle.TGT_CLAMP_HOLD_S / 0.01 - 1 <= n <= angle.TGT_CLAMP_HOLD_S / 0.01 + 1
+
+
+class TestOverrideResync22:
+  """While the EPS's law latch holds the gain at zero (AUTHORITY_ZERO) the target follows THETA under the normal
+  limits; on release the plan takes over from there (review F6, second half)."""
+
+  @staticmethod
+  def _engaged_at(v=20.):
+    r = Run(Reason.STEERING)
+    for _ in range(angle.STANDBY_HOLD_FRAMES + 1):
+      r.step(v=v, reason=Reason.NO_REQUEST)
+    assert r.s.drive
+    return r
+
+  def test_target_tracks_theta(self):
+    v = 3.
+    r = self._engaged_at(v)
+    targets, wheel = [], 0.
+    for _ in range(100):
+      wheel = min(wheel + 1., 60.)   # the driver turns at 100 deg/s and holds 60
+      mode, t = r.step(desired=0., wheel=wheel, v=v, reason=Reason.AUTHORITY_ZERO, theta_deg=wheel)
+      assert mode == angle.MODE_DRIVE and r.s.resyncing
+      targets.append(t)
+    assert targets[-1] == 600
+    assert all(abs(b - a) <= 25 for a, b in zip(targets, targets[1:], strict=False))
+
+  def test_release_ramps_from_the_wheel(self):
+    v = 3.
+    r = self._engaged_at(v)
+    for _ in range(100):
+      _, last = r.step(desired=0., wheel=60., v=v, reason=Reason.AUTHORITY_ZERO, theta_deg=60.)
+    assert last == 600
+    # released: the plan (0 deg) takes over at the rate limits, from the wheel, not from a stale target
+    _, t = r.step(desired=0., wheel=60., v=v, reason=Reason.STEERING, theta_deg=60.)
+    assert not r.s.resyncing and 600 - 25 <= t < 600
+
+  def test_tracks_theta_not_the_wheel(self):
+    # THETA is the EPS's frame (theta_sign x wheel + theta_offset): the target follows it, not openpilot's wheel
+    # (1 deg apart from the start: an offset inside REF_OFFSET_MAX_DEG, so DRIVE goes on)
+    v = 3.
+    r = Run(Reason.STEERING)
+    for _ in range(300):
+      r.step(desired=0., wheel=10., v=v, reason=Reason.STEERING if r.s.drive else Reason.NO_REQUEST, theta_deg=11.)
+    assert r.s.drive and r.fb.meas_offset == 1.
+    for _ in range(30):
+      mode, t = r.step(desired=0., wheel=10., v=v, reason=Reason.AUTHORITY_ZERO, theta_deg=11.)
+    assert mode == angle.MODE_DRIVE and r.s.resyncing and t == 110
+
+  def test_resync_keeps_the_limits(self):
+    # a THETA far from the last target is reached at the rate cap, never in one frame
+    v = 3.
+    r = self._engaged_at(v)
+    targets = [r.step(desired=0., wheel=60., v=v, reason=Reason.AUTHORITY_ZERO, theta_deg=60.)[1] for _ in range(30)]
+    assert targets[0] <= 25 and all(abs(b - a) <= 25 for a, b in zip([0] + targets, targets, strict=False))
+    assert targets[-1] == 600
+
+  def test_no_resync_while_steering(self):
+    r = self._engaged_at()
+    _, t = r.step(desired=0., wheel=30., reason=Reason.STEERING, theta_deg=30.)
+    assert t == 0 and not r.s.resyncing
+
+
+class TestGrid22:
+  def test_last_target_is_what_went_out(self):
+    # a 2.5 deg step from 0.05 deg is 2.55 deg, which rounds to 26 counts from the 0 that went out: the next step
+    # is taken from the 0.1 deg grid instead, so it is 25 counts at most
+    v = 3.
+    r = TestOverrideResync22._engaged_at(v)
+    _, t0 = r.step(desired=0.05, v=v, reason=Reason.STEERING)
+    assert r.s.apply_angle_last == t0 / angle.DEG_TO_CAN
+    prev = t0
+    for _ in range(20):
+      _, t = r.step(desired=100., v=v, reason=Reason.STEERING)
+      assert abs(t - prev) <= 25 and r.s.apply_angle_last == t / angle.DEG_TO_CAN
+      prev = t
+
+
+class TestCause22:
+  def test_causes(self):
+    assert AngleFeedback().cause == angle.Cause.BUILD
+    fb = AngleFeedback()
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(0)), (angle.FB_FAST_ADDR, fast(0))])
+    assert fb.cause == angle.Cause.NO_TELEMETRY
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(1, ref_latched=False))])
+    assert fb.cause == angle.Cause.ANGLE_INVALID
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(2, fault=True))])
+    assert fb.cause == angle.Cause.EPS_FAULT
+    assert _ready_fb().cause == angle.Cause.NONE

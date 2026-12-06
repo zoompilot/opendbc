@@ -374,13 +374,17 @@ typedef struct {
   // the angle EPS (mazda.h, MAZDA_PARAM_ANGLE)
   uint32_t mazda_angle_fb_ts;         // last 0x6B2 that allowed DRIVE
   uint32_t mazda_angle_meas_ts;       // last 0x082 with a good checksum
+  uint32_t mazda_angle_speed_ts;      // last 0x202 ENGINE_DATA (angle mode)
   uint8_t mazda_angle_fb_counter;     // last good 0x6B2's counter
   uint8_t mazda_angle_fb_streak;      // unbroken 0x6B2 sequence up to it, counter 0 counting as one (max 2)
   bool mazda_angle_fb_counter_seen;
   bool mazda_angle_fb_ok;             // last good 0x6B2: far enough into a sequence, ARMED, REF_LATCHED, no FAULT
   bool mazda_angle_meas_seen;
+  bool mazda_angle_speed_seen;
   bool mazda_angle_build_ok;          // a good 0x6B3 IDENT page with the BUILD this mode speaks
   bool mazda_angle_build_bad;         // a good 0x6B3 this mode does not speak: no DRIVE until the mode is set again
+  uint8_t mazda_angle_tx_ctr;         // counter of the last 0x243 that reached the EPS (openpilot's or the forwarded camera's)
+  bool mazda_angle_tx_ctr_seen;
 } SafetyState;
 
 typedef struct {
