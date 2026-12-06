@@ -130,6 +130,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.angle_own_age = ANGLE_OWN_FRAME_FRAMES   # frames since the last of them
     self.angle_rolling_frames = 0    # frames in a row with ENGINE_DATA at ANGLE_STOCK_GATE_SPEED or more
     self.angle_unpressed_frames = ANGLE_STOCK_OVERRIDE_FRAMES  # frames since steeringPressed (none yet)
+    self.angle_inhibit_origin_speed: float | None = None  # vEgoRaw where the stock inhibit (0x241 block / STOCK_INHIBIT) began
+    self.angle_inhibit_frames = 0    # frames since it began, or since the last steeringPressed in it
     self.angle_auth_clipped = False   # the EPS's authority table has limited the steering for about 0.5 s (AUTH_CLIP)
     self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
 
@@ -423,8 +425,21 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.angle_rolling_frames = min(self.angle_rolling_frames + 1, ANGLE_STOCK_GATE_FRAMES) \
         if self.eps_speed >= CarControllerParams.ANGLE_STOCK_GATE_SPEED else 0
       self.angle_unpressed_frames = 0 if ret.steeringPressed else min(self.angle_unpressed_frames + 1, ANGLE_STOCK_OVERRIDE_FRAMES)
+      # the stock gate as the EPS reports it (0x241 LKAS_BLOCK, the telemetry's STOCK_INHIBIT): as the torque path's
+      # undelivered alert, an inhibit that began below its origin speed is the standby from a stop and never counts;
+      # one that began rolling (a driver override, the camera's fields) counts once it outlasts stock's 3 s debounce
+      inhibit = self.lkas_blocked or self.angle_fb.stock_inhibit
+      if not inhibit:
+        self.angle_inhibit_origin_speed, self.angle_inhibit_frames = None, 0
+      elif self.angle_inhibit_origin_speed is None:
+        self.angle_inhibit_origin_speed, self.angle_inhibit_frames = ret.vEgoRaw, 0
+      else:
+        self.angle_inhibit_frames = 0 if ret.steeringPressed else min(self.angle_inhibit_frames + 1, ANGLE_STOCK_GATE_FRAMES)
+      stock_inhibit = inhibit and (self.angle_inhibit_origin_speed < self.params.STEER_UNDELIVERED_ALERT_ORIGIN_SPEED or
+                                   self.angle_inhibit_frames < ANGLE_STOCK_GATE_FRAMES)
       owned = self.angle_own_age < ANGLE_OWN_FRAME_FRAMES
-      stock_gate_open = self.angle_rolling_frames >= ANGLE_STOCK_GATE_FRAMES and self.angle_unpressed_frames >= ANGLE_STOCK_OVERRIDE_FRAMES
+      stock_gate_open = (not stock_inhibit and self.angle_rolling_frames >= ANGLE_STOCK_GATE_FRAMES and
+                         self.angle_unpressed_frames >= ANGLE_STOCK_OVERRIDE_FRAMES)
       counting = owned and stock_gate_open and not self.angle_fb.ready
       self.angle_unavailable_frames = min(self.angle_unavailable_frames + 1, 10000) if counting else 0
       # (the reference check's estimate and the measured angle's slew take about 1.5 s after each new run: the alert

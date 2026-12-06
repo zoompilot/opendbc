@@ -90,10 +90,15 @@ class AngleEpsCar(SimCar):
     self.cal_id = 0xBC7B            # the IDENT page's CAL_ID: cal_first_drive, on the allow-list
     # the stock LKAS gate around the angle loop (the EPS's state 6): left below 0.5 km/h of its 0x202 speed, entered again
     # after 3.0 s in a row at 1.0 km/h or more [read in the KSD5 listing, 0x4AD14 / 0x4AC54, by the eps_angle authors].
-    # While it is closed the angle loop is not called: as a call gap, no telemetry, disarmed.
+    # On the exit stock fades its own term out (fade state 3, about 4 s to zero at a stop [executed, verify/standstill]):
+    # the loop stays called through it and reports STOCK_INHIBIT, disarmed; after it, not called: no telemetry. 0x241
+    # LKAS_BLOCK is set while the gate is closed (stock state not 6).
     self.stock_gate = True
     self.gate_open = True
     self.gate_rolling_s = 0.
+    self.FADE_S = 4.0
+    self.fade_left_s = 0.
+    self.stock_exit = False   # a stock exit at road speed (driver override, the camera's fields): state 3 while set
 
   def end_run(self):
     self.armed = self.drive = False
@@ -139,11 +144,23 @@ class AngleEpsCar(SimCar):
   def _eps_tick(self, msgs, tick):
     if self.stock_gate:
       kph = (self.held_kph if self.engine_data_lost and self.held_kph is not None else self.state["v"] * 3.6)
-      if kph < 0.5:
+      if kph < 0.5 or self.stock_exit:
+        if self.gate_open:
+          self.fade_left_s = self.FADE_S
         self.gate_open, self.gate_rolling_s = False, 0.
       elif not self.gate_open:
         self.gate_rolling_s = self.gate_rolling_s + self.TICK_MS / 1000. if kph >= 1.0 else 0.
         self.gate_open = self.gate_rolling_s >= 3.0
+      self.state["lkas_block"] = not self.gate_open
+      self.fade_left_s = 0. if self.gate_open else max(self.fade_left_s - self.TICK_MS / 1000., 0.)
+    if not self.gate_open and self.fade_left_s > 0. and not self.silent and not self.stock and self.in_run:
+      # stock's fade: called, STOCK_INHIBIT, disarmed (the first such frame closes: ARMED 1 -> 0)
+      self.armed, self.drive, self.reason = False, False, Reason.STOCK_INHIBIT
+      self.div += 1
+      closing = self.armed_sent
+      if closing or self.div >= self.DIVIDER:
+        self._send(msgs, tick, closing)
+      return
     if self.silent or self.stock or not self.gate_open:
       if self.in_run:
         # the last called tick before a gap (predicted), or the first stock-mode tick: a closing frame
@@ -182,7 +199,7 @@ class AngleEpsCar(SimCar):
       if addr != 0x243 or bus != 0:
         continue
       if self.silent or not self.gate_open:
-        continue  # not called: the frame changes nothing
+        continue  # not called, or called in stock's fade (STOCK_INHIBIT, disarmed whatever it is sent): changes nothing
       if not ok:
         # the panda forwards the camera's stock frame instead: stock mode, the run ends (with a closing
         # frame on the next tick)
@@ -335,7 +352,8 @@ class TestAngleStack:
     assert drop == 0
     assert all(r["mode"] == angle.MODE_STANDBY and r["ok"] for r in silent[drop:])
     alert = next(r["i"] for r in silent if r["fault_temp"])
-    assert 99 <= alert - drop <= 105
+    # (+ 0.1 s: the closing frame's STOCK_INHIBIT holds the count while it is fresh)
+    assert 99 <= alert - drop <= 112
 
   def test_silent_eps_never_alerts_below_alert_speed(self):
     recs = run([("silent", 300, True, lambda i: 0., lambda sim, i: setattr(sim, "silent", True))], v=3.)
@@ -601,7 +619,7 @@ class TestFaultHolds:
                 ("silent", 600, True, lambda i: 2., lambda s, i: setattr(s, "silent", True))], sim=sim, controlsd=True)
     silent = phase(recs, "silent")
     first = next(r["i"] for r in silent if r["fault_temp"])
-    assert 99 <= first <= 105
+    assert 99 <= first <= 112
     # held from there on, while latActive is off and the sender stays in STANDBY at the wheel, which the panda passes
     assert all(r["fault_temp"] for r in silent[first:])
     assert not any(r["lat"] for r in silent[first + 1:])
@@ -696,6 +714,41 @@ def stop_and_go(sim=None):
 
 
 class TestStopAndGo:
+  def test_fast_pull_away_is_quiet(self):
+    # lead 2026-12-07: the stock engage gate after a stop (STOCK_INHIBIT, LKAS_BLOCK, then silence) never raises the
+    # fault, even pulling away hard enough (3 m/s^2) to pass the alert speed inside the gate's 3 s
+    def ramp(v, dv, lim):
+      return min(v + dv, lim) if dv > 0 else max(v + dv, lim)
+    sim = AngleEpsCar()
+    recs = run([("cruise", 400, True, lambda i: 2., None),
+                ("brake", 500, True, lambda i: 0., lambda s, i: s.state.update(v=ramp(s.state["v"], -0.03, 0.))),
+                ("stopped", 300, True, lambda i: 0., None),
+                ("pull", 1000, True, lambda i: 5., lambda s, i: s.state.update(v=ramp(s.state["v"], 0.03, 20.)))],
+               v=12., sim=sim, controlsd=True)
+    pull = phase(recs, "pull")
+    assert any(r["lat"] and not r["eps_armed"] and r["v_ego"] >= 12. * 0.44704 for r in pull)
+    assert not any(r["fault_temp"] for r in recs)
+    assert any(r["mode"] == angle.MODE_DRIVE for r in pull) and sim.drive_unarmed == 0
+
+  @pytest.mark.parametrize("exit_s,pressed,fault", [(2.0, True, False), (6.0, True, False), (2.0, False, True), (8.0, False, True)])
+  def test_road_speed_stock_exit(self, exit_s, pressed, fault):
+    # a stock exit at road speed (state 3 while its cause lasts, then stock's 3 s debounce). A driver override
+    # (steeringPressed through it) is quiet: the 3.5 s run from the last press. One with no cause on the bus (the 0x211
+    # bits) is the fault 3.5 s from its onset + the 1 s alert, as the torque path alerts a road-speed block
+    sim = AngleEpsCar()
+    n = int(exit_s * 100)
+
+    def exit_(s, i):
+      s.stock_exit = i < n
+      s.state["driver_torque"] = 400 if pressed and i < n else 0
+    recs = run([("engage", 400, True, lambda i: 2., None), ("exit", n + 800, True, lambda i: 2., exit_)], sim=sim, controlsd=True)
+    ex = phase(recs, "exit")
+    assert any(r["fault_temp"] for r in ex) == fault
+    if fault:
+      first = next(r["i"] for r in ex if r["fault_temp"])
+      assert 350 + 99 <= first <= 350 + 112
+    assert ex[-1]["mode"] == angle.MODE_DRIVE and not ex[-1]["fault_temp"]
+
   def test_stop_and_go(self):
     sim, recs = stop_and_go()
     # nothing refused by the panda, no DRIVE the EPS was not armed for, no fault, from the stop to the pull-away

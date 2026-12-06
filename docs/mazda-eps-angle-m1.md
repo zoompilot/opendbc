@@ -127,7 +127,7 @@ Car side (DRIVE drops to STANDBY on the next frame, then the hold starts over):
 | `|offset|` over 1.5 deg | no DRIVE, `steerFaultTemporary` (not latching) |
 | `|THETA - 0x082 - offset|` over 4 deg + 30 ms of rate + 0.05 deg per torque count for 8 pairs | STANDBY, `steerFaultTemporary` until THETA follows 0x082 again over 3 deg of wheel, or `REF_LATCHED` 0 |
 | the panda refused a DRIVE frame (loopback src 192) | STANDBY |
-| the EPS side not ready (the feedback's `ready` false) for 1 s (5 s while only the estimate is pending) while openpilot's own 0x243 reaches the bus (returned by the panda, src 128, in the last 100 ms), at 12 mph or more, with carstate's model of the stock LKAS gate open (ENGINE_DATA at 1 km/h or more for 3.5 s in a row, no `steeringPressed` for 5 s) | `steerFaultTemporary`, held until the EPS side is ready or the panda stops passing openpilot's frames |
+| the EPS side not ready (the feedback's `ready` false) for 1 s (5 s while only the estimate is pending) while openpilot's own 0x243 reaches the bus (returned by the panda, src 128, in the last 100 ms), at 12 mph or more, outside the stock LKAS gate (see below) | `steerFaultTemporary`, held until the EPS side is ready or the panda stops passing openpilot's frames |
 | `STEER_RATE.LKAS_FAULT` (the EPS's own) | `steerFaultPermanent`, as for torque |
 
 The car side never sends torque on an angle EPS: `apply_torque` is forced to 0 and the torque frame is not built.
@@ -152,6 +152,16 @@ Torque configs (param 0, `EPS_HW`, `EPS_HW | LONG`): one rule added, any 0x243 w
 ## The no-DRIVE fault and controlsd
 
 controlsd clears `latActive` on the previous carState's `steerFaultTemporary`. Up to spec 2.3 the fault counted frames with `latActive` and no DRIVE, so it switched itself off: with the EPS silent, 10 of 600 frames in 5 pulses (zoompilot-research `eps_angle/openpilot_side/fault_loop.py`; rev24 `fault_loop24.py`: 501 of 600 frames, one edge, after this change). The fault is now judged on the bus alone. openpilot's frames reach the EPS whenever the panda lets openpilot own 0x243, `latActive` or not, and a frame the panda returned (src 128) proves it. Counting frames where lateral is wanted (`CC.enabled`, MADS) was not chosen: controlsd also clears `latActive` for reasons CarControl does not carry (blinker pause, standstill), and the sender's STANDBY then would have counted. A STANDBY by choice finds the EPS ready, so it never counts here. The sender's own drops (panda refused, not running, `TGT_CLAMP`) retry by themselves and are causes, not this fault.
+
+## Stops and the stock LKAS gate
+
+The EPS leaves its LKAS state 6 below 0.5 km/h of the 0x202 speed and comes back only after 3.0 s in a row at 1.0 km/h or more (eps_angle verify/standstill; owner logs: LKAS_BLOCK clears a median 3.04 s after 1 km/h in 386 starts, the torque path waits the same). Lead decision 2026-12-07: `minSteerSpeed` 0 (`angle.MIN_STEER_SPEED`), `steerAtStandstill` False, no attempt to shorten the debounce. Through the gate the EPS reports `STOCK_INHIBIT`, disarmed, while stock fades its own term, then nothing. The no-DRIVE fault does not count while the gate is closed, seen three ways, any one enough:
+
+- 0x241 `LKAS_BLOCK` or a fresh `STOCK_INHIBIT`, by the torque path's rule: one that began below 1.0 m/s (`STEER_UNDELIVERED_ALERT_ORIGIN_SPEED`) is the standby from a stop and never counts; one that began rolling counts once it has lasted 3.5 s from its onset or from the last `steeringPressed` (a driver override is followed by the same 3 s debounce);
+- ENGINE_DATA at 1 km/h or more for less than 3.5 s in a row (for the silence after the fade);
+- `steeringPressed` within 5 s.
+
+The sender holds STANDBY at the wheel through it (`latActive` drops at 0.3 m/s, and DRIVE needs a fresh ARMED, which the EPS does not give while inhibited), and re-arms through STANDBY with the first DRIVE target at the measured angle. Stack harness, stop then 3 s then a pull-away at 1.5 m/s^2 with the plan turning from the first frame: 3.64 s from 0.3 m/s to the EPS steering, nothing refused by the panda, no fault, EPS reasons 8 then 1 then 0.
 
 ## Choices stricter than the spec
 
