@@ -1111,7 +1111,8 @@ class Run:
     self.ctr = 0
     return self.step(**kw)
 
-  def step(self, lat_active=True, desired=0., wheel=0., v=20., rejected=False, reason=None, fresh=True, dt=0.01, **kw):
+  def step(self, lat_active=True, desired=0., wheel=0., v=20., rejected=False, reason=None, fresh=True, dt=0.01, pressed=False,
+           u=0., **kw):
     if reason is not None:
       self.reason = reason
     if fresh:
@@ -1119,7 +1120,7 @@ class Run:
       self.ctr = angle.next_counter(self.ctr)
     else:
       _feed(self.fb, [], wheel, dt=dt, speed=v * 3.6)
-    return self.s.update(lat_active, desired, wheel, v, self.fb, rejected)
+    return self.s.update(lat_active, desired, wheel, v, self.fb, rejected, pressed, u)
 
 
 class TestSender:
@@ -1443,7 +1444,8 @@ class TestTargetClamp22:
       _feed(r.fb, [(angle.FB_SLOW_ADDR, slow(c, Page.SPEED, payload=speed_payload(54.))),
                    (angle.FB_FAST_ADDR, fast(c, Reason.STEERING if r.s.drive else Reason.NO_REQUEST))], speed=54.)
       r.ctr = angle.next_counter(c)
-      mode, target = r.s.update(True, 400., 0., 1., r.fb, False)
+      # (the EPS's output pushing toward the target the whole time: the tracking monitor sees a loop at work)
+      mode, target = r.s.update(True, 400., 0., 1., r.fb, False, False, 200.)
       if i > angle.STANDBY_HOLD_FRAMES:
         assert mode == angle.MODE_DRIVE
     assert abs(target) <= r.fb.eps_clamp_deg * angle.DEG_TO_CAN + 0.5
@@ -1745,3 +1747,92 @@ class TestRevision24:
     assert not r.s.drive
     modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(4 * angle.STANDBY_HOLD_FRAMES)]
     assert angle.MODE_DRIVE in modes and modes.index(angle.MODE_DRIVE) >= angle.STANDBY_HOLD_FRAMES
+
+
+class TestTrackingMonitor:
+  """Rev 2.4 item 7a: the host tracking monitor (angle.TrackingMonitor; numbers in rev24 mon24.py)."""
+
+  @staticmethod
+  def _drive():
+    r = Run()
+    for _ in range(angle.STANDBY_HOLD_FRAMES + 1):
+      r.step()
+    assert r.s.drive
+    return r
+
+  def _ramp(self, r, n, theta, u, pressed=False, reason=Reason.STEERING, start=0.):
+    """n frames of a plan ramping 0.1 deg a frame from start; theta(i, target) and u(i, err) give the EPS's side."""
+    out, causes = [], []
+    for i in range(n):
+      tgt = r.s.apply_angle_last
+      th = theta(i, tgt)
+      # the EPS steers on DRIVE and answers a STANDBY with NO_REQUEST
+      out.append(r.step(desired=start + 0.1 * (i + 1), reason=reason if r.s.drive else Reason.NO_REQUEST, theta_deg=th,
+                        wheel=th, pressed=pressed, u=u(i, tgt - th), running=r.s.drive))
+      causes.append(r.s.cause)
+    self.causes = causes
+    return out
+
+  def test_following_never_trips(self):
+    r = self._drive()
+    out = self._ramp(r, 1500, lambda i, t: t - 0.5, lambda i, e: 40. * e)
+    assert all(m == angle.MODE_DRIVE for m, _ in out) and r.s.track_trips == 0
+
+  def test_pushing_short_of_the_plan_never_trips(self):
+    # the dev window: 15 deg short of the plan for many seconds while the output pushes toward it
+    r = self._drive()
+    out = self._ramp(r, 1500, lambda i, t: t * 0.5, lambda i, e: 25. * e)
+    assert all(m == angle.MODE_DRIVE for m, _ in out) and r.s.track_trips == 0
+
+  def test_stuck_output_trips_then_rearms(self):
+    r = self._drive()
+    out = self._ramp(r, 1500, lambda i, t: 0., lambda i, e: 0.)
+    modes = [m for m, _ in out]
+    drop = modes.index(angle.MODE_STANDBY)
+    # the plan leaves 5 deg + 10 % after about 0.6 s; past the 1 s hold-off, 1.5 s of frames in a row
+    assert 0.9 * (angle.TRACK_HOLDOFF_S + angle.TRACK_TRIP_S) * 100 <= drop <= (angle.TRACK_HOLDOFF_S + angle.TRACK_TRIP_S) * 100 + 5
+    assert self.causes[drop] == angle.Cause.TRACKING
+    back = drop + modes[drop:].index(angle.MODE_DRIVE)
+    assert back - drop >= angle.TRACK_BLOCK_S * 100
+    # still stuck: it trips again after every re-arm (hold-off + trip), about every 3.5 s; telling the driver is the
+    # openpilot side's (Cause.TRACKING)
+    assert r.s.track_trips >= 3
+
+  def test_wrong_direction_trips_fast(self):
+    r = self._drive()
+    out = self._ramp(r, 400, lambda i, t: -t, lambda i, e: -300. if e > 0 else 300., start=10.)
+    drop = [m for m, _ in out].index(angle.MODE_STANDBY)
+    assert drop <= angle.TRACK_HOLDOFF_S * 100 + angle.TRACK_WRONG_S * 100 + 5
+    assert self.causes[drop] == angle.Cause.TRACKING
+
+  @pytest.mark.parametrize("kw", [{"pressed": True}, {"reason": Reason.AUTHORITY_ZERO}])
+  def test_not_counted(self, kw):
+    # the driver on the wheel, or the EPS's override law: the EPS is meant not to follow
+    r = self._drive()
+    out = self._ramp(r, 600, lambda i, t: 0., lambda i, e: 0., **kw)
+    assert r.s.track_trips == 0 and all(m == angle.MODE_DRIVE for m, _ in out)
+
+  def test_holdoff_after_drive_start(self):
+    r = self._drive()
+    self._ramp(r, int(angle.TRACK_HOLDOFF_S * 100) - 2, lambda i, t: 0., lambda i, e: 0.)
+    assert r.s.track.frames == 0
+
+
+class TestBuildCause:
+  """Rev 2.4 item 7e: an older and a newer EPS build name different causes (which side needs updating)."""
+
+  @pytest.mark.parametrize("build,cause", [(angle.BUILD_ID - 1, angle.Cause.BUILD_OLD), (0x01, angle.Cause.BUILD_OLD),
+                                           (angle.BUILD_ID + 1, angle.Cause.BUILD_NEW), (0xFF, angle.Cause.BUILD_NEW)])
+  def test_build_cause(self, build, cause):
+    fb = AngleFeedback()
+    fb.add_frame(angle.FB_SLOW_ADDR, slow(0, build=build))
+    assert fb.cause == cause and fb.permanent_fault and not fb.ready
+    # a later good IDENT does not take it back (sticky, as build_bad)
+    fb.add_frame(angle.FB_SLOW_ADDR, slow(0))
+    assert fb.cause == cause
+
+  def test_no_ident_and_bad_layout_stay_build(self):
+    assert AngleFeedback().cause == angle.Cause.BUILD
+    fb = AngleFeedback()
+    fb.add_frame(angle.FB_SLOW_ADDR, slow(0, layout=angle.LAYOUT_VERSION + 1, build=angle.BUILD_ID + 1))
+    assert fb.cause == angle.Cause.BUILD

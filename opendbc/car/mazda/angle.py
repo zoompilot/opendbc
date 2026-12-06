@@ -133,6 +133,9 @@ class Cause(IntEnum):
   CALL_GAP = 13           # reason 12: the EPS detected a call gap it did not predict and restarted its run (re-arm)
   STATE_FAULT = 14        # reason 13: the EPS found its own state corrupt and re-initialises (logged; STANDBY re-arms)
   CAL_UNKNOWN = 15        # an IDENT page with a CAL_ID not in CAL_IDS: never DRIVE (permanent)
+  TRACKING = 16           # this side's tracking monitor tripped: STANDBY, no DRIVE for TRACK_BLOCK_S (temporary)
+  BUILD_OLD = 17          # an IDENT page with a BUILD older than BUILD_ID: the EPS needs this side's firmware
+  BUILD_NEW = 18          # an IDENT page with a BUILD newer than BUILD_ID: this side needs the EPS's software
 
 # ---- the panda's row: mazda.h MAZDA_ANGLE_LIMITS / MAZDA_ANGLE_PARAMS, the spec's consts.panda_row() ----
 # The EPS clamp and jump rows were generated never tighter than this model, so the panda is the
@@ -487,6 +490,7 @@ class AngleFeedback:
     self.restarts = 0                 # runs started (counter 0), for logs
     self.build_ok = False             # an IDENT page with BUILD_ID
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
+    self.bad_build: int | None = None # the BUILD of the first IDENT page with another BUILD (same LAYOUT)
     self.cal_bad = False              # an IDENT page with a CAL_ID not in CAL_IDS: sticky
     self.call_gaps = 0                # 0x6B2 with reason CALL_GAP / STATE_FAULT this ignition, for logs
     self.state_faults = 0
@@ -565,6 +569,8 @@ class AngleFeedback:
       self.auth_clip_frames = min(self.auth_clip_frames + 1, 255) if slow["auth_clip"] else 0
       if not slow_frame_ok(slow):
         self.build_bad = True
+        if slow["page"] == Page.IDENT and slow["layout"] == LAYOUT_VERSION and self.bad_build is None:
+          self.bad_build = slow["build"]   # the first one, for the alert: older or newer than this side
       elif slow["page"] == Page.IDENT:
         self.build_ok = True
         if slow["cal_id"] not in CAL_IDS:
@@ -704,6 +710,9 @@ class AngleFeedback:
   @property
   def cause(self) -> Cause:
     """The first reason, in this order, that DRIVE is not available on the feedback's side; NONE if it is."""
+    if self.bad_build is not None:
+      # the EPS's software and this side's are from different revisions: which one to update
+      return Cause.BUILD_OLD if self.bad_build < BUILD_ID else Cause.BUILD_NEW
     if self.build_bad or not self.build_ok:
       return Cause.BUILD
     if self.cal_bad:
@@ -754,6 +763,52 @@ class AngleFeedback:
             (self.fast is not None and self.fast["fault"] and self.fast["reason"] == Reason.CAL_INVALID))
 
 
+# ---- the host tracking monitor (rev24 item 7a: rev22_checks/rev24 mon24.py on the tuned loop's simulated tracking) ----
+# While the EPS reports STEERING and the driver is not on the wheel, from TRACK_HOLDOFF_S after DRIVE starts: frames in
+# a row with |target - THETA| > TRACK_A + TRACK_B |target| while the EPS's output (0x241 LKAS_EFFECTIVE) is not pushing
+# toward the error (|u| < TRACK_U, or u the other way). TRACK_TRIP_S of them: STANDBY, no DRIVE for TRACK_BLOCK_S.
+# The error bound alone does not work: the tuned loop runs 6-16 deg short of the plan for 6-16 s in a 30 deg turn at
+# 8 m/s while pushing (a dev window, every family member, 599-1634 frames in a row over any a <= 8, b <= 0.2); the
+# output that is not pushing separates that from a stuck one. Nominal max run 11 / 21 frames (dev, cal_first_drive /
+# cal_fd_v3) against the 150 to trip; an output stuck at zero is caught once the plan leaves the bound (13-15 % of
+# injected faults, median 4.5-6.6 s; 82-87 % never left it), an output stuck the other way in 1.9-2.1 s. Wrong
+# direction alone: |error| > TRACK_WRONG_A with u the other way, TRACK_WRONG_S in a row (nominal max run 0 at 8 deg;
+# 244 at 2 deg on cal_fd_v3), catches the stuck-the-other-way output in 1.2 s. u's sign against the angle's,
+# TRACK_U_SIGN, is from the plant model [inferred]: it has to be confirmed on logged 0x241 before this can be trusted.
+TRACK_A = 5.0
+TRACK_B = 0.1
+TRACK_U = 50
+TRACK_TRIP_S = 1.5
+TRACK_HOLDOFF_S = 1.0
+TRACK_BLOCK_S = 1.0
+TRACK_WRONG_A = 8.0
+TRACK_WRONG_S = 0.5
+TRACK_U_SIGN = 1
+
+
+class TrackingMonitor:
+  def __init__(self):
+    self.frames = 0
+    self.wrong_frames = 0
+
+  def reset(self):
+    self.frames = self.wrong_frames = 0
+
+  def update(self, counting: bool, target_deg: float, theta_deg: float, lkas_effective: float) -> bool:
+    """True when it trips. counting: DRIVE, STEERING, not pressed, past the hold-off."""
+    if not counting:
+      self.reset()
+      return False
+    err = target_deg - theta_deg
+    u = TRACK_U_SIGN * lkas_effective
+    against = u != 0 and (u > 0) != (err > 0)
+    stuck = abs(err) > TRACK_A + TRACK_B * abs(target_deg) and (abs(u) < TRACK_U or against)
+    wrong = abs(err) > TRACK_WRONG_A and against
+    self.frames = self.frames + 1 if stuck else 0
+    self.wrong_frames = self.wrong_frames + 1 if wrong else 0
+    return self.frames >= round(TRACK_TRIP_S / DT_CTRL) or self.wrong_frames >= round(TRACK_WRONG_S / DT_CTRL)
+
+
 class AngleSender:
   """STANDBY -> DRIVE -> STANDBY, and the angle on the wire. Limits: apply_steer_angle_limits_vm with the
   panda's own vehicle model at ENGINE_DATA speed (the panda's speed source, which it reads 1 m/s lower)."""
@@ -770,12 +825,15 @@ class AngleSender:
     self.clamp_block_ns: int | None = None   # a TGT_CLAMP drop: no DRIVE until TGT_CLAMP_HOLD_S after it
     self.resyncing = False          # the last DRIVE frame followed the wheel (AUTHORITY_ZERO)
     self.cause = Cause.NONE
+    self.track = TrackingMonitor()
+    self.track_block_ns: int | None = None   # a tracking trip: no DRIVE until TRACK_BLOCK_S after it
+    self.track_trips = 0
 
   def max_angle(self, v_ego_raw: float) -> float:
     return min(get_max_angle_vm(max(v_ego_raw, 1.), self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX)
 
   def update(self, lat_active: bool, desired_deg: float, wheel_deg: float, v_ego_raw: float, fb: AngleFeedback,
-             drive_rejected: bool) -> tuple[int, int]:
+             drive_rejected: bool, pressed: bool = False, lkas_effective: float = 0.) -> tuple[int, int]:
     """(mode, target in 0.1 deg) for this frame. wheel_deg is 0x082 as the panda measures it (not openpilot's
     measured angle, which is in THETA's frame); desired_deg is in openpilot's frame, as THETA is."""
     if fb.restarted:
@@ -785,9 +843,17 @@ class AngleSender:
       self.standby_frames = 0
     clamped = fb.tgt_clamp_frames >= TGT_CLAMP_FRAMES
     clamp_hold = self.clamp_block_ns is not None and fb.now_ns - self.clamp_block_ns < TGT_CLAMP_HOLD_S * 1e9
+    track_hold = self.track_block_ns is not None and fb.now_ns - self.track_block_ns < TRACK_BLOCK_S * 1e9
+    tripped = False
+    if self.drive:
+      counting = (fb.fast is not None and fb.fast["reason"] == Reason.STEERING and not pressed and
+                  fb.now_ns - self.drive_start_ns >= TRACK_HOLDOFF_S * 1e9)
+      tripped = self.track.update(counting, self.apply_angle_last, fb.fast["theta_deg"] if fb.fast else 0., lkas_effective)
+    else:
+      self.track.reset()
     if self.drive:
       # a CALL_GAP or STATE_FAULT frame ends DRIVE at once, inside the engage grace too (the EPS has disarmed)
-      keep = lat_active and fb.ready and not drive_rejected and not clamped and fb.eps_event is None
+      keep = lat_active and fb.ready and not drive_rejected and not clamped and fb.eps_event is None and not tripped
       running = (fb.reason in DRIVE_REASONS or self.drive_frames < ENGAGE_GRACE_FRAMES
                  or fb.now_ns - self.drive_start_ns < ENGAGE_GRACE_S * 1e9)
       self.not_running = keep and not running
@@ -796,10 +862,14 @@ class AngleSender:
         self.standby_frames = 0
         if clamped:
           self.clamp_block_ns = fb.now_ns
+        if tripped:
+          self.track_block_ns = fb.now_ns
+          self.track_trips += 1
         self.cause = (Cause.PANDA_REFUSED if drive_rejected else Cause.TARGET_CLAMP if clamped else
+                      Cause.TRACKING if tripped else
                       Cause.NOT_RUNNING if self.not_running else fb.cause)
     elif (lat_active and fb.ready and fb.reason == Reason.NO_REQUEST and self.standby_frames >= STANDBY_HOLD_FRAMES
-          and not drive_rejected and not clamp_hold and abs(wheel_deg) <= self.max_angle(v_ego_raw)
+          and not drive_rejected and not clamp_hold and not track_hold and abs(wheel_deg) <= self.max_angle(v_ego_raw)
           and abs(wheel_deg) <= (fb.eps_clamp_deg or 0.)):
       # Resume from the wheel: the first DRIVE target is exactly the last STANDBY target, which the EPS took
       # as its last accepted target and the panda holds as its last angle; the rate limits apply from there.
@@ -842,6 +912,8 @@ class AngleSender:
       self.cause = Cause.NONE
     elif clamp_hold:
       self.cause = Cause.TARGET_CLAMP
+    elif track_hold:
+      self.cause = Cause.TRACKING
     elif fb.cause != Cause.NONE:
       self.cause = fb.cause
     self.apply_angle_last = wheel_deg

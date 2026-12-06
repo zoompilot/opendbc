@@ -189,7 +189,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                                                         self.frame, apply_torque, CS.cam_lkas))
     else:
       mode, angle_target = self.angle_sender.update(CC.latActive, CC.actuators.steeringAngleDeg, CS.sas_deg,
-                                                    CS.eps_speed, CS.angle_fb, CS.angle_drive_rejected > 0)
+                                                    CS.eps_speed, CS.angle_fb, CS.angle_drive_rejected > 0,
+                                                    CS.out.steeringPressed, CS.lkas_effective)
       can_sends.append(mazdacan.create_angle_control(self.packer, self.frame, mode, angle_target))
 
     # Suppress ICBM while cancel/resume is active or the MRCC cleanup owns CRZ_BTNS:
