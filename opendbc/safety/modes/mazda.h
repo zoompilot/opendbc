@@ -27,6 +27,7 @@
 #define MAZDA_ENGINE_DATA   0x202U
 #define MAZDA_PEDALS        0x165U
 #define MAZDA_STEER         0x082U  // steering angle sensor
+#define MAZDA_WHEEL_SPEEDS  0x215U  // the angle configs' second speed source
 #define MAZDA_ANGLE_FB      0x6B2U  // the angle EPS's feedback
 #define MAZDA_ANGLE_STATUS  0x6B3U  // the angle EPS's layout, build and loop status, paged
 
@@ -241,6 +242,13 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
       UPDATE_VEHICLE_SPEED((float)GET_BYTES_BE(msg, 2, 2) * 0.01f * KPH_TO_MS);
       safety.mazda_angle_speed_ts = safety_ts;
       safety.mazda_angle_speed_seen = true;
+    }
+    // a second speed source (the ABS's wheel speeds, as Tesla's ESP_B): the angle limits are read at ENGINE_DATA's
+    // speed, which a lower value would loosen; more than 2 m/s apart ends controls. Mean of the four, 0.01 kph - 100.
+    if (msg_matches(msg, MAZDA_WHEEL_SPEEDS, MAZDA_MAIN)) {
+      const uint32_t wheels = GET_BYTES_BE(msg, 0, 2) + GET_BYTES_BE(msg, 2, 2) + GET_BYTES_BE(msg, 4, 2) + GET_BYTES_BE(msg, 6, 2);
+      const float speed_2 = (((float)wheels * 0.0025f) - 100.0f) * KPH_TO_MS;
+      speed_mismatch_check(speed_2);
     }
     if (msg_matches(msg, MAZDA_STEER, MAZDA_MAIN) && mazda_steer_checksum_valid(msg)) {
       // 0.05 deg - 1600 deg on the wire, its LSB always 0: 0.1 deg
@@ -639,7 +647,7 @@ static safety_config mazda_init(uint16_t param) {
     {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
-  // The angle EPS adds the steering angle, which its checks measure against.
+  // The angle EPS adds the steering angle, which its checks measure against, and the wheel speeds (a second speed).
   static const RxCheck mazda_angle_rx_checks[] = {
     {.msg = {{MAZDA_CRZ_CTRL,     0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_CRZ_BTNS,     0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
@@ -647,6 +655,7 @@ static safety_config mazda_init(uint16_t param) {
     {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_STEER,        0, 8, 67U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_WHEEL_SPEEDS, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
   // CRZ_CTRL intentionally disappears after radar teardown.
@@ -663,6 +672,7 @@ static safety_config mazda_init(uint16_t param) {
     {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     {.msg = {{MAZDA_STEER,        0, 8, 67U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_WHEEL_SPEEDS, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
   safety_setup.mazda_longitudinal = GET_FLAG(param, MAZDA_PARAM_LONGITUDINAL);

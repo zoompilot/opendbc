@@ -36,6 +36,8 @@ TEST_MODULES = (
 )
 
 M = "modes/mazda.h"
+WHEEL_SPEEDS_RX = ("    {.msg = {{MAZDA_WHEEL_SPEEDS, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, " +
+                   ".ignore_quality_flag = true}, { 0 }, { 0 }}},\n")
 # (name, file, original text, mutated text): the original must occur exactly once
 MUTANTS = [
   ("gate_removed", M, "const bool gate_violation = drive && !mazda_angle_drive_ready();",
@@ -115,6 +117,14 @@ MUTANTS = [
   # (dropping "!drive" from the release condition is equivalent: DRIVE without controls is already a
   # controls_violation in steer_angle_cmd_checks_vm. angle_release is only set for 0x243, so the release exception
   # carries no 0x243 match of its own; the next mutant lets the window pass 0x440 too)
+  # P4: the wheel speeds as the angle configs' second speed source
+  ("wheel_speed_check_removed", M, "      speed_mismatch_check(speed_2);\n", "      (void)speed_2;\n"),
+  ("wheel_speed_one_wheel", M, "GET_BYTES_BE(msg, 0, 2) + GET_BYTES_BE(msg, 2, 2) + GET_BYTES_BE(msg, 4, 2) + GET_BYTES_BE(msg, 6, 2)",
+   "(4U * GET_BYTES_BE(msg, 0, 2))"),
+  ("wheel_speed_offset_lost", M, "(((float)wheels * 0.0025f) - 100.0f)", "((float)wheels * 0.0025f)"),
+  ("wheel_speed_rx_check_dropped", M,
+   WHEEL_SPEEDS_RX + "  };\n\n  // CRZ_CTRL",
+   "  };\n\n  // CRZ_CTRL"),
   # P8: the window may only pass what the generic inactive-angle rule passes
   ("release_skips_inactive_rule", M, "if (!frame_valid || rate_violation || vm_violation ||",
    "if (!frame_valid || rate_violation || (vm_violation && !angle_release) ||"),

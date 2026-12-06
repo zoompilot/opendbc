@@ -174,6 +174,19 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.last_speed = speed
     return self.packer.make_can_msg_safety("ENGINE_DATA", 0, {"SPEED": speed * 3.6})
 
+  def _speed_msg_2(self, speed):
+    # P4: the ABS's wheel speeds (0x215), the second speed source (common test_rx_hook_speed_mismatch)
+    return self.packer.make_can_msg_safety("WHEEL_SPEEDS", 0, {w: speed * 3.6 for w in ("FL", "FR", "RL", "RR")})
+
+  def test_wheel_speeds_mean(self):
+    # the mean of the four wheels is compared: one wheel off by 4 m/s is 1 m/s on the mean, two are 2 m/s
+    for off, ok in ((1, True), (2, True), (3, False)):
+      self._rx(self._speed_msg(20.))
+      self.safety.set_controls_allowed(True)
+      wheels = {w: (20. + (4.0 if i < off else 0.)) * 3.6 for i, w in enumerate(("FL", "FR", "RL", "RR"))}
+      self._rx(self.packer.make_can_msg_safety("WHEEL_SPEEDS", 0, wheels))
+      self.assertEqual(ok, self.safety.get_controls_allowed(), off)
+
   def _vehicle_moving_msg(self, speed):
     # STANDSTILL_THRESHOLD is in kph, as the torque classes' ENGINE_DATA
     return self.packer.make_can_msg_safety("ENGINE_DATA", 0, {"SPEED": speed})
@@ -1029,7 +1042,7 @@ class TestMazdaAngleLongSafety(unittest.TestCase):
   def test_long_rx_checks(self):
     cfg = self.safety.safety_a.setup.current_safety_config
     addrs = {cfg.rx_checks[i].msg[0].addr for i in range(self.safety.get_rx_checks_len())}
-    self.assertEqual({0x09d, 0x240, 0x202, 0x165, 0x082}, addrs)
+    self.assertEqual({0x09d, 0x240, 0x202, 0x165, 0x082, 0x215}, addrs)
 
   def test_angle_rules_apply(self):
     def rx(addr, dat):
@@ -1053,6 +1066,20 @@ class TestMazdaAngleLongSafety(unittest.TestCase):
 
 class TestMazdaTorqueConfigRejectsAngle(unittest.TestCase):
   """Every torque configuration refuses every angle frame: the marker never reaches a stock EPS."""
+
+  def test_torque_ignores_wheel_speeds(self):
+    # P4 is the angle configs' alone: a torque configuration neither checks 0x215 nor reacts to it
+    safety = libsafety_py.libsafety
+    packer = CANPackerSafety("mazda_2017")
+    for param in TORQUE_PARAMS:
+      safety.set_safety_hooks(CarParams.SafetyModel.mazda, param)
+      safety.init_tests()
+      cfg = safety.safety_a.setup.current_safety_config
+      self.assertNotIn(0x215, {cfg.rx_checks[i].msg[0].addr for i in range(safety.get_rx_checks_len())})
+      safety.safety_rx_hook(packer.make_can_msg_safety("ENGINE_DATA", 0, {"SPEED": 72.}))
+      safety.set_controls_allowed(True)
+      safety.safety_rx_hook(packer.make_can_msg_safety("WHEEL_SPEEDS", 0, {w: 150. for w in ("FL", "FR", "RL", "RR")}))
+      self.assertTrue(safety.get_controls_allowed(), param)
 
   def test_angle_frames_rejected(self):
     safety = libsafety_py.libsafety
