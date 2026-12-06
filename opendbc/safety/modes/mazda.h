@@ -50,7 +50,7 @@
 #define MAZDA_ANGLE_FB_MAX_AGE   36000U  // us
 #define MAZDA_ANGLE_MEAS_MAX_AGE 50000U  // us
 // Telemetry layout 2: 0x6B3 LAYOUT on every frame, BUILD on page IDENT
-#define MAZDA_ANGLE_BUILD        0x02U
+#define MAZDA_ANGLE_BUILD        0x03U
 #define MAZDA_ANGLE_LAYOUT       0x2U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
 #define MAZDA_ANGLE_PAGE_LAST    4U      // TBAR; 5-7 do not exist in layout 2

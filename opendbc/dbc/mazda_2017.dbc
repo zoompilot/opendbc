@@ -856,7 +856,7 @@ CM_ SG_ 1715 LAYOUT "telemetry layout, 2";
 CM_ SG_ 1715 COUNTER "same value as the 1714 of the same EPS tick";
 CM_ SG_ 1715 PAGE "0 IDENT, 1 LAW, 2 LOOP, 3 MOTOR, 4 TBAR";
 CM_ SG_ 1715 SLOT "torque slot written this tick, native EPS sign (opposite of 0x082), for logging only";
-CM_ SG_ 1715 BUILD "EPS angle firmware build, 0x02 = revision 2";
+CM_ SG_ 1715 BUILD "EPS angle firmware build, 0x03 = revision 2.1 (0x02 = revision 2)";
 CM_ SG_ 1715 CAL_ID "CRC-16/CCITT-FALSE of the EPS calibration block";
 CM_ SG_ 1715 DRIVER "driver torque, 0x240 counts, sign of 0x082";
 CM_ SG_ 1715 I_TERM "integrator term, output units, sign of 0x082";

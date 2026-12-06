@@ -20,6 +20,7 @@ LKAS_REARM_FRAMES = round(CarControllerParams.LKAS_REARM_T / DT_CTRL)
 LKAS_REARM_FAULT_FRAMES = round(CarControllerParams.LKAS_REARM_FAULT_T / DT_CTRL)
 # The angle EPS could not be put in DRIVE for this long while lateral is active: steerFaultTemporary
 ANGLE_UNAVAILABLE_ALERT_FRAMES = round(CarControllerParams.ANGLE_UNAVAILABLE_ALERT_T / DT_CTRL)
+ANGLE_REF_PENDING_ALERT_FRAMES = round(CarControllerParams.ANGLE_REF_PENDING_ALERT_T / DT_CTRL)
 # Bus witnesses: vehicle messages whose silence means the bus is gone, not the radar, over the
 # CANParser's own ten-period validity window. {message: (signal, fresh frames)}
 MAIN_CAN_WITNESSES = {"PEDALS": ("ACC_ACTIVE", round(0.2 / DT_CTRL)), "ENGINE_DATA": ("SPEED", round(0.1 / DT_CTRL))}
@@ -122,6 +123,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.angle_fb = AngleFeedback()
     self.angle_drive_rejected = 0
     self.angle_unavailable_frames = 0
+    self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
 
   @property
   def fsc_settled(self) -> bool:
@@ -253,7 +255,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       lkas = can_parsers[Bus.loopback].vl_all["CAM_LKAS"]
       self.angle_drive_rejected = sum(1 for marker, mode in zip(lkas["ANG_MARKER"], lkas["ANG_MODE"], strict=True)
                                       if marker == MARKER and mode == MODE_DRIVE)
-      self.angle_fb.update(ret.steeringAngleDeg)
+      # 0x082 as parsed: the panda's measurement, the sender's STANDBY target and the reference check's input
+      self.sas_deg = ret.steeringAngleDeg
+      self.angle_fb.update(self.sas_deg, ret.steeringTorque)
+      # openpilot's measured angle in THETA's frame, the one the EPS closes its loop in (angle.py
+      # REF_MEAS_*): 0x082 plus the slewed offset estimate, so a latched offset is absorbed by the
+      # lateral stack (paramsd's angle offset) instead of standing as a target error
+      ret.steeringAngleDeg = self.sas_deg + self.angle_fb.meas_offset
 
     if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # LKAS is enabled at 52kph going up and disabled at 45kph going down
@@ -396,8 +404,15 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # Lateral is active and the angle EPS has not been in DRIVE for a while at road speed: no or stale
       # telemetry, not ARMED, reference not latched, an EPS fault, or the EPS not steering on DRIVE. Below the speed
       # the stock LKAS may be in standby at a crawl, as for the torque path's non-delivery alert.
-      ret.steerFaultTemporary |= (self.angle_unavailable_frames >= ANGLE_UNAVAILABLE_ALERT_FRAMES and
+      # (the reference check's estimate, the measured angle's slew and then the hold take about 1.5 s after each
+      # new run: the alert waits longer while that is all that is missing)
+      waiting = self.angle_fb.ref_pending or self.angle_fb.ready
+      alert_frames = ANGLE_REF_PENDING_ALERT_FRAMES if waiting else ANGLE_UNAVAILABLE_ALERT_FRAMES
+      ret.steerFaultTemporary |= (self.angle_unavailable_frames >= alert_frames and
                                   ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED)
+      # openpilot's reference check refuses DRIVE (angle.RefCheck): the EPS's latched offset is too large, or
+      # THETA and 0x082 disagreed. At once and at any speed; it clears when the check does.
+      ret.steerFaultTemporary |= self.angle_fb.ref_blocked
 
     self.acc_active_last = ret.cruiseState.enabled
 

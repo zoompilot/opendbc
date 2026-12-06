@@ -6,7 +6,7 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.radar_interface import RadarInterface
-from opendbc.car.mazda.angle import ANGLE_PLATFORMS, FB_FAST_ADDR, FB_SLOW_ADDR
+from opendbc.car.mazda.angle import ANGLE_PLATFORMS, FB_FAST_ADDR, FB_SLOW_ADDR, SAS_ADDR
 from opendbc.car.mazda.values import ANGLE_EPS_FW, AUTHORITY_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
   TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
@@ -136,14 +136,18 @@ class CarInterface(CarInterfaceBase):
     if can_packets and not isinstance(can_packets[0], (list, tuple)):
       can_packets = [can_packets]
     raw, received = self.CS.cam_laneinfo_raw, False
-    angle_eps = self.CS.angle_eps
+    angle_fb = self.CS.angle_fb if self.CS.angle_eps else None
     for _t, frames in can_packets:
+      if angle_fb is not None:
+        # the newest CAN batch time: the clock AngleFeedback ages the telemetry on
+        angle_fb.now_ns = max(angle_fb.now_ns, _t)
       for addr, dat, src in frames:
         if addr == 0x440 and src == 2 and len(dat) == 8:
           raw, received = bytes(dat), True
-        # the angle EPS's telemetry, checked frame by frame (angle.AngleFeedback): kept out of the parser
-        elif angle_eps and src == 0 and addr in (FB_FAST_ADDR, FB_SLOW_ADDR):
-          self.CS.angle_fb.add_frame(addr, bytes(dat))
+        # the angle EPS's telemetry, checked frame by frame (angle.AngleFeedback): kept out of the parser.
+        # 0x082 too, in the same arrival order, so THETA pairs with the wheel angle around it (RefCheck)
+        elif angle_fb is not None and src == 0 and addr in (FB_FAST_ADDR, FB_SLOW_ADDR, SAS_ADDR):
+          angle_fb.add_frame(addr, bytes(dat), _t)
     self.CS.cam_laneinfo_raw = raw
     self.CS.cam_laneinfo_stale_frames = 0 if received else self.CS.cam_laneinfo_stale_frames + 1
     return super().update(can_packets)

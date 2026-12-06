@@ -11,7 +11,7 @@ mazda.h with MAZDA_PARAM_ANGLE: the angle EPS (wire protocol M1, opendbc car/maz
 CX-5 2022 vehicle model at speed - 1 m/s (3.6 m/s^2, 3.6 m/s^3), the EPS's 470 deg cap, and is gated on
 telemetry layout 2: the latest 0x6B2, the second of an unbroken counter sequence or later (counter 0 starts
 one, next(c) = c % 15 + 1) and at most 36 ms old, showing ARMED, REF_LATCHED and no FAULT; a 0x6B3 IDENT
-page with BUILD 0x02 and no 0x6B3 this mode does not speak (sticky); and a fresh 0x082.
+page with BUILD 0x03 and no 0x6B3 this mode does not speak (sticky); and a fresh 0x082.
 0x6B2 / 0x6B3 are not rx checks: their absence keeps DRIVE out and nothing else.
 """
 import json
@@ -433,7 +433,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._gate_case(lambda p=page: (self._fast(), self._slow(page=p), self._fast(), self._fast())), page)
 
   def test_gate_wrong_build_on_ident(self):
-    for build in (0x00, 0x01, 0x03, 0xFF):
+    for build in (0x00, 0x01, 0x02, 0x04, 0xFF):
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), build)
       # sticky: a right build after a wrong one does not clear it, nor a wrong one after a right one
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), self._slow(), [self._fast() for _ in range(3)])), build)
@@ -504,27 +504,70 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.assertFalse(self._gate_case(short_status))
 
   def test_spec_streams(self):
-    # the spec's own telemetry streams, 4 ms per EPS tick: after every frame, DRIVE passes exactly when the
-    # contract (car/mazda/tests/test_mazda_angle.py contract_ready) says so
+    # the spec's own telemetry streams (revision 2.1: closing frames 4-8 ms after the frame before, frames
+    # refused by can_transmit missing), 4 ms per EPS tick: after every row, DRIVE passes exactly when the
+    # contract (car/mazda/tests/test_mazda_angle.py contract_ready) says so, and so it does 36 ms after the
+    # last row of each stream (the age window, checked to the microsecond by test_gate_stale_armed)
     from opendbc.car.mazda.tests.test_mazda_angle import _telemetry, contract_ready
     data, _ = _telemetry()
-    allowed = 0
+    allowed = closing = 0
     for name, stream in data["streams"].items():
-      expect = contract_ready([fh for _, fh, _ in stream])
+      expect = contract_ready(stream)
       self.setUp()
       self.auto_fb = False
       self._reset_speed_measurement(20)
       self.safety.set_controls_allowed(True)
+      prev_ok = False
       for (tick, fh, sh), exp in zip(stream, expect, strict=True):
         self.timer = 1_000_000 + tick * 4000
         self.safety.set_timer(self.timer)
         self._rx(self._angle_meas_msg(0))
-        self._rx_raw(angle.FB_SLOW_ADDR, bytes.fromhex(sh))
-        self._rx_raw(angle.FB_FAST_ADDR, bytes.fromhex(fh))
+        if sh is not None:
+          self._rx_raw(angle.FB_SLOW_ADDR, bytes.fromhex(sh))
+        if fh is not None:
+          self._rx_raw(angle.FB_FAST_ADDR, bytes.fromhex(fh))
         self.safety.set_desired_angle_last(0)
-        self.assertEqual(exp, self._drive(0, increment_timer=False), (name, tick))
+        ok = self._drive(0, increment_timer=False)
+        self.assertEqual(exp, ok, (name, tick))
+        # a frame with ARMED = 0 after one that allowed DRIVE (a closing frame among them) ends it at once
+        if fh is not None and prev_ok and not angle.decode_fast(bytes.fromhex(fh))["armed"]:
+          self.assertFalse(ok, (name, tick))
+          closing += 1
+        prev_ok = ok
         allowed += exp
     self.assertGreater(allowed, 1000)
+    self.assertGreaterEqual(closing, 8)
+
+  def test_gate_closing_frame(self):
+    # revision 2.1: the tick ARMED falls on sends a frame at once, off the 12 ms divider and continuous
+    # (next counter). Received 4 ms after the last armed frame, it ends DRIVE on that frame.
+    def closing(dt):
+      self._arm()
+      self._advance(dt)
+      self._rx(self._angle_meas_msg(0))
+      self._fast(armed=False, reason=angle.Reason.STOCK_INHIBIT)
+    for dt in (4000, 8000, 12000):
+      self.assertFalse(self._gate_case(lambda dt=dt: closing(dt)), dt)
+    # the frame that follows it 12 ms later (divider restarted) is not armed either; the run then ends or
+    # resumes with counter 0, which is not fresh alone
+    self.assertFalse(self._gate_case(lambda: (closing(4000), self._advance(12000), self._fast(armed=False))))
+    self.assertFalse(self._gate_case(lambda: (closing(4000), self._advance(240000), self._rx(self._angle_meas_msg(0)),
+                                              self._restart())))
+    # a fault closing frame (FAULT = 1, ARMED = 0) the same
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._advance(4000), self._fast(armed=False, fault=True))))
+
+  def test_gate_refused_closing_frame(self):
+    # a closing 0x6B2 can_transmit refused never reaches the panda: the last armed frame keeps DRIVE for its
+    # 36 ms and no longer (protocol_m1.md 3.3; the EPS itself needs a STANDBY after any disarm)
+    for age, ok in ((4000, True), (36000, True), (36001, False)):
+      def refused(age=age):
+        self._arm()
+        self._advance(age)
+        self._rx(self._angle_meas_msg(0))
+      self.assertEqual(ok, self._gate_case(refused), age)
+    # and the next frame that does arrive is a counter jump: not fresh, armed or not
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._advance(24000), self._rx(self._angle_meas_msg(0)),
+                                              self._fast_ctr(angle.next_counter(angle.next_counter(self.fb_ctr))))))
 
   def test_gate_meas_freshness(self):
     for age, ok in ((50000, True), (50001, False)):

@@ -61,6 +61,11 @@ MUTANTS = [
   ("armed_wrong_bit", M, "const bool armed = GET_BIT(msg, 41U);", "const bool armed = GET_BIT(msg, 43U);"),
   ("gate_ref_latched_ignored", M, "armed && ref_latched && !fault", "armed && (ref_latched || true) && !fault"),
   ("gate_fault_ignored", M, "armed && ref_latched && !fault", "armed && ref_latched && (!fault || true)"),
+  # revision 2.1 closing frame: an unarmed frame must end the permission at once, not only stop renewing it
+  ("unarmed_frame_keeps_ok", M,
+   "safety.mazda_angle_fb_ok = armed && ref_latched && !fault && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK);",
+   ("safety.mazda_angle_fb_ok = (safety.mazda_angle_fb_ok && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK)) || " +
+    "(armed && ref_latched && !fault && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK));")),
   ("gate_fb_age_layout1", M, "#define MAZDA_ANGLE_FB_MAX_AGE   36000U", "#define MAZDA_ANGLE_FB_MAX_AGE   50000U"),
   # telemetry layout 2: 0x6B3
   ("layout_ignored", M, "bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);",
@@ -71,7 +76,7 @@ MUTANTS = [
   ("page_range_ignored", M, "(page <= MAZDA_ANGLE_PAGE_LAST);", "((page <= MAZDA_ANGLE_PAGE_LAST) || true);"),
   ("build_ignored_on_ident", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);",
    "status_ok = status_ok && ((msg->data[4] == MAZDA_ANGLE_BUILD) || true);"),
-  ("build_value_rev1", M, "#define MAZDA_ANGLE_BUILD        0x02U", "#define MAZDA_ANGLE_BUILD        0x01U"),
+  ("build_value_rev2", M, "#define MAZDA_ANGLE_BUILD        0x03U", "#define MAZDA_ANGLE_BUILD        0x02U"),
   ("build_checked_on_every_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
    "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && (msg->data[4] == MAZDA_ANGLE_BUILD);"),
   ("run_may_start_on_any_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",

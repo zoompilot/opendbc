@@ -5,11 +5,13 @@ This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
 The angle EPS (wire protocol M1), car side: the frame builder against the spec's golden frames, the
-telemetry decode against the spec's own decode, detection, the feedback interlock and the sender.
+telemetry decode against the spec's own decode, detection, the feedback interlock, openpilot's reference
+check and the sender.
 
 golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec/tests/golden/frames_m1.json and
-logged_243.json (SHA256 below), and telemetry_m1.json (layout 2): the 0x6B2 / 0x6B3 streams of the spec's
-tick vectors and the spec's own decode of every frame. All three come from gen_golden_m1.py; never edit
+logged_243.json (SHA256 below), and telemetry_m1.json (layout 2, spec revision 2.1): the 0x6B2 / 0x6B3
+streams of the spec's tick vectors as they reach the bus (closing frames included, frames can_transmit
+refused left out) and the spec's own decode of every frame. All three come from gen_golden_m1.py; never edit
 them by hand.
 """
 import hashlib
@@ -20,7 +22,7 @@ import os
 import pytest
 
 from opendbc.can import CANPacker, CANParser
-from opendbc.car import structs
+from opendbc.car import DT_CTRL, structs
 from opendbc.car.lateral import get_max_angle_delta_vm
 from opendbc.car.mazda import angle, mazdacan
 from opendbc.car.mazda.angle import AngleFeedback, AngleSender, Page, Reason
@@ -165,7 +167,14 @@ class TestTelemetry:
     data, frames = _telemetry()
     assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID)
     assert len(frames) > 1000
-    assert len(data["streams"]) == len(data["sources_sha256"]) >= 14
+    assert len(data["streams"]) == len(data["sources_sha256"]) == 16
+    # revision 2.1: tx_refused holds only what reached the bus, the refused frames are listed apart
+    refused = {tick: set(addrs) for tick, addrs in data["tx_refused"]["tx_refused"]}
+    assert list(data["tx_refused"]) == ["tx_refused"] and len(refused) == 11
+    for tick, fh, sh in data["streams"]["tx_refused"]:
+      assert (fh is None) == (angle.FB_FAST_ADDR in refused.get(tick, ())), tick
+      assert (sh is None) == (angle.FB_SLOW_ADDR in refused.get(tick, ())), tick
+    assert not set(refused) - {t for t, *_ in data["streams"]["tx_refused"]} - {162, 165} - set(range(300, 320, 3))
 
   @pytest.mark.skipif(not os.path.isfile(os.path.join(SPEC, "angle_ref_mazda.py")), reason="the eps_angle spec is not beside this repo")
   def test_golden_is_current(self):
@@ -233,27 +242,53 @@ class TestTelemetry:
           assert v[sig] == o[key], (o["page"], sig)
 
   def test_streams_follow_the_contract(self):
-    # what the receiver relies on, in every spec stream: both counters equal, 0 only at the start of a run
-    # (the first frame, and the first after a tick without telemetry beyond the 3-tick period), then
-    # next(); every run starts with an IDENT page; reason STEERING implies ARMED
+    # what the receiver relies on, in every spec stream (revision 2.1): both counters equal; 0 only at the
+    # start of a run (the first frame, and the first after a call gap or a stock period), then next();
+    # every run starts with an IDENT page; reason STEERING implies ARMED. Frames are 3 ticks (12 ms) apart,
+    # or 1-2 ticks (4-8 ms) when the later one is a closing frame (ARMED fell, FAULT latched, or the run
+    # ends after it), and the divider restarts there. A frame can_transmit refused is missing from the
+    # bus: the counters jump over it, and only there.
     data, _ = _telemetry()
-    restarts = 0
+    restarts = closing = short = 0
     for name, stream in data["streams"].items():
-      prev_tick, prev_ctr = None, None
+      refused = {tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs}
+      rows = []
       for tick, fh, sh in stream:
-        f, sl = angle.decode_fast(bytes.fromhex(fh)), angle.decode_slow(bytes.fromhex(sh))
-        assert f["counter"] == sl["counter"], (name, tick)
-        new_run = prev_tick is None or tick - prev_tick != 3
+        f = angle.decode_fast(bytes.fromhex(fh)) if fh is not None else None
+        sl = angle.decode_slow(bytes.fromhex(sh)) if sh is not None else None
+        if f is not None and sl is not None:
+          assert f["counter"] == sl["counter"], (name, tick)
+        rows.append((tick, f, sl))
+      prev = None
+      for i, (tick, f, sl) in enumerate(rows):
+        if f is None:
+          continue
+        nxt = next((r[1] for r in rows[i + 1:] if r[1] is not None), None)
+        is_closing = prev is not None and ((prev[1]["armed"] and not f["armed"]) or (f["fault"] and not prev[1]["fault"])
+                                           or nxt is None or nxt["counter"] == angle.CTR_RESTART)
+        closing += is_closing
         if f["counter"] == angle.CTR_RESTART:
           restarts += 1
-          assert sl["page"] == Page.IDENT and sl["build"] == angle.BUILD_ID, (name, tick)
+          assert sl is not None and sl["page"] == Page.IDENT and sl["build"] == angle.BUILD_ID, (name, tick)
         else:
-          assert not new_run and f["counter"] == angle.next_counter(prev_ctr), (name, tick)
+          assert prev is not None, (name, tick)
+          gap = tick - prev[0]
+          # frames missing from the bus in between: each refused 0x6B2 moved the counter on by one
+          missed = sum(1 for t in refused if prev[0] < t < tick)
+          c = prev[1]["counter"]
+          for _ in range(missed + 1):
+            c = angle.next_counter(c)
+          assert f["counter"] == c, (name, tick)
+          if missed == 0:
+            assert gap == 3 or (gap in (1, 2) and is_closing), (name, tick, gap)
+            short += gap in (1, 2)
         if f["reason"] == Reason.STEERING:
           assert f["armed"], (name, tick)
-        prev_tick, prev_ctr = tick, f["counter"]
-    # every stream starts a run, and the gap / stock-period scenarios start more
+        prev = (tick, f)
+    # every stream starts a run, and the gap / stock-period scenarios start more; closing frames exist,
+    # some of them off the 3-tick divider
     assert restarts > len(data["streams"])
+    assert closing > 10 and short >= 5
 
 
 # ---- detection ----
@@ -309,18 +344,41 @@ class TestDetection:
 
 
 # ---- feedback interlock ----
-def _feed(fb, frames, sas=0.):
+def sas_frame(angle_deg, ctr):
+  """0x082 as the SAS sends it: 15-bit angle + 16000 in 0.1 deg, shifted left once; checksum in byte 4."""
+  v15 = int(round(angle_deg * 10)) + 16000
+  d = bytearray(8)
+  d[2], d[3] = (v15 << 1) >> 8, (v15 << 1) & 0xFF
+  d[5] = (ctr & 0xF) << 4
+  d[4] = (~(((v15 >> 8) & 0x7F) + (v15 & 0xFF) + (ctr & 0xF))) & 0xFF
+  return bytes(d)
+
+
+def _feed(fb, frames, sas=0., torque=0., with_sas=True, dt=0.01):
+  """One carState frame, one CAN batch dt after the last: the given frames, then (with_sas) a 0x082 at sas with
+  the next 0x082 counter."""
+  t = getattr(fb, "_test_t", 0) + int(dt * 1e9)
+  fb._test_t = t
   for addr, d in frames:
-    fb.add_frame(addr, d)
-  fb.update(sas)
+    fb.add_frame(addr, d, t)
+  if with_sas:
+    ctr = (getattr(fb, "_test_sas_ctr", -1) + 1) % 16
+    fb._test_sas_ctr = ctr
+    fb.add_frame(angle.SAS_ADDR, sas_frame(sas, ctr), t)
+  fb.update(sas, torque, t)
+
+
+READY_CTRS = (1, 2) + (angle.REF_OFFSET_SAMPLES // 15 + 1) * (tuple(range(3, 16)) + (1, 2))  # enough quiet pairs, ending on 2
 
 
 def _ready_fb(reason=Reason.NO_REQUEST):
-  """A run from its start: IDENT and counter 0, then counters 1 and 2."""
+  """A run from its start: IDENT and counter 0, then continuous frames with the wheel still and THETA = 0x082
+  until the reference check has its offset, ending on counter 2."""
   fb = AngleFeedback()
   _feed(fb, [(angle.FB_SLOW_ADDR, slow(0)), (angle.FB_FAST_ADDR, fast(0, reason))])
-  for c in (1, 2):
+  for c in READY_CTRS:
     _feed(fb, [(angle.FB_FAST_ADDR, fast(c, reason))])
+  assert fb.ref.offset == 0. and fb.ready
   return fb
 
 
@@ -344,27 +402,31 @@ class TestFeedback:
     # counter 0 starts a sequence and is its first frame: the next continuous frame makes it fresh
     fb = AngleFeedback()
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(0)), (angle.FB_FAST_ADDR, fast(0))])
-    assert not fb.ready
+    assert not fb.eps_ready
     _feed(fb, [(angle.FB_FAST_ADDR, fast(1))])
-    assert fb.ready
+    assert fb.eps_ready
+    # DRIVE also waits for the reference check's still-wheel offset
+    assert not fb.ready and fb.ref.offset is None and not fb.ref_blocked
 
   def test_restart_drops_freshness(self):
     fb = _ready_fb()
     _feed(fb, [(angle.FB_FAST_ADDR, fast(0))])
-    assert not fb.ready and fb.restarted
+    assert not fb.eps_ready and fb.restarted
     _feed(fb, [(angle.FB_FAST_ADDR, fast(1))])
-    assert fb.ready and not fb.restarted
+    assert fb.eps_ready and not fb.restarted
+    # a new run may carry a reference latched without telemetry: the offset is estimated again
+    assert fb.ref.offset is None and not fb.ready
     # a restart followed by a jump: still nothing
     fb = _ready_fb()
     _feed(fb, [(angle.FB_FAST_ADDR, fast(0))])
     _feed(fb, [(angle.FB_FAST_ADDR, fast(2))])
-    assert not fb.ready
+    assert not fb.eps_ready
 
   def test_restarted_is_seen_even_when_fresh_again(self):
     # counter 0 and 1 in one carState frame: fresh again at the end of it, but the restart is reported
     fb = _ready_fb()
     _feed(fb, [(angle.FB_FAST_ADDR, fast(0)), (angle.FB_FAST_ADDR, fast(1))])
-    assert fb.ready and fb.restarted
+    assert fb.eps_ready and fb.restarted
     _feed(fb, [(angle.FB_FAST_ADDR, fast(2))])
     assert not fb.restarted
 
@@ -396,23 +458,28 @@ class TestFeedback:
     assert fb.ready
 
   def test_stale(self):
+    # no 0x6B2 while CAN batches keep coming (0x082 every 10 ms here): fresh for FB_HOST_MAX_AGE_S of host time
     fb = _ready_fb()
-    for _ in range(angle.FB_SEND_FRAMES):
+    for _ in range(round(angle.FB_HOST_MAX_AGE_S / 0.01)):
       _feed(fb, [])
     assert fb.ready
     _feed(fb, [])
     assert not fb.ready
+    # one 50 ms gap in delivery with nothing at all, then the batch that was held up, 0x6B2 in it: fresh
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(3))], dt=0.05)
+    assert fb.ready
 
-  def test_fresh_window_inside_the_pandas(self):
-    # a 0x6B2 that arrived FB_SEND_FRAMES carState frames ago is under (FB_SEND_FRAMES + 1) x 10 ms old: inside
-    # the panda's three 0x6B2 periods, so the controller does not send DRIVE frames the panda would refuse
+  def test_host_window_covers_the_jitter(self):
+    # the panda's 36 ms is on its own clock; the host's window must not trip on 43 ms of delivery jitter
+    # (honda_review RESPONSE 5) on top of it, and is no tighter rule: the panda still decides
     import re
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../safety/modes/mazda.h")) as f:
       m = re.search(r"#define MAZDA_ANGLE_FB_MAX_AGE\s+(\d+)U", f.read())
     assert m is not None
     max_age_us = int(m.group(1))
     assert max_age_us == 3 * 12000
-    assert (angle.FB_SEND_FRAMES + 1) * 10000 <= max_age_us
+    assert angle.FB_HOST_MAX_AGE_S * 1e6 >= max_age_us + 43000
 
   def test_bad_checksum_ignored(self):
     fb = _ready_fb()
@@ -429,13 +496,15 @@ class TestFeedback:
     _feed(fb, [(angle.FB_FAST_ADDR, fast(3, **kw))])  # in sequence
     assert not fb.ready
     _feed(fb, [(angle.FB_FAST_ADDR, fast(4))])  # the next good frame counts again
-    assert fb.ready
+    assert fb.eps_ready
+    # REF_LATCHED 0 means the reference is gone: its offset estimate (and any trip) with it
+    assert fb.ready == ("ref_latched" not in kw)
     fb = _ready_fb()
     _feed(fb, [(angle.FB_FAST_ADDR, fast(9, **kw))])  # counter jumped: no better
     assert not fb.ready
 
   def test_build_and_layout(self):
-    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(4, build=0x00),  # wrong build on IDENT
+    bad = [slow(0, build=0x01), slow(0, build=0x02), slow(0, build=0x04), slow(4, build=0x00),  # wrong build on IDENT
            slow(4, Page.LAW, layout=1), slow(4, layout=3), slow(4, layout=0),  # wrong layout, any page
            slow(0, Page.LOOP), slow(0, Page.LAW),  # a run that does not start on IDENT
            slow(4, 5), slow(4, 7),  # pages layout 2 does not have
@@ -475,39 +544,407 @@ class TestFeedback:
     for _ in range(angle.MISMATCH_FRAMES - 1):
       c = angle.next_counter(c)
       _feed(fb, [(angle.FB_FAST_ADDR, fast(c, theta_deg=40.))], sas=20.)  # 20 > 10 + 5
-    assert fb.ready
+    # (the reference check's tighter bound has tripped by now, and holds DRIVE off on its own)
+    assert fb.eps_ready and not fb.mismatch and fb.ref.tripped
     c = angle.next_counter(c)
     _feed(fb, [(angle.FB_FAST_ADDR, fast(c, theta_deg=40.))], sas=20.)
-    assert not fb.ready and fb.mismatch
+    assert not fb.eps_ready and fb.mismatch
     # not sticky
     c = angle.next_counter(c)
     _feed(fb, [(angle.FB_FAST_ADDR, fast(c, theta_deg=24.))], sas=20.)
-    assert fb.ready
-    # inside the band never trips
+    assert fb.eps_ready and not fb.ready
+    # inside its band the gross guard never trips (the reference check's tighter bound does: TestRefCheck)
     fb = _ready_fb()
     for _ in range(50):
       c = angle.next_counter(c)
       _feed(fb, [(angle.FB_FAST_ADDR, fast(c, theta_deg=34.))], sas=20.)
+    assert fb.eps_ready and not fb.mismatch and fb.ref.tripped
+
+
+# ---- openpilot's reference check (RefCheck) ----
+def _ref_fb(offset=0., n=None, ctr=2, **kw):
+  """_ready_fb, then n more carState frames (default: a full estimate) with THETA = 0x082 + offset."""
+  fb = _ready_fb()
+  # default: a full estimate, then the measured angle's slew to it (at most REF_OFFSET_MAX_DEG)
+  settle = round(angle.REF_OFFSET_MAX_DEG / angle.REF_MEAS_SLEW_DEG_S / 0.01) + 1
+  for _ in range(angle.REF_OFFSET_SAMPLES + settle if n is None else n):
+    ctr = angle.next_counter(ctr)
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(ctr, theta_deg=kw.get("sas", 0.) + offset))], **kw)
+  fb._t_ctr = ctr
+  return fb
+
+
+def _step(fb, theta, sas, torque=0., rate=None):
+  fb._t_ctr = angle.next_counter(fb._t_ctr)
+  d = bytearray(fast(fb._t_ctr, theta_deg=theta))
+  if rate is not None:
+    r = int(round(rate / 0.498)) & 0xFFF
+    d[4], d[5] = r >> 4, ((r & 0xF) << 4) | (d[5] & 0xF)
+    d[7] = angle.fb_checksum(angle.FB_FAST_ADDR, d[:7])
+  _feed(fb, [(angle.FB_FAST_ADDR, bytes(d))], sas, torque)
+
+
+class TestRefCheck:
+  def test_pairs_with_the_0x082_around_it(self):
+    # each 0x6B2 is compared with the mean of the 0x082 before and after it: here 10 and 11 around THETA 10.5
+    fb = AngleFeedback()
+    fb.add_frame(angle.SAS_ADDR, sas_frame(10., 0))
+    fb.add_frame(angle.FB_FAST_ADDR, fast(1, theta_deg=10.5))
+    assert fb.pairs == []
+    fb.add_frame(angle.SAS_ADDR, sas_frame(11., 1))
+    assert fb.pairs == [(pytest.approx(0.), 0., pytest.approx(10.5))]
+    # a 0x082 counter jump (a missed frame) or a bad 0x082 checksum: no pair
+    fb.pairs.clear()
+    fb.add_frame(angle.FB_FAST_ADDR, fast(2, theta_deg=11.))
+    fb.add_frame(angle.SAS_ADDR, sas_frame(11., 3))
+    assert fb.pairs == []
+    fb.add_frame(angle.FB_FAST_ADDR, fast(3, theta_deg=11.))
+    bad = bytearray(sas_frame(11., 4))
+    bad[4] ^= 1
+    fb.add_frame(angle.SAS_ADDR, bytes(bad))
+    assert fb.pairs == [] and fb.pending
+    # no pair before the reference is latched
+    fb = AngleFeedback()
+    for c in range(3):
+      fb.add_frame(angle.FB_FAST_ADDR, fast(c, ref_latched=False))
+      fb.add_frame(angle.SAS_ADDR, sas_frame(0., c))
+    assert fb.pairs == [] and fb.ref.samples == 0
+
+  def test_sas_decode_matches_the_dbc(self):
+    parser = CANParser("mazda_2017", [("STEER", 0)], 0)
+    for deg in (-470., -12.3, 0., 0.1, 35.7, 470.):
+      dat = sas_frame(deg, 5)
+      parser.update([(0, [(angle.SAS_ADDR, dat, 0)])])
+      assert angle.sas_angle(dat) == pytest.approx(deg) == pytest.approx(parser.vl["STEER"]["STEER_ANGLE"])
+
+  def test_no_drive_until_the_offset_is_known(self):
+    fb = _ref_fb(n=0)
+    fb.ref.reset(keep_trip=False)
+    for i in range(angle.REF_OFFSET_SAMPLES):
+      assert fb.eps_ready and not fb.ready and not fb.ref_blocked, i   # estimating is not a fault
+      _step(fb, 0., 0.)
+    assert fb.ready and fb.ref.offset == 0.
+
+  def test_only_quiet_pairs_count(self):
+    for kw in ({"rate": angle.REF_STILL_RATE + 0.5}, {"torque": angle.REF_STILL_TORQUE + 1},
+               {"sas": angle.REF_STILL_ANGLE + 0.5}, {"sas": -angle.REF_STILL_ANGLE - 0.5}):
+      fb = _ref_fb(n=0)
+      fb.ref.reset(keep_trip=False)
+      sas = kw.get("sas", 0.)
+      for _ in range(2 * angle.REF_OFFSET_SAMPLES):
+        _step(fb, sas, sas, kw.get("torque", 0.), kw.get("rate"))
+      assert fb.ref.offset is None and not fb.ready, kw
+    # at the limits they do
+    fb = _ref_fb(n=0)
+    fb.ref.reset(keep_trip=False)
+    for _ in range(angle.REF_OFFSET_SAMPLES + 1):
+      _step(fb, angle.REF_STILL_ANGLE, angle.REF_STILL_ANGLE, angle.REF_STILL_TORQUE, angle.REF_STILL_RATE - 0.4)
+    assert fb.ref.offset is not None
+
+  @pytest.mark.parametrize("sign", [1, -1])
+  def test_offset_gate(self, sign):
+    # |offset| up to 1.5 deg passes, above it no DRIVE and the state is shown (steerFaultTemporary in carstate)
+    for off, ok in ((1.4, True), (1.5, True), (1.6, False), (5., False)):
+      fb = _ref_fb(sign * off)
+      assert fb.ref.offset == pytest.approx(sign * off, abs=0.07), off   # 1/16 deg and 0.1 deg quantisation
+      assert fb.ready == ok and fb.ref_blocked == (not ok) and fb.eps_ready, off
+
+  def test_offset_gate_is_not_latching(self):
+    fb = _ref_fb(2.)
+    assert fb.ref_blocked and not fb.ready
+    # the estimate follows the latest quiet pairs: once the median is back inside, DRIVE may resume
+    for i in range(angle.REF_OFFSET_SAMPLES):
+      _step(fb, 0.5, 0.)
+      assert fb.ref_blocked == (i < angle.REF_OFFSET_SAMPLES // 2 - 1), i   # median of 50: the mean of the middle two
+    # DRIVE once openpilot's measured angle has slewed from the clipped 1.5 to 0.5 deg (2 deg/s: 0.5 s)
+    n = 0
+    while not fb.ready:
+      _step(fb, 0.5, 0.)
+      n += 1
+    assert abs(fb.meas_offset - 0.5) <= angle.REF_MEAS_SETTLED_DEG and 0.35 <= (n + angle.REF_OFFSET_SAMPLES // 2) * 0.01 <= 0.55
+
+  def test_median_ignores_a_few_outliers(self):
+    fb = _ref_fb(0.)
+    for _ in range(angle.REF_OFFSET_SAMPLES // 2 - 1):
+      _step(fb, 3.5, 0.)   # under the dynamic bound, over the offset gate
     assert fb.ready
+
+  def test_dynamic_bound(self):
+    tol = angle.REF_DYN_T0_DEG
+    for d, ok in ((tol - 0.1, True), (tol + 0.1, False)):
+      fb = _ref_fb(0.)
+      for _ in range(angle.REF_DYN_SAMPLES):
+        _step(fb, 20. + d, 20.)   # off centre: the offset estimate is untouched
+      assert fb.ref.tripped != ok and fb.ready == ok, d
+    # one pair short of the count, then back inside: nothing
+    fb = _ref_fb(0.)
+    for _ in range(angle.REF_DYN_SAMPLES - 1):
+      _step(fb, 30., 20.)
+    _step(fb, 20., 20.)
+    for _ in range(angle.REF_DYN_SAMPLES - 1):
+      _step(fb, 30., 20.)
+    assert not fb.ref.tripped and fb.ready
+
+  def test_dynamic_bound_allows_for_rate_and_torque(self):
+    # 0x082 lags: 30 ms of wheel rate on top of T0, and 0.05 deg of twist per torque count
+    for rate, torque, d, trips in ((200., 0., 4. + 6. - 0.2, False), (200., 0., 4. + 6. + 0.2, True),
+                                   (-200., 0., -(4. + 6. - 0.2), False), (0., 40., 4. + 2. - 0.2, False),
+                                   (0., -40., 4. + 2. + 0.2, True), (100., 20., 4. + 3. + 1. - 0.2, False)):
+      fb = _ref_fb(0.)
+      for _ in range(angle.REF_DYN_SAMPLES):
+        _step(fb, 20. + d, 20., torque, rate)
+      assert fb.ref.tripped == trips, (rate, torque, d)
+
+  def test_trip_recovers_by_itself(self):
+    # temporary (honda_review RESPONSE 2): once THETA follows 0x082 again over a span of wheel angle, the trip
+    # clears with no restart, no new run and no new reference, and DRIVE may come back
+    fb = _ref_fb(0.)
+    for _ in range(angle.REF_DYN_SAMPLES):
+      _step(fb, 30., 20.)
+    assert fb.ref.tripped and fb.ref_blocked and not fb.ready
+    # agreement at one angle only is not enough (a sign flip agrees there too) ...
+    for _ in range(2 * angle.REF_OFFSET_SAMPLES):
+      _step(fb, 0., 0.)
+    assert fb.ref.tripped
+    # ... across a new telemetry run as well (the trip is judged against the new run's estimate) ...
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(0)), (angle.FB_FAST_ADDR, fast(0))])
+    fb._t_ctr = 0
+    for _ in range(2 * angle.REF_OFFSET_SAMPLES):
+      _step(fb, 0., 0.)
+    assert fb.eps_ready and fb.ref.tripped and not fb.ready
+    # ... agreement while the wheel moves over REF_RECOVER_SPAN_DEG clears it
+    wheel = 0.
+    while fb.ref.tripped:
+      wheel += 0.15
+      _step(fb, wheel, wheel, 0., 10.)
+      assert wheel < angle.REF_RECOVER_SPAN_DEG + 0.5
+    assert wheel >= angle.REF_RECOVER_SPAN_DEG and fb.ref.trips == 1
+    for _ in range(5):
+      _step(fb, 0., 0.)
+    assert fb.ready and not fb.ref_blocked
+
+  @staticmethod
+  def _tripped(off=0.):
+    r = angle.RefCheck()
+    for _ in range(angle.REF_OFFSET_SAMPLES):
+      r.add(off, 0., 0., 0.)
+    for _ in range(angle.REF_DYN_SAMPLES):
+      r.add(off + 10., 0., 0., 0.)
+    assert r.tripped and r.trip_offset == off
+    return r
+
+  def test_recovery_needs_an_unbroken_run(self):
+    r = self._tripped()
+    for _ in range(angle.REF_RECOVER_SAMPLES - 5):
+      r.add(0., 0., 0., 0.)
+    r.add(1.5, 0., 0., 0.)          # outside the band, inside the dynamic bound: still starts it over
+    for _ in range(5):
+      r.add(0., 0., angle.REF_RECOVER_SPAN_DEG + 0.5, 0.)
+    assert r.tripped
+    r.add(0., angle.REF_RECOVER_RATE + 1., 0., 0.)   # too fast to count
+    for _ in range(angle.REF_RECOVER_SAMPLES - 2):
+      r.add(0., 0., angle.REF_RECOVER_SPAN_DEG + 0.5, 0.)
+    r.add(0., 0., 0., 0.)
+    assert r.tripped          # the run since the fast pair: one short
+    r.add(0., 0., angle.REF_RECOVER_SPAN_DEG, 0.)
+    assert not r.tripped
+
+  def test_recovery_needs_the_samples(self):
+    # the span alone is not enough: REF_RECOVER_SAMPLES pairs in a row, however far the wheel went
+    r = self._tripped()
+    for i in range(angle.REF_RECOVER_SAMPLES - 1):
+      r.add(0., 0., float(i), 0.)
+      assert r.tripped, i
+    r.add(0., 0., 0., 0.)
+    assert not r.tripped
+
+  def test_recovery_is_judged_against_the_frozen_offset(self):
+    # across a new run of the same reference the offset at the trip stays the yardstick: a new estimate taken
+    # under the fault does not move it
+    r = self._tripped(0.)
+    r.reset(keep_trip=True)
+    for _ in range(angle.REF_OFFSET_SAMPLES):
+      r.add(5., 0., 0., 0.)
+    assert r.offset == 5. and r.tripped and r.trip_offset == 0.
+    for i in range(3 * angle.REF_RECOVER_SAMPLES):
+      r.add(5., 0., (i % 10) * 0.5, 0.)
+    assert r.tripped
+    for i in range(angle.REF_RECOVER_SAMPLES):
+      r.add(0., 0., i * 0.2, 0.)
+    assert not r.tripped
+
+  def test_slow_sign_flip_does_not_teach_the_recovery(self):
+    # a flip, then the wheel held where it tripped and moved on at 1.2 deg/s: quiet pairs fill the live estimate
+    # with the flipped d, which a live yardstick would follow (d - live median stays under 1 deg); the frozen
+    # one does not
+    fb = _ref_fb(0.)
+    wheel = 0.
+    while not fb.ref.tripped:
+      wheel += 0.06
+      _step(fb, -wheel, wheel, 0., 5.)
+    for _ in range(200):
+      _step(fb, -wheel, wheel, 0., 0.)
+    for _ in range(800):
+      wheel = min(wheel + 0.012, 14.)
+      _step(fb, -wheel, wheel, 0., 1.)
+      assert fb.ref.tripped, wheel
+
+  def test_new_reference_clears_the_trip(self):
+    fb = _ref_fb(0.)
+    for _ in range(angle.REF_DYN_SAMPLES):
+      _step(fb, 30., 20.)
+    assert fb.ref.tripped
+    # the EPS drops its reference (an ANGLE_MISMATCH unlatches it): the trip goes with it, and the new
+    # reference needs its own estimate
+    fb._t_ctr = angle.next_counter(fb._t_ctr)
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(fb._t_ctr, ref_latched=False))])
+    assert not fb.ref.tripped and fb.ref.offset is None
+    for _ in range(angle.REF_OFFSET_SAMPLES + 1):
+      _step(fb, 0., 0.)
+    assert fb.ready
+
+  def test_ok_needs_the_offset(self):
+    r = angle.RefCheck()
+    assert not r.ok and not r.offset_bad
+    for _ in range(angle.REF_OFFSET_SAMPLES - 1):
+      r.add(0., 0., 0., 0.)
+    assert not r.ok
+    r.add(0., 0., 0., 0.)
+    assert r.ok
+
+  def test_persisting_sign_flip_never_recovers(self):
+    # THETA = -wheel + x from some point on: agreement with the frozen offset only within 0.5 deg of one angle,
+    # so no wheel motion clears it, slow or fast, however long
+    fb = _ref_fb(0.)
+    wheel = 0.
+    while not fb.ref.tripped:
+      wheel += 0.06
+      _step(fb, -wheel, wheel, 0., 5.)
+    for i in range(3000):
+      wheel = 8. * math.sin(i / 60.)
+      _step(fb, -wheel, wheel, 0., 8. * 50. / 60. * math.cos(i / 60.))
+      assert fb.ref.tripped and not fb.ready, i
+
+  @pytest.mark.parametrize("off", [0.5, 1.4, 1.6, 5., -12.])
+  def test_constant_offset_never_trips_the_flip_check(self, off):
+    # a constant offset alone, any size, with the wheel moving widely: only the offset gate (not latching) acts
+    fb = _ref_fb(n=0)
+    fb.ref.reset(keep_trip=False)
+    for _ in range(angle.REF_OFFSET_SAMPLES):
+      _step(fb, off, 0.)
+    for i in range(2000):
+      wheel = 60. * math.sin(i / 100.)
+      _step(fb, wheel + off, wheel, 0., 60. * 83. / 100. * math.cos(i / 100.))
+      assert not fb.ref.tripped, i
+    assert fb.ref_blocked == (abs(off) > angle.REF_OFFSET_MAX_DEG)
+
+  def test_sign_flip_under_a_latched_offset_is_caught(self):
+    # the case the firmware misses (control/rev2 6): x = +1.4 deg (passes the gate), then THETA flips sign
+    # while the wheel turns at 5 deg/s, one pair per 12 ms; d = -2 wheel + x, caught once |d - x| > 4 + 0.15 for
+    # REF_DYN_SAMPLES pairs on d - offset = -2 wheel: wheel 2.08 deg + 8 x 0.06. The firmware's S1 check (6 deg
+    # + 20 ms of rate) only starts counting at (6.1 + 1.4) / 2 = 3.75 deg.
+    fb = _ref_fb(1.4)
+    assert fb.ready
+    wheel = 0.
+    while not fb.ref.tripped:
+      wheel += 5. * 0.012
+      _step(fb, -wheel + 1.4, wheel, 0., 5.)
+    assert not fb.ready and fb.ref_blocked
+    assert 2.5 < wheel < 2.65 < 3.75
+
+
+class TestJitter:
+  """Host-side delivery jitter (honda_review RESPONSE 5: up to 43 ms on a comma device): the EPS sends on its own
+  clock, pandad reads in batches at irregular times (stalls up to 50 ms), and card drains up to 5 batches in one
+  carState update. Every age test on this side is on the batch clock or counts frames, so nothing trips."""
+
+  @staticmethod
+  def _drive(seed, seconds, stop_at=None):
+    import random
+    rng = random.Random(seed)
+    fb, sender = AngleFeedback(), AngleSender()
+    t_eps = t_sas = 0.     # ms, next 0x6B2 / 0x082 on the bus
+    eps_ctr, sas_ctr, first = 0, 0, True
+    read_ms, batches, out, drive = 0., [], [], False
+    while read_ms < seconds * 1000.:
+      # pandad: a read every 10 ms, or a stall of up to 50 ms
+      read_ms += 10. if rng.random() < 0.8 else rng.uniform(10., 50.)
+      frames = []
+      while min(t_eps, t_sas) <= read_ms:
+        if t_eps <= t_sas:
+          if stop_at is None or t_eps < stop_at * 1000.:
+            reason = Reason.STEERING if drive else Reason.NO_REQUEST
+            if first:
+              frames.append((angle.FB_SLOW_ADDR, slow(0)))
+            frames.append((angle.FB_FAST_ADDR, fast(eps_ctr, reason)))
+            eps_ctr, first = angle.next_counter(eps_ctr), False
+          t_eps += 12.
+        else:
+          frames.append((angle.SAS_ADDR, sas_frame(0., sas_ctr)))
+          sas_ctr, t_sas = (sas_ctr + 1) % 16, t_sas + 15.
+      batches.append((int(read_ms * 1e6), frames))
+      # card: drains 1-5 batches in one update
+      if len(batches) >= rng.randint(1, 5):
+        for t, fr in batches:
+          for addr, d in fr:
+            fb.add_frame(addr, d, t)
+        fb.update(0., 0., batches[-1][0])
+        mode, _ = sender.update(True, 0., 0., 20., fb, False)
+        drive = mode == angle.MODE_DRIVE
+        out.append((batches[-1][0] / 1e6, len(batches), fb.eps_ready, drive, any(a == angle.FB_FAST_ADDR for _, fr in batches for a, _ in fr)))
+        batches = []
+    return out
+
+  @pytest.mark.parametrize("seed", range(5))
+  def test_jittered_delivery_never_drops_drive(self, seed):
+    out = self._drive(seed, 60.)
+    engaged = next(i for i, r in enumerate(out) if r[3])
+    assert out[engaged][0] < 3000.
+    assert all(r[2] and r[3] for r in out[engaged:]), [r for r in out[engaged:] if not (r[2] and r[3])][:3]
+    assert max(r[1] for r in out) == 5 and max(b[0] - a[0] for a, b in zip(out, out[1:], strict=False)) >= 45.
+    # a host-clock rule at the panda's 36 ms would have tripped: updates carrying a 0x6B2 lie further apart
+    with_fb = [r[0] for r in out if r[4]]
+    assert max(b - a for a, b in zip(with_fb, with_fb[1:], strict=False)) > 36.
+
+  def test_telemetry_that_stops_still_goes_stale(self):
+    out = self._drive(1, 10., stop_at=8.)
+    gone = [r for r in out if r[0] > 8000.]
+    stale_at = next(r[0] for r in gone if not r[2])
+    # the last 0x6B2 went out before 8.0 s; stale within the host window plus one delivery gap
+    assert stale_at - 8000. <= angle.FB_HOST_MAX_AGE_S * 1000. + 50.
+    assert not any(r[3] for r in out if r[0] >= stale_at)
+
+
+EPS_TICK_MS = 4
+FB_MAX_AGE_MS = 36   # three 0x6B2 periods
 
 
 def contract_ready(stream):
-  """The receiver contract (protocol_m1.md 3, stricter reading: counter 0 is the first frame of a sequence,
-  never fresh alone), written out independently of AngleFeedback and mazda.h: per frame, whether the
-  latest 0x6B2 allows DRIVE (build and age aside)."""
-  out, prev, streak = [], None, 0
-  for fh in stream:
-    f = angle.decode_fast(bytes.fromhex(fh))
-    c = f["counter"]
-    if c == 0:
-      streak = 1
-    elif prev is not None and c == prev % 15 + 1:
-      streak += 1
-    else:
-      streak = 0
-    prev = c
-    out.append(streak >= 2 and f["armed"] and f["ref_latched"] and not f["fault"])
+  """The receiver contract (protocol_m1.md 3, revision 2.1 wording: counter 0 is the first frame of a
+  sequence, never fresh alone), written out independently of AngleFeedback and mazda.h. stream: the golden
+  [tick, 0x6B2 hex or None, ...] rows; per row, whether the latest 0x6B2 allows DRIVE (build aside): the
+  latest good one was fresh with the flags right, and that is no older than 36 ms. A row without a 0x6B2
+  (refused by can_transmit) changes nothing but the age."""
+  out, prev, streak, ok, ok_tick = [], None, 0, False, None
+  for tick, fh, *_ in stream:
+    if fh is not None:
+      f = angle.decode_fast(bytes.fromhex(fh))
+      c = f["counter"]
+      if c == 0:
+        streak = 1
+      elif prev is not None and c == prev % 15 + 1:
+        streak += 1
+      else:
+        streak = 0
+      prev = c
+      ok = streak >= 2 and f["armed"] and f["ref_latched"] and not f["fault"]
+      ok_tick = tick if ok else ok_tick
+    out.append(ok and (tick - ok_tick) * EPS_TICK_MS <= FB_MAX_AGE_MS)
   return out
+
+
+def _hex(h):
+  return bytes.fromhex(h) if h is not None else None
 
 
 class TestSpecStreams:
@@ -517,32 +954,41 @@ class TestSpecStreams:
     data, _ = _telemetry()
     allowed_total = 0
     for name, stream in data["streams"].items():
-      expect = contract_ready([fh for _, fh, _ in stream])
+      expect = contract_ready(stream)
       fb = AngleFeedback()
+      sas = 0.
       for (_tick, fh, sh), exp in zip(stream, expect, strict=True):
-        # the 0x082 cross-check is not what this test is about: give it the EPS's own angle
-        sas = angle.decode_fast(bytes.fromhex(fh))["theta_deg"]
-        _feed(fb, [(angle.FB_SLOW_ADDR, bytes.fromhex(sh)), (angle.FB_FAST_ADDR, bytes.fromhex(fh))], sas)
-        assert fb.ready == exp, (name, _tick)
-        assert not fb.build_bad and fb.build_ok, (name, _tick)
+        # one carState update per row (rows are 4-36 ms apart); the reference checks are not what this
+        # test is about: give them the EPS's own angle as the wheel
+        if fh is not None:
+          sas = angle.decode_fast(bytes.fromhex(fh))["theta_deg"]
+        _feed(fb, [(a, d) for a, d in ((angle.FB_SLOW_ADDR, _hex(sh)), (angle.FB_FAST_ADDR, _hex(fh))) if d is not None], sas)
+        assert fb.eps_ready == exp, (name, _tick)
+        assert not fb.build_bad and fb.build_ok and not fb.ref_blocked, (name, _tick)
         allowed_total += exp
       # the scenarios that steer must allow DRIVE somewhere
-      if any(angle.decode_fast(bytes.fromhex(fh))["reason"] == Reason.STEERING for _, fh, _ in stream):
+      if any(fh and angle.decode_fast(bytes.fromhex(fh))["reason"] == Reason.STEERING for _, fh, _ in stream):
         assert any(expect), name
     assert allowed_total > 1000
 
   def test_steering_frames_allow_drive(self):
     # every frame on which the spec's EPS reports STEERING also allows DRIVE under the contract (the
-    # stricter counter-0 reading included): the receiver never takes away what the EPS is doing
+    # stricter counter-0 reading included): the receiver never takes away what the EPS is doing, with one
+    # exception the spec makes (protocol_m1.md 3.0): a 0x6B2 can_transmit refused is a counter jump, and
+    # the two frames after it are not fresh, so DRIVE is withheld for up to 3 frame periods
     data, _ = _telemetry()
-    steering = 0
+    steering = withheld = 0
     for name, stream in data["streams"].items():
-      expect = contract_ready([fh for _, fh, _ in stream])
+      refused = [tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs]
+      expect = contract_ready(stream)
       for (tick, fh, _), exp in zip(stream, expect, strict=True):
-        if angle.decode_fast(bytes.fromhex(fh))["reason"] == Reason.STEERING:
+        if fh is not None and angle.decode_fast(bytes.fromhex(fh))["reason"] == Reason.STEERING:
           steering += 1
-          assert exp, (name, tick)
+          if not exp:
+            withheld += 1
+            assert any(0 < tick - t <= 3 * 3 for t in refused), (name, tick)
     assert steering > 500
+    assert withheld == 4   # tx_refused: 105, 108 after the refused 102; 168, 171 after the refused 162, 165
 
 
 # ---- sender ----
@@ -560,14 +1006,14 @@ class Run:
     self.ctr = 0
     return self.step(**kw)
 
-  def step(self, lat_active=True, desired=0., wheel=0., v=20., rejected=False, reason=None, fresh=True, **kw):
+  def step(self, lat_active=True, desired=0., wheel=0., v=20., rejected=False, reason=None, fresh=True, dt=0.01, **kw):
     if reason is not None:
       self.reason = reason
     if fresh:
-      _feed(self.fb, [(angle.FB_FAST_ADDR, fast(self.ctr, self.reason, **kw))], wheel)
+      _feed(self.fb, [(angle.FB_FAST_ADDR, fast(self.ctr, self.reason, **kw))], wheel, dt=dt)
       self.ctr = angle.next_counter(self.ctr)
     else:
-      _feed(self.fb, [], wheel)
+      _feed(self.fb, [], wheel, dt=dt)
     return self.s.update(lat_active, desired, wheel, v, self.fb, rejected)
 
 
@@ -595,6 +1041,10 @@ class TestSender:
   @pytest.mark.parametrize("block", ["lat", "stale", "unlatched", "fault", "unarmed", "steering", "rejected", "wheel"])
   def test_no_engage(self, block):
     r = Run(Reason.STEERING if block == "steering" else Reason.NO_REQUEST)
+    if block == "stale":
+      # telemetry gone for longer than the host window before lateral comes on
+      for _ in range(round(angle.FB_HOST_MAX_AGE_S / 0.01) + 1):
+        r.step(lat_active=False, fresh=False)
     for _ in range(30):
       mode, _ = r.step(lat_active=block != "lat", fresh=block != "stale", ref_latched=block != "unlatched", fault=block == "fault",
                        armed=block != "unarmed", rejected=block == "rejected", wheel=200. if block == "wheel" else 0., v=30.)
@@ -618,7 +1068,19 @@ class TestSender:
   def test_restart_drops_drive_and_the_hold(self):
     r = self._engaged()
     assert r.restart(reason=Reason.STEERING)[0] == angle.MODE_STANDBY
-    # fresh again on the next frame, but the hold starts over from there
+    # fresh again on the next frame, but the offset is estimated again (one still pair per frame here, the
+    # restart frame's included) and the hold starts over once it is known
+    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES)]
+    assert modes == [angle.MODE_STANDBY] * (angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES - 2) + [angle.MODE_DRIVE] * 2
+
+  def test_restart_drops_drive_without_the_reference_check(self, monkeypatch):
+    # the sender's own restart rule, with RefCheck's re-estimate out of the way: the two are independent
+    monkeypatch.setattr(angle.RefCheck, "ok", property(lambda self: True))
+    monkeypatch.setattr(angle.AngleFeedback, "meas_settled", property(lambda self: True))
+    r = self._engaged()
+    r.fb.add_frame(angle.FB_FAST_ADDR, fast(0, Reason.STEERING))
+    r.ctr = 1
+    assert r.step(reason=Reason.STEERING)[0] == angle.MODE_STANDBY
     modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.STANDBY_HOLD_FRAMES + 1)]
     assert modes == [angle.MODE_STANDBY] * angle.STANDBY_HOLD_FRAMES + [angle.MODE_DRIVE]
 
@@ -654,6 +1116,15 @@ class TestSender:
     for _ in range(angle.STANDBY_HOLD_FRAMES - 1):
       assert r.step(reason=Reason.NO_REQUEST)[0] == angle.MODE_STANDBY
 
+  def test_grace_is_frames_and_time(self):
+    # carState updates closer than 10 ms of batch time (catching up): the window is still 100 ms of batch time
+    r = self._engaged()
+    dt = 0.004
+    n = 0
+    while r.step(reason=Reason.NO_REQUEST, dt=dt)[0] == angle.MODE_DRIVE:
+      n += 1
+    assert n + 1 >= angle.ENGAGE_GRACE_S / dt - 1 > angle.ENGAGE_GRACE_FRAMES and r.s.not_running
+
   def test_grace_for_steering(self):
     r = self._engaged()
     modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.ENGAGE_GRACE_FRAMES + 2)]
@@ -669,7 +1140,7 @@ class TestSender:
     mode, _ = r.step(lat_active=block != "lat", ref_latched=block != "unlatched", fault=block == "fault", armed=block != "unarmed",
                      rejected=block == "rejected", reason=Reason.STEERING)
     if block == "stale":
-      for _ in range(angle.FB_SEND_FRAMES + 1):
+      for _ in range(round(angle.FB_HOST_MAX_AGE_S / 0.01) + 1):
         mode, _ = r.step(fresh=False)
     assert mode == angle.MODE_STANDBY
 
@@ -689,3 +1160,24 @@ class TestSender:
       assert abs(target) <= min(max_can, angle.PANDA_MAX_ANGLE)
       assert abs(target - last) <= delta_can
       last = target
+
+  @pytest.mark.parametrize("v", [0., 1., 3., 5., 6., 6.5, 8., 20.])
+  def test_angle_rate_cap(self, v):
+    # 250 deg/s (2.5 deg per frame) on top of the vehicle model: it binds below about 6.4 m/s, where the
+    # model's jerk limit allows more (10047 deg/s at 1 m/s and below, 634 at 4, 285 at 6, 163 at 8)
+    vm_delta = get_max_angle_delta_vm(max(v, 1.), AngleSender().VM, type("L", (), {"ANGLE_LIMITS": angle.AngleSteeringLimitsVM(470.),
+                                                                                 "STEER_STEP": 1}))
+    step = min(vm_delta, angle.MAX_ANGLE_RATE_DEG_S * DT_CTRL)
+    r = Run(Reason.STEERING)
+    for _ in range(angle.STANDBY_HOLD_FRAMES + 1):
+      r.step(v=v, reason=Reason.NO_REQUEST)
+    assert r.s.drive
+    last, deltas = 0, []
+    for i in range(60):
+      desired = 300. if i < 30 else -300.   # far past any rate
+      _, target = r.step(desired=desired, v=v, reason=Reason.STEERING)
+      deltas.append(abs(target - last))
+      last = target
+    assert max(deltas) <= round(step * angle.DEG_TO_CAN) + 1
+    assert max(deltas) >= round(step * angle.DEG_TO_CAN) - 1   # and it is the limit that binds
+    assert (vm_delta > angle.MAX_ANGLE_RATE_DEG_S * DT_CTRL) == (v < 6.4)

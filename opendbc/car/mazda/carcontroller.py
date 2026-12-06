@@ -188,7 +188,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       can_sends.append(mazdacan.create_steering_control(self.packer, self.CP,
                                                         self.frame, apply_torque, CS.cam_lkas))
     else:
-      mode, angle_target = self.angle_sender.update(CC.latActive, CC.actuators.steeringAngleDeg, CS.out.steeringAngleDeg,
+      mode, angle_target = self.angle_sender.update(CC.latActive, CC.actuators.steeringAngleDeg, CS.sas_deg,
                                                     CS.eps_speed, CS.angle_fb, CS.angle_drive_rejected > 0)
       # carstate's steerFaultTemporary: lateral active and no DRIVE
       CS.angle_unavailable_frames = CS.angle_unavailable_frames + 1 if CC.latActive and mode != angle.MODE_DRIVE else 0

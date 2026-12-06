@@ -74,6 +74,9 @@ class CarControllerParams:
 
   # The angle EPS out of DRIVE this long with lateral active, at road speed, is steerFaultTemporary.
   ANGLE_UNAVAILABLE_ALERT_T = 1.0
+  # while the EPS is ready and only the reference check's still-wheel estimate (or the measured angle's slew
+  # to it) is pending, the same alert waits this long: about 1.5 s is normal after each new run
+  ANGLE_REF_PENDING_ALERT_T = 5.0
   ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's non-delivery alert speed
 
   # Both PEDALS cruise bits low this many samples (100 Hz) is a main-off; mazda.h's MAZDA_MAIN_OFF_DEBOUNCE.
@@ -302,7 +305,7 @@ STEER_TO_ZERO_EPS_FW = {
 }
 
 # The in-EPS angle loop on KSD5-3210X-C, wire protocol M1 (angle.py). One byte of the image turns every
-# F188 separator into '+'. F188 does not tell the builds apart: the run-time check is BUILD 0x02 on the
+# F188 separator into '+'. F188 does not tell the builds apart: the run-time check is BUILD 0x03 on the
 # 0x6B3 IDENT page and LAYOUT 2 on every 0x6B3. Angle mode runs only for an EPS on this list and only on
 # ANGLE_PLATFORMS, whose vehicle model the panda's angle row is; any other '+' EPS is dashcam only.
 ANGLE_EPS_FW = {
