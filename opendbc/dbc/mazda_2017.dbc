@@ -828,6 +828,7 @@ BO_ 1715 EPS_ANGLE_STATUS: 8 XXX
  SG_ MOTOR m3 : 39|16@0- (1,0) [-32768|32767] "" XXX
  SG_ SHAPER_CLAMP m3 : 48|1@0+ (1,0) [0|1] "" XXX
  SG_ TBAR m4 : 39|16@0- (1,0) [-32768|32767] "" XXX
+ SG_ SEEDS m4 : 55|8@0+ (1,0) [0|255] "" XXX
  SG_ SPD_BAD m5 : 39|1@0+ (1,0) [0|1] "" XXX
  SG_ SPD_SUBST m5 : 38|1@0+ (1,0) [0|1] "" XXX
  SG_ SPD_TARGET m5 : 35|10@0+ (0.5,0) [0|300] "kph" XXX
@@ -854,9 +855,9 @@ CM_ SG_ 1714 THETA "EPS angle relative to its latched reference, sign of 0x082; 
 CM_ SG_ 1714 REF "shaped reference of the EPS loop, sign of 0x082";
 CM_ SG_ 1714 RUNNING "the EPS is steering (REASON 0)";
 CM_ SG_ 1714 ARMED "a DRIVE frame would be acted on now: a good STANDBY since the last exit, no latched fault, calibration valid. Layout 1 had CLAMP here";
-CM_ SG_ 1714 REASON "0 STEERING, 1 NO_REQUEST, 2 MODE_SWITCH_PENDING, 3 PROTOCOL, 4 JUMP, 5 STALE, 6 ANGLE_INVALID, 7 AUTHORITY_ZERO, 8 STOCK_INHIBIT, 9 ANGLE_MISMATCH, 10 CAL_INVALID, 11 SPEED_INVALID, 12 CALL_GAP (revision 2.4), 13 STATE_FAULT (revision 2.4)";
-CM_ SG_ 1714 COUNTER "0 on the first two frames of a run (after power-up, a stock-mode tick or a call gap), then 1..15, next = c % 15 + 1";
-CM_ BO_ 1715 "EPS angle mode M1 status, layout 4, on the same EPS tick as 1714, paged on PAGE: LOOP, MOTOR, TBAR, LAW, LOOP, MOTOR, SPEED, IDENT; a run starts with two IDENT. CHECKSUM = ~(bytes 0-6 + 0x06 + 0xB3)";
+CM_ SG_ 1714 REASON "0 STEERING, 1 NO_REQUEST, 2 MODE_SWITCH_PENDING, 3 PROTOCOL, 4 JUMP, 5 STALE, 6 ANGLE_INVALID, 7 AUTHORITY_ZERO, 8 STOCK_INHIBIT, 9 ANGLE_MISMATCH, 10 CAL_INVALID, 11 SPEED_INVALID, 12 CALL_GAP (revision 2.4; always COUNTER 0, page IDENT, ARMED 0 since 2.5), 13 STATE_FAULT (revision 2.4)";
+CM_ SG_ 1714 COUNTER "0 on the first frames of a run (after power-up, a stock-mode tick or a call gap; one or more, never counted), then 1..15, next = c % 15 + 1";
+CM_ BO_ 1715 "EPS angle mode M1 status, layout 4, on the same EPS tick as 1714, paged on PAGE: LOOP, MOTOR, TBAR, LAW, LOOP, MOTOR, SPEED, IDENT; a run starts with one or more IDENT. CHECKSUM = ~(bytes 0-6 + 0x06 + 0xB3)";
 CM_ SG_ 1715 LAYOUT "telemetry layout, 4";
 CM_ SG_ 1715 COUNTER "same value as the 1714 of the same EPS tick";
 CM_ SG_ 1715 PAGE "0 IDENT, 1 LAW, 2 LOOP, 3 MOTOR, 4 TBAR, 5 SPEED";
@@ -870,6 +871,7 @@ CM_ SG_ 1715 D_PRE "loop output before saturation, output units, sign of 0x082";
 CM_ SG_ 1715 MOTOR "0xFFF850DE at cave entry, native EPS sign, output units";
 CM_ SG_ 1715 SHAPER_CLAMP "layout 4: the shaper is braking into, or sits on, the clamp edge (diagnostic only)";
 CM_ SG_ 1715 TBAR "-0xFFF8500C, sign of 0x082, 25.6 per 0x240 count";
+CM_ SG_ 1715 SEEDS "revision 2.5: low byte of the engage-seed routine's write count since its block was initialised (0 if it never seeded)";
 CM_ SG_ 1715 SPD_BAD "the EPS does not trust its speed this tick (0xFFF8A168): it gates to zero, reason 11";
 CM_ SG_ 1715 SPD_SUBST "SPD_BAD with the 100 km/h substitute in SPD_TARGET";
 CM_ SG_ 1715 SPD_TARGET "the EPS speed before its slew (0xFFF8A13A)";

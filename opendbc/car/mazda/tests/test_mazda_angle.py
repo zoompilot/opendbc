@@ -223,7 +223,7 @@ class TestTelemetry:
                 Page.LAW: (("authority", "auth"), ("law_latched", "law_latched"), ("law_gain", "gl"), ("driver", "driver_counts")),
                 Page.LOOP: (("i_term", "i_units"), ("d_pre", "d_pre")),
                 Page.MOTOR: (("motor", "motor_cmd"), ("shaper_clamp", "shaper_clamp")),
-                Page.TBAR: (("tbar", "tbar"),),
+                Page.TBAR: (("tbar", "tbar"), ("seeds", "seed_count")),
                 Page.SPEED: (("speed_bad", "speed_bad"), ("speed_subst", "speed_subst"))}[o["page"]]
         for mine, theirs in page:
           assert o[mine] == e[theirs], (o["page"], mine)
@@ -257,7 +257,7 @@ class TestTelemetry:
                 Page.LAW: {"AUTH": "authority", "LAW_LATCHED": "law_latched", "LAW_GL": "law_gain", "DRIVER": "driver"},
                 Page.LOOP: {"I_TERM": "i_term", "D_PRE": "d_pre"},
                 Page.MOTOR: {"MOTOR": "motor"},
-                Page.TBAR: {"TBAR": "tbar"},
+                Page.TBAR: {"TBAR": "tbar", "SEEDS": "seeds"},
                 Page.SPEED: {"SPD_BAD": "speed_bad", "SPD_SUBST": "speed_subst", "SPD_TARGET": "speed_target_kph",
                              "SPD_USED": "speed_used_kph"}}[o["page"]]
         for sig, key in page.items():
@@ -602,6 +602,15 @@ class TestFeedback:
     assert fb.pages[Page.LAW]["authority"] == 0x80
     assert fb.pages[Page.LAW]["law_latched"] and fb.pages[Page.LAW]["law_gain"] == 5 and fb.pages[Page.LAW]["driver"] == -2
     assert fb.cal_id == CAL_ID
+
+  def test_seeds_read_for_logs(self):
+    # revision 2.5: page TBAR byte 6 is SEEDS, the engage-seed routine's write count (low byte); telemetry only
+    fb = _ready_fb()
+    assert fb.seeds is None
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, Page.TBAR, payload=[0xFF, 0x38, 0]))])
+    assert fb.seeds == 0 and fb.pages[Page.TBAR]["tbar"] == -200 and fb.ready
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(4, Page.TBAR, payload=[0, 0x10, 0xFE]))])
+    assert fb.seeds == 0xFE and fb.pages[Page.TBAR]["tbar"] == 16 and fb.ready and fb.cause == angle.Cause.NONE
 
   def test_cal_invalid_is_permanent(self):
     fb = _ready_fb()

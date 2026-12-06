@@ -1182,6 +1182,13 @@ class TestSpecRow(unittest.TestCase):
     self.assertIn(f".wheelbase = {row['wheelbase']}f,", src)
     self.assertIn(f"#define MAZDA_ANGLE_MAX          {row['max_angle']}", src)
 
+  def test_cap_lock_taper(self):
+    # revision 2.5 (owner 2026-12-07): cap 470 deg = the panda's max_angle, lock 484 deg, the EPS's taper reaching zero at
+    # the cap (not LOCK - 50); this side never targets past the cap, so the taper's zero is where the target ends
+    self.assertEqual((self.C.CAP_DEG, self.C.LOCK_DEG, self.C.TAPER_ZERO_DEG), (470, 484, 470))
+    self.assertEqual(self.C.CAP_DEG * 10, angle.PANDA_MAX_ANGLE)
+    self.assertEqual(self.C.LOCK_DEG, angle.WHEEL_LOCK_DEG)
+
   def test_limits_equal(self):
     for v in np.linspace(0, 45, 451):
       self.assertEqual(self.C.panda_angle_limits(v), panda_angle_limits(v), v)

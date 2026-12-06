@@ -81,7 +81,7 @@ class Page(IntEnum):
   LAW = 1                 # AUTH, LAW_LATCHED / LAW_GL, DRIVER
   LOOP = 2                # I_TERM, D_PRE
   MOTOR = 3               # MOTOR (0xFFF850DE), SHAPER_CLAMP (layout 4)
-  TBAR = 4                # TBAR (-0xFFF8500C)
+  TBAR = 4                # TBAR (-0xFFF8500C), SEEDS (revision 2.5)
   SPEED = 5               # SPEED_BAD, SUBST, SPD_TARGET, SPD_USED (layout 3)
 
 
@@ -358,7 +358,8 @@ def decode_slow(dat: bytes | bytearray) -> dict:
   elif page == Page.MOTOR:
     d.update(motor=int.from_bytes(dat[4:6], "big", signed=True), shaper_clamp=bool(dat[6] & 0x1))
   elif page == Page.TBAR:
-    d.update(tbar=int.from_bytes(dat[4:6], "big", signed=True))
+    # byte 6 SEEDS (revision 2.5): the engage-seed routine's write count since its block was initialised, low byte
+    d.update(tbar=int.from_bytes(dat[4:6], "big", signed=True), seeds=dat[6])
   elif page == Page.SPEED:
     w = int.from_bytes(dat[4:7], "big")
     d.update(speed_bad=bool(w >> 23 & 1), speed_subst=bool(w >> 22 & 1), speed_target_kph=(w >> 10 & 0x3FF) * 0.5,
@@ -514,6 +515,7 @@ class AngleFeedback:
     self.speed_new = False            # a SPEED page arrived since the last update
     self.speed_mismatch = False       # |SPD_USED - ENGINE_DATA| beyond SPEED_MISMATCH_KPH, with hysteresis
     self.tgt_clamp_frames = 0         # 0x6B3 in a row with TGT_CLAMP
+    self.seeds: int | None = None     # page TBAR's SEEDS (revision 2.5): the engage-seed routine's writes, low byte, for logs
     self.auth_clip_frames = 0         # 0x6B3 in a row with AUTH_CLIP
 
   def add_frame(self, addr: int, dat: bytes, t_ns: int | None = None) -> None:
@@ -591,6 +593,11 @@ class AngleFeedback:
           self.cal_bad = True
       elif slow["page"] == Page.SPEED:
         self.speed, self.speed_ns, self.speed_new = slow, t, True
+      elif slow["page"] == Page.TBAR:
+        # each seed is one engage after a stop that the EPS let through early (N ticks instead of stock's 750): logged
+        if self.seeds is not None and slow["seeds"] != self.seeds:
+          carlog.info({"event": "mazdaAngleEpsSeed", "seeds": slow["seeds"], "was": self.seeds})
+        self.seeds = slow["seeds"]
 
   def _add_sas(self, dat: bytes) -> None:
     sas = sas_angle(dat)
