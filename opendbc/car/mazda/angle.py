@@ -139,6 +139,10 @@ class Cause(IntEnum):
 # limit that binds. The vehicle model is the CX-5 2022's (MAZDA_CX5_2022: wheelbase 2.698,
 # steerRatio 18.1, centerToFront 0.41 wb, tireStiffnessFactor 1.0).
 PANDA_MAX_ANGLE = 4700    # 0.1 deg: the EPS's absolute cap (CAP_DEG 470)
+# The wheel's lock, owner-accepted 2026-12-07 (logs reach +-487 deg of 0x082; spec24 consts.LOCK_DEG is still 520 [open]).
+# Between the cap and the lock the wheel is out of the angle path's reach: STANDBY goes out at the cap, which the
+# panda's inactive check takes (it clamps the measured angle to the cap too), and DRIVE never engages there.
+WHEEL_LOCK_DEG = 484.
 PANDA_FREQUENCY = 100     # Hz
 PANDA_SLIP_FACTOR = -0.0006216761363459784
 PANDA_STEER_RATIO = 18.1
@@ -733,6 +737,14 @@ class AngleFeedback:
     if self.fast is None or self.fast_ns is None or self.now_ns - self.fast_ns > FB_HOST_MAX_AGE_S * 1e9:
       return None
     return {Reason.CALL_GAP: Cause.CALL_GAP, Reason.STATE_FAULT: Cause.STATE_FAULT}.get(self.fast["reason"])
+
+  @property
+  def stock_inhibit(self) -> bool:
+    """The latest 0x6B2 (within the host age limit) carries STOCK_INHIBIT: the stock LKAS state left 6 (a stop, a driver
+    override, the camera's fields) and the angle loop is held off by stock's own gates."""
+    if self.fast is None or self.fast_ns is None or self.now_ns - self.fast_ns > FB_HOST_MAX_AGE_S * 1e9:
+      return False
+    return self.fast["reason"] == Reason.STOCK_INHIBIT
 
   @property
   def permanent_fault(self) -> bool:

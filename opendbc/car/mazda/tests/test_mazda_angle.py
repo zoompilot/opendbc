@@ -1129,6 +1129,21 @@ class TestSender:
     assert r.step(lat_active=False, wheel=-45.66) == (angle.MODE_STANDBY, -457)
     assert r.step(lat_active=False, wheel=600.) == (angle.MODE_STANDBY, angle.PANDA_MAX_ANGLE)
 
+  @pytest.mark.parametrize("sign", [1, -1])
+  def test_between_cap_and_lock(self, sign):
+    # owner decision 3: lock 484 deg, cap 470 deg. With the wheel past the cap (at the lock, or just past the cap)
+    # STANDBY goes out at the cap and DRIVE never engages, at any speed; back inside, it does
+    assert angle.PANDA_MAX_ANGLE / angle.DEG_TO_CAN == 470. < angle.WHEEL_LOCK_DEG == 484.
+    assert angle.AngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX == 470.
+    for wheel in (470.2, 476., angle.WHEEL_LOCK_DEG):
+      for v in (0.5, 2., 5.):
+        r = Run()
+        out = [r.step(wheel=sign * wheel, v=v, desired=sign * wheel) for _ in range(3 * angle.STANDBY_HOLD_FRAMES)]
+        assert out == [(angle.MODE_STANDBY, sign * angle.PANDA_MAX_ANGLE)] * len(out), (wheel, v)
+    r = Run()
+    modes = [r.step(wheel=sign * 469.9, v=0.5)[0] for _ in range(angle.STANDBY_HOLD_FRAMES + 1)]
+    assert modes[-1] == angle.MODE_DRIVE
+
   def test_engage_after_standby_hold(self):
     r = Run()
     modes = [r.step(wheel=5.)[0] for _ in range(angle.STANDBY_HOLD_FRAMES + 1)]

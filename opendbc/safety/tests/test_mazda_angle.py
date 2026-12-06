@@ -304,6 +304,21 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       for target, ok in ((wheel, True), (wheel + 1, True), (wheel - 1, True), (wheel + 2, False), (wheel - 2, False)):
         self.assertEqual(ok and abs(target) <= 4701, self._standby(target), (wheel, target))
 
+  def test_standby_past_the_cap(self):
+    # owner decision 3: lock 484 deg, cap 470. With the wheel between them the sender's STANDBY at the cap passes
+    # (the inactive check clamps the measured angle to the cap as well), the wheel's own value does not. DRIVE at the cap
+    # passes (the EPS's own cap is the same 470 deg, so the panda is not looser; the sender never engages out there),
+    # DRIVE at the wheel does not
+    self.safety.set_controls_allowed(True)
+    for wheel in (4702, 4760, 4840, -4702, -4840):
+      self._reset_angle_measurement(wheel / 10.)
+      cap = 4700 if wheel > 0 else -4700
+      self.assertTrue(self._standby(cap), wheel)
+      self.assertFalse(self._standby(wheel), wheel)
+      self.assertTrue(self._drive(cap), wheel)
+      self._reset_angle_measurement(wheel / 10.)
+      self.assertFalse(self._drive(wheel), wheel)
+
   def test_standby_needs_no_feedback(self):
     # STANDBY steers nothing: it goes out whether the EPS reports or not
     self.auto_fb = False
