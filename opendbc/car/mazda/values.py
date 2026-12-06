@@ -301,8 +301,9 @@ STEER_TO_ZERO_EPS_FW = {
   b'KSD5-3210X-Z-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }
 
-# The in-EPS angle loop on KSD5-3210X-C, wire protocol M1 build 0x01 (angle.py). One byte of the image
-# turns every F188 separator into '+'. Angle mode runs only for an EPS on this list and only on
+# The in-EPS angle loop on KSD5-3210X-C, wire protocol M1 (angle.py). One byte of the image turns every
+# F188 separator into '+'. F188 does not tell the builds apart: the run-time check is BUILD 0x02 on the
+# 0x6B3 IDENT page and LAYOUT 2 on every 0x6B3. Angle mode runs only for an EPS on this list and only on
 # ANGLE_PLATFORMS, whose vehicle model the panda's angle row is; any other '+' EPS is dashcam only.
 ANGLE_EPS_FW = {
   b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',

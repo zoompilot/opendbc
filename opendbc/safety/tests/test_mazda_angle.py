@@ -9,7 +9,9 @@ mazda.h with MAZDA_PARAM_ANGLE: the angle EPS (wire protocol M1, opendbc car/maz
 
 0x243 carries M1 angle frames only. STANDBY must carry the wheel angle; DRIVE is checked against the
 CX-5 2022 vehicle model at speed - 1 m/s (3.6 m/s^2, 3.6 m/s^3), the EPS's 470 deg cap, and is gated on
-a fresh, counted, latched, fault-free 0x6B2, a 0x6B3 with the build this mode speaks, and a fresh 0x082.
+telemetry layout 2: the latest 0x6B2, the second of an unbroken counter sequence or later (counter 0 starts
+one, next(c) = c % 15 + 1) and at most 36 ms old, showing ARMED, REF_LATCHED and no FAULT; a 0x6B3 IDENT
+page with BUILD 0x02 and no 0x6B3 this mode does not speak (sticky); and a fresh 0x082.
 0x6B2 / 0x6B3 are not rx checks: their absence keeps DRIVE out and nothing else.
 """
 import json
@@ -60,13 +62,16 @@ def fb_frame(addr, b0_6):
   return b + bytes([angle.fb_checksum(addr, b)])
 
 
-def fast_bytes(counter, ref_latched=True, fault=False, reason=1):
-  flags = (int(ref_latched) << 2) | int(fault)
+def fast_bytes(counter, ref_latched=True, fault=False, reason=1, armed=True):
+  flags = (int(ref_latched) << 2) | (int(armed) << 1) | int(fault)
   return fb_frame(angle.FB_FAST_ADDR, [0, 0, 0, 0, 0, flags, (reason << 4) | (counter & 0xF)])
 
 
-def slow_bytes(build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION):
-  return fb_frame(angle.FB_SLOW_ADDR, [layout << 4, build, 0x7F, 0, 0, 0, 0])
+def slow_bytes(counter=0, page=angle.Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION, payload=None):
+  """A layout 2 0x6B3; payload is bytes 4-6, by default the IDENT page's build and a CAL_ID."""
+  if payload is None:
+    payload = [build, 0x15, 0x0D] if page == angle.Page.IDENT else [0, 0, 0]
+  return fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF), (page << 5) & 0xFF, 0, 0, *payload])
 
 
 def steer_bytes(angle_01deg, ctr=0, bad_checksum=False):
@@ -112,17 +117,28 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     return self._rx(libsafety_py.make_CANPacket(addr, bus, dat))
 
   def _fast(self, **kw):
-    self.fb_ctr = (self.fb_ctr + 1) & 0xF
+    self.fb_ctr = angle.next_counter(self.fb_ctr)
     return self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(self.fb_ctr, **kw))
 
+  def _fast_ctr(self, counter, **kw):
+    self.fb_ctr = counter
+    return self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(counter, **kw))
+
   def _slow(self, **kw):
+    kw.setdefault("counter", self.fb_ctr)
     return self._rx_raw(angle.FB_SLOW_ADDR, slow_bytes(**kw))
 
+  def _restart(self, **kw):
+    """The first tick of a run: 0x6B3 IDENT and 0x6B2, both counter 0."""
+    self._rx_raw(angle.FB_SLOW_ADDR, slow_bytes(0))
+    return self._fast_ctr(0, **kw)
+
   def _arm(self):
-    """The EPS armed and reporting: a 0x6B3 and two counted 0x6B2."""
-    self._slow()
-    self._fast()
-    self._fast()
+    """The EPS armed and reporting from wherever its counter is: an IDENT page and three continuous 0x6B2,
+    enough after a jump (a fresh panda state has seen no counter yet)."""
+    self._slow(page=angle.Page.IDENT)
+    for _ in range(3):
+      self._fast()
 
   def _angle_meas_msg(self, angle_deg: float):
     self.last_meas = int(round(angle_deg * self.DEG_TO_CAN))
@@ -287,99 +303,228 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   def test_gate_no_feedback(self):
     self.assertFalse(self._gate_case(lambda: None))
 
-  def test_gate_first_frame_only_seeds(self):
-    self.assertFalse(self._gate_case(lambda: (self._slow(), self._fast())))
+  def test_gate_first_frames_only_seed(self):
+    # mid-run with no counter seen yet: the first frame seeds, the next two continue it
+    self.assertFalse(self._gate_case(lambda: (self._slow(), self._fast_ctr(7))))
+    self.assertFalse(self._gate_case(lambda: (self._slow(), self._fast_ctr(7), self._fast_ctr(8))))
+    self.assertTrue(self._gate_case(lambda: (self._slow(), self._fast_ctr(7), self._fast_ctr(8), self._fast_ctr(9))))
+    # counter 1 first does not continue a counter nobody saw
+    self.assertFalse(self._gate_case(lambda: (self._slow(), self._fast_ctr(1), self._fast_ctr(2))))
 
-  def test_gate_counter_must_follow(self):
-    def jumped():
-      self._slow()
-      self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(3))
-      self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(5))
-    self.assertFalse(self._gate_case(jumped))
+  # ---- counters (layout 2): 0 starts a run, then 1..15, next(c) = c % 15 + 1 ----
+  def test_gate_restart_frame_alone_is_not_fresh(self):
+    # counter 0 is the first frame of a sequence: alone it never allows DRIVE (stricter than the spec's
+    # "latest continuous or counter 0"), the next continuous frame does
+    self.assertFalse(self._gate_case(lambda: self._restart()))
+    self.assertTrue(self._gate_case(lambda: (self._restart(), self._fast())))
+    # a stuck transmitter repeating a counter-0 frame never gets there
+    self.assertFalse(self._gate_case(lambda: [self._restart() for _ in range(10)]))
 
-    def repeated():
-      self._slow()
-      for _ in range(5):
-        self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(3))
-    self.assertFalse(self._gate_case(repeated))
+  def test_gate_restart_drops_freshness(self):
+    # a fresh, armed stream, then counter 0: DRIVE is gone at once, even with ARMED set on the restart frame
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._restart())))
+    self.assertTrue(self._gate_case(lambda: (self._arm(), self._restart(), self._fast())))
+    # a restart frame can never continue a pre-restart sequence: 0 then a counter that does not follow 0
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._restart(), self._fast_ctr(2))))
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._restart(), self._fast_ctr(0))))
 
-    def wraps():
-      self._slow()
-      self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(15))
-      self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(0))
-    self.assertTrue(self._gate_case(wraps))
+  def test_gate_counter_wraps_past_zero(self):
+    # 15 is followed by 1; 15 then 0 is a restart, not a continuation
+    self.assertTrue(self._gate_case(lambda: (self._slow(), [self._fast_ctr(c) for c in (13, 14, 15, 1)])))
+    self.assertFalse(self._gate_case(lambda: (self._slow(), [self._fast_ctr(c) for c in (12, 13, 14, 15, 0)])))
+    self.assertTrue(self._gate_case(lambda: (self._slow(), [self._fast_ctr(c) for c in (12, 13, 14, 15, 0, 1)])))
+    # the layout 1 wrap (15 then 0 then 1 continuing) is not one sequence: 0 restarts it
+    self.assertFalse(self._gate_case(lambda: (self._slow(), [self._fast_ctr(c) for c in (14, 15, 0)])))
+
+  def test_gate_counter_jump(self):
+    for skipped in (1, 2, 7, 13):
+      def jumped(skipped=skipped, extra=0):
+        self._arm()
+        c = self.fb_ctr
+        for _ in range(skipped + 1):
+          c = angle.next_counter(c)
+        self._fast_ctr(c)
+        for _ in range(extra):
+          self._fast()
+      self.assertFalse(self._gate_case(jumped), skipped)
+      self.assertFalse(self._gate_case(lambda skipped=skipped: jumped(skipped, 1)), skipped)
+      self.assertTrue(self._gate_case(lambda skipped=skipped: jumped(skipped, 2)), skipped)
+
+  def test_gate_counter_repeated(self):
+    def repeated(n):
+      self._arm()
+      for _ in range(n):
+        self._fast_ctr(self.fb_ctr)
+    for n in (1, 5):
+      self.assertFalse(self._gate_case(lambda n=n: repeated(n)), n)
 
   def test_gate_bad_checksum(self):
     def bad():
-      self._slow()
-      self._fast()
-      d = bytearray(fast_bytes(self.fb_ctr + 1))
+      self._arm()
+      d = bytearray(fast_bytes(angle.next_counter(self.fb_ctr), armed=False))
       d[7] ^= 0x80
       self._rx_raw(angle.FB_FAST_ADDR, bytes(d))
-    self.assertFalse(self._gate_case(bad))
+    # a bad frame is ignored: the good stream before it still counts
+    self.assertTrue(self._gate_case(bad))
 
-    def bad_then_good():
-      # a bad frame is ignored: its counter does not count, the next good frame still follows the last good one
-      bad()
-      self._fast()
-    self.assertTrue(self._gate_case(bad_then_good))
+    def bad_only():
+      self._slow()
+      for c in (0, 1, 2, 3):
+        d = bytearray(fast_bytes(c))
+        d[7] ^= 0x01
+        self._rx_raw(angle.FB_FAST_ADDR, bytes(d))
+    self.assertFalse(self._gate_case(bad_only))
 
-  def test_gate_unlatched_or_fault(self):
-    for kw in ({"ref_latched": False}, {"fault": True}):
-      def flags(kw=kw):
+  def test_gate_flags(self):
+    # ARMED = 0, REF_LATCHED = 0 or FAULT = 1 in the latest frame: no DRIVE, in sequence or not, and a
+    # stream that never shows all three right never gets there
+    for kw in ({"armed": False}, {"ref_latched": False}, {"fault": True}, {"armed": False, "ref_latched": False}):
+      def in_seq(kw=kw):
         self._arm()
         self._fast(**kw)
-      self.assertFalse(self._gate_case(flags), kw)
+      self.assertFalse(self._gate_case(in_seq), kw)
 
-      def flags_jumped(kw=kw):
-        # bad news counts even from a frame whose counter does not follow
+      def jumped(kw=kw):
         self._arm()
-        self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(self.fb_ctr + 5, **kw))
-      self.assertFalse(self._gate_case(flags_jumped), kw)
+        self._fast_ctr(angle.next_counter(angle.next_counter(self.fb_ctr)), **kw)
+      self.assertFalse(self._gate_case(jumped), kw)
 
       def recovered(kw=kw):
+        # the next continuous frame with the flags right counts again
         self._arm()
         self._fast(**kw)
         self._fast()
       self.assertTrue(self._gate_case(recovered), kw)
 
-  def test_gate_reason_is_the_controllers(self):
-    # the panda gates on the flags only; the controller reads REASON
-    for reason in range(16):
-      self.assertTrue(self._gate_case(lambda r=reason: (self._slow(), self._fast(reason=r), self._fast(reason=r))))
+      def stream(kw=kw):
+        self._restart(**kw)
+        for _ in range(5):
+          self._fast(**kw)
+      self.assertFalse(self._gate_case(stream), kw)
 
-  def test_gate_build(self):
-    self.assertFalse(self._gate_case(lambda: (self._fast(), self._fast())))
-    for kw in ({"build": 0x02}, {"build": 0x00}, {"layout": 2}, {"layout": 0}):
-      self.assertFalse(self._gate_case(lambda kw=kw: (self._slow(**kw), self._fast(), self._fast())), kw)
-      # sticky: a right build after a wrong one does not clear it
-      self.assertFalse(self._gate_case(lambda kw=kw: (self._slow(**kw), self._slow(), self._fast(), self._fast())), kw)
-    d = bytearray(slow_bytes())
-    d[7] ^= 1
-    self.assertFalse(self._gate_case(lambda: (self._rx_raw(angle.FB_SLOW_ADDR, bytes(d)), self._fast(), self._fast())))
-
-  def test_gate_wrong_bus_or_length(self):
-    for bus in (1, 2):
-      def other_bus(bus=bus):
-        self._rx_raw(angle.FB_SLOW_ADDR, slow_bytes(), bus)
-        for c in (1, 2, 3):
-          self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(c), bus)
-      self.assertFalse(self._gate_case(other_bus), bus)
-
-    def short():
-      self._slow()
-      for c in (1, 2, 3):
-        self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(c)[:7])
-    self.assertFalse(self._gate_case(short))
-
-  def test_gate_freshness(self):
-    for age, ok in ((50000, True), (50001, False)):
+  def test_gate_stale_armed(self):
+    # the latest fresh 0x6B2 no older than three 0x6B2 periods: 36 ms
+    for age, ok in ((36000, True), (36001, False), (50000, False)):
       def aged(age=age):
         self._arm()
         self._rx(self._angle_meas_msg(0))
         self._advance(age)
         self._rx(self._angle_meas_msg(0))  # the wheel stays fresh
       self.assertEqual(ok, self._gate_case(aged), age)
+
+  def test_gate_unarmed_inside_the_window(self):
+    # a later frame without ARMED clears the gate at once, well inside the age window
+    def f():
+      self._arm()
+      self._advance(12000)
+      self._fast(armed=False)
+    self.assertFalse(self._gate_case(f))
+
+  def test_gate_reason_is_the_controllers(self):
+    # the panda gates on the flags only; the controller reads REASON
+    for reason in range(16):
+      self.assertTrue(self._gate_case(lambda r=reason: (self._slow(), [self._fast(reason=r) for _ in range(3)])))
+
+  # ---- 0x6B3: LAYOUT 2 on every frame, BUILD on IDENT, a run starts on IDENT, sticky ----
+  def test_gate_no_ident(self):
+    self.assertFalse(self._gate_case(lambda: [self._fast() for _ in range(3)]))
+    # layout 2 pages without IDENT carry no build
+    for page in (angle.Page.LAW, angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR):
+      self.assertFalse(self._gate_case(lambda p=page: (self._fast(), self._slow(page=p), self._fast(), self._fast())), page)
+
+  def test_gate_wrong_build_on_ident(self):
+    for build in (0x00, 0x01, 0x03, 0xFF):
+      self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), build)
+      # sticky: a right build after a wrong one does not clear it, nor a wrong one after a right one
+      self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), self._slow(), [self._fast() for _ in range(3)])), build)
+      self.assertFalse(self._gate_case(lambda b=build: (self._arm(), self._slow(build=b), self._fast())), build)
+
+  def test_gate_build_byte_only_on_ident(self):
+    # byte 4 is payload on every other page: any value there is fine
+    for page in (angle.Page.LAW, angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR):
+      self.assertTrue(self._gate_case(lambda p=page: (self._arm(), self._slow(page=p, payload=[0x01, 0xFF, 0x80]), self._fast())), page)
+
+  def test_gate_wrong_layout(self):
+    for layout in (0, 1, 3, 15):
+      for page in (angle.Page.IDENT, angle.Page.LOOP):
+        def wrong(layout=layout, page=page):
+          self._arm()
+          self._slow(layout=layout, page=page)
+          self._slow()
+          self._fast()
+        self.assertFalse(self._gate_case(wrong), (layout, page))
+    # a layout 1 frame as the revision 1 EPS sends it: LAYOUT 1 | ctr, BUILD 0x01 in byte 1
+    layout1 = fb_frame(angle.FB_SLOW_ADDR, [0x13, 0x01, 0x7F, 0, 0, 0, 0])
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._rx_raw(angle.FB_SLOW_ADDR, layout1), self._fast())))
+
+  def test_gate_run_starts_on_ident(self):
+    # the first 0x6B3 of a run (counter 0) must be IDENT: any other page is a firmware this mode does not speak
+    for page in (angle.Page.LAW, angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR):
+      def non_ident_first(page=page):
+        self._arm()
+        self._rx_raw(angle.FB_SLOW_ADDR, slow_bytes(0, page))
+        self._fast_ctr(0)
+        self._slow(counter=1, page=angle.Page.LOOP)
+        self._fast()
+        self._fast()
+      self.assertFalse(self._gate_case(non_ident_first), page)
+    # IDENT first is fine
+    self.assertTrue(self._gate_case(lambda: (self._arm(), self._restart(), self._fast(), self._fast())))
+
+  def test_gate_unknown_page(self):
+    for page in (5, 6, 7):
+      self.assertFalse(self._gate_case(lambda p=page: (self._arm(), self._slow(page=p), self._fast())), page)
+
+  def test_gate_status_bad_checksum_ignored(self):
+    d = bytearray(slow_bytes(3, build=0x01))
+    d[7] ^= 1
+    self.assertTrue(self._gate_case(lambda: (self._arm(), self._rx_raw(angle.FB_SLOW_ADDR, bytes(d)), self._fast())))
+    d2 = bytearray(slow_bytes())
+    d2[7] ^= 1
+    self.assertFalse(self._gate_case(lambda: (self._rx_raw(angle.FB_SLOW_ADDR, bytes(d2)), [self._fast() for _ in range(3)])))
+
+  def test_gate_wrong_bus_or_length(self):
+    for bus in (1, 2):
+      def other_bus(bus=bus):
+        self._rx_raw(angle.FB_SLOW_ADDR, slow_bytes(), bus)
+        for c in (0, 1, 2, 3):
+          self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(c), bus)
+      self.assertFalse(self._gate_case(other_bus), bus)
+
+    def short():
+      self._slow()
+      for c in (0, 1, 2, 3):
+        self._rx_raw(angle.FB_FAST_ADDR, fast_bytes(c)[:7])
+    self.assertFalse(self._gate_case(short))
+
+    def short_status():
+      self._rx_raw(angle.FB_SLOW_ADDR, slow_bytes()[:7])
+      for _ in range(3):
+        self._fast()
+    self.assertFalse(self._gate_case(short_status))
+
+  def test_spec_streams(self):
+    # the spec's own telemetry streams, 4 ms per EPS tick: after every frame, DRIVE passes exactly when the
+    # contract (car/mazda/tests/test_mazda_angle.py contract_ready) says so
+    from opendbc.car.mazda.tests.test_mazda_angle import _telemetry, contract_ready
+    data, _ = _telemetry()
+    allowed = 0
+    for name, stream in data["streams"].items():
+      expect = contract_ready([fh for _, fh, _ in stream])
+      self.setUp()
+      self.auto_fb = False
+      self._reset_speed_measurement(20)
+      self.safety.set_controls_allowed(True)
+      for (tick, fh, sh), exp in zip(stream, expect, strict=True):
+        self.timer = 1_000_000 + tick * 4000
+        self.safety.set_timer(self.timer)
+        self._rx(self._angle_meas_msg(0))
+        self._rx_raw(angle.FB_SLOW_ADDR, bytes.fromhex(sh))
+        self._rx_raw(angle.FB_FAST_ADDR, bytes.fromhex(fh))
+        self.safety.set_desired_angle_last(0)
+        self.assertEqual(exp, self._drive(0, increment_timer=False), (name, tick))
+        allowed += exp
+    self.assertGreater(allowed, 1000)
 
   def test_gate_meas_freshness(self):
     for age, ok in ((50000, True), (50001, False)):
@@ -541,9 +686,10 @@ class TestMazdaAngleLongSafety(unittest.TestCase):
       rx(0x082, steer_bytes(0, i))
     self.assertTrue(tx(angle_frame(0, angle.MODE_STANDBY, 0)))
     self.assertFalse(tx(angle_frame(1, angle.MODE_DRIVE, 0)))  # no feedback yet
-    rx(angle.FB_SLOW_ADDR, slow_bytes())
+    rx(angle.FB_SLOW_ADDR, slow_bytes(0))
+    rx(angle.FB_FAST_ADDR, fast_bytes(0))
+    self.assertFalse(tx(angle_frame(1, angle.MODE_DRIVE, 0)))  # a restart frame alone
     rx(angle.FB_FAST_ADDR, fast_bytes(1))
-    rx(angle.FB_FAST_ADDR, fast_bytes(2))
     self.assertTrue(tx(angle_frame(2, angle.MODE_DRIVE, 0)))
     self.assertFalse(tx(bytes.fromhex("b9a0002002000023")))  # a torque frame
 

@@ -28,7 +28,7 @@
 #define MAZDA_PEDALS        0x165U
 #define MAZDA_STEER         0x082U  // steering angle sensor
 #define MAZDA_ANGLE_FB      0x6B2U  // the angle EPS's feedback
-#define MAZDA_ANGLE_STATUS  0x6B3U  // the angle EPS's build and law
+#define MAZDA_ANGLE_STATUS  0x6B3U  // the angle EPS's layout, build and loop status, paged
 
 // CAN bus numbers
 #define MAZDA_MAIN 0
@@ -46,11 +46,18 @@
 #define MAZDA_ANGLE_MODE_STANDBY 1U
 #define MAZDA_ANGLE_MODE_DRIVE   2U
 #define MAZDA_ANGLE_MAX          4700    // 0.1 deg: the EPS's absolute cap
-// DRIVE needs a counted 0x6B2 (every 12 ms) and a 0x082 (every 15 ms) this recent
-#define MAZDA_ANGLE_FB_MAX_AGE   50000U  // us
+// DRIVE needs a fresh 0x6B2 no older than three of its periods (3 x 12 ms) and a 0x082 (every 15 ms)
+#define MAZDA_ANGLE_FB_MAX_AGE   36000U  // us
 #define MAZDA_ANGLE_MEAS_MAX_AGE 50000U  // us
-#define MAZDA_ANGLE_BUILD        0x01U
-#define MAZDA_ANGLE_LAYOUT       0x1U
+// Telemetry layout 2: 0x6B3 LAYOUT on every frame, BUILD on page IDENT
+#define MAZDA_ANGLE_BUILD        0x02U
+#define MAZDA_ANGLE_LAYOUT       0x2U
+#define MAZDA_ANGLE_PAGE_IDENT   0U
+#define MAZDA_ANGLE_PAGE_LAST    4U      // TBAR; 5-7 do not exist in layout 2
+// Both counters: 0 on the first frame of a run, then 1..15 with next(c) = c % 15 + 1. A 0x6B2 counts
+// as fresh only as the second frame of an unbroken sequence or later; counter 0 counts as the first.
+#define MAZDA_ANGLE_CTR_RESTART  0U
+#define MAZDA_ANGLE_FB_STREAK    2U
 
 // Keep SET/RES intent fresh until PEDALS reports engagement.
 #define MAZDA_ENGAGE_BTN_WINDOW 10U
@@ -127,31 +134,52 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       mazda_angle_fb_checksum_valid(msg)) {
     if (msg->addr == MAZDA_ANGLE_FB) {
       const uint8_t counter = msg->data[6] & 0xFU;
-      const bool follows = safety.mazda_angle_fb_counter_seen && (counter == ((safety.mazda_angle_fb_counter + 1U) & 0xFU));
-      const bool ref_latched = GET_BIT(msg, 42U);
       const bool fault = GET_BIT(msg, 40U);
+      const bool armed = GET_BIT(msg, 41U);
+      const bool ref_latched = GET_BIT(msg, 42U);
+      if (counter == MAZDA_ANGLE_CTR_RESTART) {
+        // resumed after a call gap or a stock period: nothing before it counts, a new sequence starts here
+        safety.mazda_angle_fb_streak = 1U;
+      } else if (safety.mazda_angle_fb_counter_seen && (counter == ((safety.mazda_angle_fb_counter % 15U) + 1U))) {
+        if (safety.mazda_angle_fb_streak < MAZDA_ANGLE_FB_STREAK) {
+          safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 1U);
+        }
+      } else {
+        // a missed or repeated frame: not fresh until the sequence is long enough again
+        safety.mazda_angle_fb_streak = 0U;
+      }
       safety.mazda_angle_fb_counter = counter;
       safety.mazda_angle_fb_counter_seen = true;
-      // bad news counts at once; good news only from a frame whose counter moved on by one
-      if (!ref_latched || fault) {
-        safety.mazda_angle_fb_ok = false;
-      } else if (follows) {
-        safety.mazda_angle_fb_ok = true;
+      // only the latest frame counts, and only from far enough into an unbroken sequence: any other
+      // frame, or any of its flags not as needed, takes DRIVE away at once
+      safety.mazda_angle_fb_ok = armed && ref_latched && !fault && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK);
+      if (safety.mazda_angle_fb_ok) {
         safety.mazda_angle_fb_ts = safety_ts;
-      } else {
       }
     }
     if (msg->addr == MAZDA_ANGLE_STATUS) {
-      if (((msg->data[0] >> 4) == MAZDA_ANGLE_LAYOUT) && (msg->data[1] == MAZDA_ANGLE_BUILD)) {
+      const uint8_t layout = msg->data[0] >> 4;
+      const uint8_t counter = msg->data[0] & 0xFU;
+      const uint8_t page = msg->data[1] >> 5;
+      const bool ident = (page == MAZDA_ANGLE_PAGE_IDENT);
+      // LAYOUT on every frame, a page layout 2 has, the build on IDENT, and a run that starts on IDENT
+      bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);
+      if (ident) {
+        status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);
+      } else {
+        status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);
+      }
+      if (!status_ok) {
+        safety.mazda_angle_build_bad = true;
+      } else if (ident) {
         safety.mazda_angle_build_ok = true;
       } else {
-        safety.mazda_angle_build_bad = true;
       }
     }
   }
 }
 
-// DRIVE may be sent: fresh, latched, fault-free feedback from a build this mode speaks, and a fresh angle
+// DRIVE may be sent: a fresh 0x6B2 with ARMED, REF_LATCHED and no FAULT from a build this mode speaks, and a fresh angle
 static bool mazda_angle_drive_ready(void) {
   const bool fb_fresh = safety.mazda_angle_fb_ok && (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE);
   const bool meas_fresh = safety.mazda_angle_meas_seen &&

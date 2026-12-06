@@ -115,8 +115,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # The body ECU owns the standstill brake hold.
     self.body_hold = False
 
-    # The angle EPS (angle.py): its 0x6B2 / 0x6B3 telemetry, fed raw by the interface, the DRIVE
-    # frames the panda refused, and how long the controller has wanted DRIVE and could not send it.
+    # The angle EPS (angle.py): its 0x6B2 / 0x6B3 telemetry (layout 2), fed raw by the interface and
+    # decoded there, every 0x6B3 page included (angle_fb.pages, angle_fb.cal_id), the DRIVE frames the
+    # panda refused, and how long the controller has wanted DRIVE and could not send it.
     self.angle_eps = bool(CP.flags & MazdaFlags.ANGLE_EPS)
     self.angle_fb = AngleFeedback()
     self.angle_drive_rejected = 0
@@ -393,7 +394,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       ret.steerFaultTemporary = False
     if self.angle_eps:
       # Lateral is active and the angle EPS has not been in DRIVE for a while at road speed: no or stale
-      # telemetry, reference not latched, an EPS fault, or the EPS not steering on DRIVE. Below the speed
+      # telemetry, not ARMED, reference not latched, an EPS fault, or the EPS not steering on DRIVE. Below the speed
       # the stock LKAS may be in standby at a crawl, as for the torque path's non-delivery alert.
       ret.steerFaultTemporary |= (self.angle_unavailable_frames >= ANGLE_UNAVAILABLE_ALERT_FRAMES and
                                   ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED)

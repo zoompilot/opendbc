@@ -4,15 +4,20 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-In-EPS angle steering for the KSD5 EPS, wire protocol M1 (zoompilot-research eps_angle/spec/protocol_m1.md).
+In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 2
+(zoompilot-research eps_angle/spec/protocol_m1.md, revision 2).
 
 openpilot sends a target steering angle in the existing LKAS frame 0x243 and a position loop inside the
-modified EPS turns it into torque. The EPS answers with 0x6B2 (every 3rd EPS tick) and 0x6B3 (every 6th),
+modified EPS turns it into torque. The EPS answers with 0x6B2 and 0x6B3, both every 3rd EPS tick (12 ms),
 but only while it is in angle mode and the stock LKAS has it on its output path. Their absence is normal.
 
 The contract with the EPS:
-- STANDBY (mode 1), target = the wheel angle, until a fresh 0x6B2 shows REF_LATCHED, no FAULT and
-  NO_REQUEST (the EPS took the STANDBY and is armed), and a 0x6B3 shows BUILD 0x01 / LAYOUT 1.
+- Both telemetry counters are 0 on the first frame of a run (after power-up, a stock-mode tick or a call
+  gap), then 1..15 with next(c) = c % 15 + 1. A 0x6B2 counts as fresh only as the second continuous frame
+  of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again.
+- STANDBY (mode 1), target = the wheel angle, until a fresh 0x6B2 shows ARMED, REF_LATCHED and no FAULT,
+  and a 0x6B3 IDENT page shows BUILD 0x02 (every 0x6B3: LAYOUT 2). STANDBY_HOLD_FRAMES of that, answered
+  with NO_REQUEST, are kept as an extra on top of ARMED.
 - DRIVE (mode 2) with the planned angle while that holds. Back to STANDBY as soon as it stops holding,
   when the EPS has not reported STEERING within ENGAGE_GRACE_FRAMES of DRIVE, or when the panda refused
   a DRIVE frame. Never a torque frame: an angle EPS gets zero torque from this side, whatever happens.
@@ -40,8 +45,23 @@ DEG_TO_CAN = 10
 # ---- 0x6B2 / 0x6B3 (protocol_m1.md section 3) ----
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
-BUILD_ID = 0x01           # the only EPS build this code speaks to
-LAYOUT_VERSION = 1
+BUILD_ID = 0x02           # the only EPS build this code speaks to (revision 2), 0x6B3 page IDENT
+LAYOUT_VERSION = 2        # telemetry layout, every 0x6B3 byte 0 [7:4]
+CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
+
+
+class Page(IntEnum):
+  """0x6B3 byte 1 [7:5]: which payload bytes 4-6 carry. A run starts with IDENT."""
+  IDENT = 0               # BUILD_ID, CAL_ID
+  LAW = 1                 # AUTH, LAW_LATCHED / LAW_GL, DRIVER
+  LOOP = 2                # I_TERM, D_PRE
+  MOTOR = 3               # MOTOR (0xFFF850DE)
+  TBAR = 4                # TBAR (-0xFFF8500C)
+
+
+def next_counter(c: int) -> int:
+  """The counter that continues c: 1..15 cycling, 0 never inside a run."""
+  return c % 15 + 1
 
 
 class Reason(IntEnum):
@@ -75,8 +95,11 @@ PANDA_WHEELBASE = 2.698
 ANGLE_PLATFORMS = ("MAZDA_CX5_2022",)
 
 # ---- timing, in carState / control frames (100 Hz) ----
-FB_SEND_FRAMES = 3          # a 0x6B2 older than this many frames no longer allows DRIVE (panda: 50 ms)
-STANDBY_HOLD_FRAMES = 5     # STANDBY frames the EPS answered NO_REQUEST to, before any DRIVE
+# A fresh 0x6B2 older than this many frames no longer allows DRIVE. The spec allows three 0x6B2 periods
+# (36 ms, the panda's MAZDA_ANGLE_FB_MAX_AGE); two carState frames stay inside that.
+FB_SEND_FRAMES = 2
+FB_STREAK = 2               # continuous 0x6B2 a fresh one needs after a jump; counter 0 counts as the first
+STANDBY_HOLD_FRAMES = 5     # STANDBY frames with ARMED and NO_REQUEST before any DRIVE: an extra on top of ARMED
 ENGAGE_GRACE_FRAMES = 10    # DRIVE frames the EPS gets to report STEERING (0x6B2 lags by up to 3 EPS ticks)
 MISMATCH_FRAMES = 10        # the gross THETA vs 0x082 check must fail this long (Honda's 100 ms)
 
@@ -125,21 +148,50 @@ def decode_m1(dat: bytes | bytearray) -> dict:
           "pc": (dat[6] >> 4) & 0x3, "p13": (dat[6] >> 3) & 0x1, "low": dat[6] & 0x7, "chk": dat[7]}
 
 
+def _s12(x: int) -> int:
+  return x - 0x1000 if x & 0x800 else x
+
+
 def decode_fast(dat: bytes | bytearray) -> dict:
+  """0x6B2, layout 2 (protocol_m1.md 3.1)."""
   theta = int.from_bytes(dat[0:2], "big", signed=True)
   ref = int.from_bytes(dat[2:4], "big", signed=True)
-  rate = (dat[4] << 4) | (dat[5] >> 4)
-  if rate & 0x800:
-    rate -= 0x1000
+  rate = _s12((dat[4] << 4) | (dat[5] >> 4))
   return {"theta_deg": theta / 16., "ref_deg": ref / 10., "rate_deg_s": rate * 0.498,
-          "running": bool(dat[5] & 0x8), "ref_latched": bool(dat[5] & 0x4), "clamp": bool(dat[5] & 0x2), "fault": bool(dat[5] & 0x1),
+          "running": bool(dat[5] & 0x8), "ref_latched": bool(dat[5] & 0x4), "armed": bool(dat[5] & 0x2), "fault": bool(dat[5] & 0x1),
           "reason": dat[6] >> 4, "counter": dat[6] & 0xF}
 
 
 def decode_slow(dat: bytes | bytearray) -> dict:
-  return {"layout": dat[0] >> 4, "counter": dat[0] & 0xF, "build": dat[1], "authority": dat[2], "law_latched": bool(dat[3] & 0x80),
-          "law_gain": dat[3] & 0x7F, "slot": int.from_bytes(dat[4:6], "big", signed=True),
-          "driver": int.from_bytes(dat[6:7], "big", signed=True)}
+  """0x6B3, layout 2 (protocol_m1.md 3.2): the flags and the slot in every frame, then the page payload.
+  Raw units: slot and MOTOR native EPS sign, I_TERM / D_PRE output units, TBAR and DRIVER 0x082 sign."""
+  page = dat[1] >> 5
+  d = {"layout": dat[0] >> 4, "counter": dat[0] & 0xF, "page": page,
+       "tgt_clamp": bool(dat[1] & 0x10), "shaper_clamp": bool(dat[1] & 0x8), "stock_clip": bool(dat[1] & 0x4),
+       "rl_active": bool(dat[1] & 0x2), "d_sat": bool(dat[1] & 0x1), "slot": int.from_bytes(dat[2:4], "big", signed=True)}
+  if page == Page.IDENT:
+    d.update(build=dat[4], cal_id=int.from_bytes(dat[5:7], "big"))
+  elif page == Page.LAW:
+    d.update(authority=dat[4], law_latched=bool(dat[5] & 0x80), law_gain=dat[5] & 0x7F,
+             driver=int.from_bytes(dat[6:7], "big", signed=True))
+  elif page == Page.LOOP:
+    w = int.from_bytes(dat[4:7], "big")
+    d.update(i_term=_s12(w >> 12), d_pre=_s12(w & 0xFFF))
+  elif page == Page.MOTOR:
+    d.update(motor=int.from_bytes(dat[4:6], "big", signed=True))
+  elif page == Page.TBAR:
+    d.update(tbar=int.from_bytes(dat[4:6], "big", signed=True))
+  return d
+
+
+def slow_frame_ok(slow: dict) -> bool:
+  """A 0x6B3 this code speaks (mazda.h mazda_angle_rx_unchecked): LAYOUT 2 on every frame, a page layout 2
+  has, BUILD_ID on IDENT pages, and a run (counter 0) that starts on IDENT. Anything else is sticky."""
+  if slow["layout"] != LAYOUT_VERSION or slow["page"] > max(Page):
+    return False
+  if slow["page"] == Page.IDENT:
+    return slow["build"] == BUILD_ID
+  return slow["counter"] != CTR_RESTART
 
 
 class AngleFeedback:
@@ -147,49 +199,67 @@ class AngleFeedback:
 
   Kept out of the CANParser on purpose: the frames come and go with the EPS's output path, so they
   must never count toward canValid, and their checksum and counter are checked here exactly as the
-  panda checks them (mazda.h mazda_angle_fb_rx): a frame counts only with a good checksum, and
-  allows DRIVE only when its counter follows the last good frame's.
+  panda checks them (mazda.h mazda_angle_rx_unchecked):
+  - a frame counts only with a good checksum and length;
+  - counter 0 starts a new run: everything before it stops counting (freshness, the engage hold);
+  - a counter that is neither 0 nor next(previous) is a missed or repeated frame;
+  - a 0x6B2 is fresh only as the FB_STREAK-th frame of an unbroken sequence or later (counter 0 counts
+    as the first), and only its own flags count: ARMED, REF_LATCHED, FAULT.
   """
 
   def __init__(self):
     self.counter: int | None = None   # last good 0x6B2's counter
+    self.streak = 0                   # continuous 0x6B2 up to the last good one, counter 0 counting as one
     self.fast: dict | None = None     # last good 0x6B2
     self.slow: dict | None = None     # last good 0x6B3
+    self.pages: dict[int, dict] = {}  # last good 0x6B3 of each page, for logs
     self.fresh_this_frame = False
+    self.restart_this_frame = False
+    self.restarted = False            # a counter 0 arrived in the last carState frame
     self.frames_since_fresh = FB_SEND_FRAMES + 1
     self.seen = False                 # any good 0x6B2 this ignition
-    self.build_ok = False
-    self.build_bad = False            # a good 0x6B3 with a build or layout this code does not speak: sticky
+    self.restarts = 0                 # runs started (counter 0), for logs
+    self.build_ok = False             # an IDENT page with BUILD_ID
+    self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
     self.mismatch_frames = 0
-    self.bad_frames = 0               # checksum failures, for logs
+    self.bad_frames = 0               # checksum or length failures, for logs
 
   def add_frame(self, addr: int, dat: bytes) -> None:
-    if len(dat) != 8:
-      self.bad_frames += 1
-      return
-    if fb_checksum(addr, dat) != dat[7]:
+    if len(dat) != 8 or fb_checksum(addr, dat) != dat[7]:
       self.bad_frames += 1
       return
     if addr == FB_FAST_ADDR:
       fast = decode_fast(dat)
-      follows = self.counter is not None and fast["counter"] == ((self.counter + 1) & 0xF)
-      self.counter = fast["counter"]
-      self.seen = True
-      # bad news counts at once; good news only from a frame that follows the last
-      if follows or fast["fault"] or not fast["ref_latched"]:
-        self.fast = fast
-      self.fresh_this_frame |= follows
-    elif addr == FB_SLOW_ADDR:
-      self.slow = decode_slow(dat)
-      if self.slow["layout"] == LAYOUT_VERSION and self.slow["build"] == BUILD_ID:
-        self.build_ok = True
+      c = fast["counter"]
+      if c == CTR_RESTART:
+        # resumed after a call gap or a stock period: a new run, nothing before it counts
+        self.streak = 1
+        self.restart_this_frame = True
+        self.restarts += 1
+        self.mismatch_frames = 0
+      elif self.counter is not None and c == next_counter(self.counter):
+        self.streak = min(self.streak + 1, FB_STREAK)
       else:
+        self.streak = 0
+      self.counter = c
+      self.seen = True
+      self.fast = fast
+      self.fresh_this_frame |= self.in_sequence
+    elif addr == FB_SLOW_ADDR:
+      slow = decode_slow(dat)
+      self.slow = slow
+      self.pages[slow["page"]] = slow
+      if not slow_frame_ok(slow):
         self.build_bad = True
+      elif slow["page"] == Page.IDENT:
+        self.build_ok = True
 
   def update(self, sas_deg: float) -> None:
     """Once per carState frame, after the frame's 0x6B2 / 0x6B3 were added."""
     self.frames_since_fresh = 0 if self.fresh_this_frame else min(self.frames_since_fresh + 1, 255)
     self.fresh_this_frame = False
+    self.restarted = self.restart_this_frame
+    self.restart_this_frame = False
     # Gross cross-check of the EPS's own angle against 0x082 (Honda's linear-angle guard): catches a
     # sign or reference error on the EPS side. Not sticky: the EPS can re-latch its reference.
     if self.fresh and self.fast["ref_latched"] and abs(self.fast["theta_deg"] - sas_deg) > 10. + 0.25 * abs(sas_deg):
@@ -198,12 +268,22 @@ class AngleFeedback:
       self.mismatch_frames = 0
 
   @property
+  def in_sequence(self) -> bool:
+    """The last good 0x6B2 is far enough into an unbroken sequence to count."""
+    return self.streak >= FB_STREAK
+
+  @property
   def fresh(self) -> bool:
-    return self.fast is not None and self.frames_since_fresh <= FB_SEND_FRAMES
+    return self.fast is not None and self.in_sequence and self.frames_since_fresh <= FB_SEND_FRAMES
 
   @property
   def reason(self) -> int | None:
     return self.fast["reason"] if self.fast is not None else None
+
+  @property
+  def cal_id(self) -> int | None:
+    ident = self.pages.get(Page.IDENT)
+    return ident["cal_id"] if ident is not None else None
 
   @property
   def mismatch(self) -> bool:
@@ -211,9 +291,9 @@ class AngleFeedback:
 
   @property
   def ready(self) -> bool:
-    """DRIVE may be sent: a fresh 0x6B2, reference latched, no fault, the right build, no gross mismatch."""
-    return (self.fresh and self.fast["ref_latched"] and not self.fast["fault"] and self.build_ok and not self.build_bad
-            and not self.mismatch)
+    """DRIVE may be sent: a fresh 0x6B2 with ARMED, REF_LATCHED and no FAULT, the right build, no gross mismatch."""
+    return (self.fresh and self.fast["armed"] and self.fast["ref_latched"] and not self.fast["fault"] and self.build_ok
+            and not self.build_bad and not self.mismatch)
 
   @property
   def permanent_fault(self) -> bool:
@@ -239,6 +319,11 @@ class AngleSender:
   def update(self, lat_active: bool, desired_deg: float, wheel_deg: float, v_ego_raw: float, fb: AngleFeedback,
              drive_rejected: bool) -> tuple[int, int]:
     """(mode, target in 0.1 deg) for this frame."""
+    if fb.restarted:
+      # a new telemetry run (counter 0): the EPS came back from a call gap or a stock period and is not
+      # steering. Whatever was held before it does not count, even if the run is already fresh again.
+      self.drive = False
+      self.standby_frames = 0
     if self.drive:
       keep = lat_active and fb.ready and not drive_rejected
       running = fb.reason in DRIVE_REASONS or self.drive_frames < ENGAGE_GRACE_FRAMES
@@ -260,10 +345,10 @@ class AngleSender:
       return MODE_DRIVE, int(round(self.apply_angle_last * DEG_TO_CAN))
 
     # STANDBY: the wheel angle, which the EPS takes as its last accepted target and the panda requires.
-    # The hold counts only frames the EPS is taking: lateral active (the panda passes them), reporting
-    # fresh, latched and fault-free, and not steering. NO_REQUEST alone also follows stock frames, so a
-    # run of them while STANDBY goes out is what says the EPS is armed on this side's frames.
-    taking = lat_active and not drive_rejected and fb.ready and fb.reason == Reason.NO_REQUEST
+    # ARMED in a fresh 0x6B2 (part of fb.ready) is the EPS's own word that it took a STANDBY. The hold
+    # is an extra on top of it, not a replacement: it counts only frames the EPS is taking (lateral
+    # active, so the panda passes them), reporting ready and NO_REQUEST, and starts over on any other.
+    taking = lat_active and not drive_rejected and fb.ready and fb.reason == Reason.NO_REQUEST and not fb.restarted
     self.standby_frames = min(self.standby_frames + 1, 255) if taking else 0
     self.apply_angle_last = wheel_deg
     return MODE_STANDBY, int(np.clip(round(wheel_deg * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))

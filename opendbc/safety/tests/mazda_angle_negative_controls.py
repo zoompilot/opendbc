@@ -5,12 +5,15 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE): each mutant below is a
-deliberate, plausible bug in the angle path. The safety library is rebuilt from a patched copy of
+Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 2): each
+mutant below is a deliberate, plausible bug in the angle path, built from a temp copy (the worktree is
+never edited). The safety library is rebuilt from a patched copy of
 opendbc/safety in a temp dir and the Mazda safety tests run against it; every mutant must make at
 least one test fail. A survivor means the tests are too weak, not that the bug is harmless.
 
-  python -m opendbc.safety.tests.mazda_angle_negative_controls [-j JOBS] [--only NAME ...]
+  python -m opendbc.safety.tests.mazda_angle_negative_controls [-j JOBS] [--only NAME ...] [--all]
+
+--all runs every test against each mutant (no failfast) and lists every test that fails.
 
 (The repo's mutation.py does the same for every operator in every mode, but needs tree_sitter_c.)
 """
@@ -40,10 +43,41 @@ MUTANTS = [
   ("gate_fb_age_doubled", M, "safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE)",
    "safety.mazda_angle_fb_ts) <= (2U * MAZDA_ANGLE_FB_MAX_AGE))"),
   ("gate_fb_age_off_by_one", M, "safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE)", "safety.mazda_angle_fb_ts) < MAZDA_ANGLE_FB_MAX_AGE)"),
-  ("gate_counter_ignored", M, "} else if (follows) {", "} else if (follows || true) {"),
-  ("gate_counter_no_wrap", M, "(counter == ((safety.mazda_angle_fb_counter + 1U) & 0xFU))", "(counter == (safety.mazda_angle_fb_counter + 1U))"),
-  ("gate_ref_latched_ignored", M, "if (!ref_latched || fault) {", "if ((!ref_latched && false) || fault) {"),
-  ("gate_fault_ignored", M, "if (!ref_latched || fault) {", "if (!ref_latched || (fault && false)) {"),
+  # telemetry layout 2: counters, ARMED, freshness
+  ("ctr_next_layout1", M, "(counter == ((safety.mazda_angle_fb_counter % 15U) + 1U))",
+   "(counter == ((safety.mazda_angle_fb_counter + 1U) & 0xFU))"),
+  ("ctr_next_no_wrap", M, "(counter == ((safety.mazda_angle_fb_counter % 15U) + 1U))", "(counter == (safety.mazda_angle_fb_counter + 1U))"),
+  ("ctr_seen_ignored", M, "} else if (safety.mazda_angle_fb_counter_seen && (counter ==", "} else if ((counter =="),
+  ("restart_alone_fresh", M, "        safety.mazda_angle_fb_streak = 1U;", "        safety.mazda_angle_fb_streak = 2U;"),
+  ("restart_continues_sequence", M, "        safety.mazda_angle_fb_streak = 1U;",
+   "        safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 0U);"),
+  ("restart_is_a_jump", M, "if (counter == MAZDA_ANGLE_CTR_RESTART) {", "if (counter == 16U) {"),
+  ("jump_keeps_streak", M, "        safety.mazda_angle_fb_streak = 0U;",
+   "        safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 0U);"),
+  ("streak_one", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    1U"),
+  ("streak_three", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    3U"),
+  ("ok_ignores_streak", M, " && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK);", ";"),
+  ("armed_ignored", M, "safety.mazda_angle_fb_ok = armed && ref_latched", "safety.mazda_angle_fb_ok = (armed || true) && ref_latched"),
+  ("armed_wrong_bit", M, "const bool armed = GET_BIT(msg, 41U);", "const bool armed = GET_BIT(msg, 43U);"),
+  ("gate_ref_latched_ignored", M, "armed && ref_latched && !fault", "armed && (ref_latched || true) && !fault"),
+  ("gate_fault_ignored", M, "armed && ref_latched && !fault", "armed && ref_latched && (!fault || true)"),
+  ("gate_fb_age_layout1", M, "#define MAZDA_ANGLE_FB_MAX_AGE   36000U", "#define MAZDA_ANGLE_FB_MAX_AGE   50000U"),
+  # telemetry layout 2: 0x6B3
+  ("layout_ignored", M, "bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);",
+   "bool status_ok = ((layout == MAZDA_ANGLE_LAYOUT) || true) && (page <= MAZDA_ANGLE_PAGE_LAST);"),
+  ("layout_only_on_ident", M, "bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);",
+   "bool status_ok = ((layout == MAZDA_ANGLE_LAYOUT) || !ident) && (page <= MAZDA_ANGLE_PAGE_LAST);"),
+  ("layout_value_1", M, "#define MAZDA_ANGLE_LAYOUT       0x2U", "#define MAZDA_ANGLE_LAYOUT       0x1U"),
+  ("page_range_ignored", M, "(page <= MAZDA_ANGLE_PAGE_LAST);", "((page <= MAZDA_ANGLE_PAGE_LAST) || true);"),
+  ("build_ignored_on_ident", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD);",
+   "status_ok = status_ok && ((msg->data[4] == MAZDA_ANGLE_BUILD) || true);"),
+  ("build_value_rev1", M, "#define MAZDA_ANGLE_BUILD        0x02U", "#define MAZDA_ANGLE_BUILD        0x01U"),
+  ("build_checked_on_every_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
+   "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && (msg->data[4] == MAZDA_ANGLE_BUILD);"),
+  ("run_may_start_on_any_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
+   "status_ok = status_ok && ((counter != MAZDA_ANGLE_CTR_RESTART) || true);"),
+  ("build_ok_from_any_page", M, "} else if (ident) {\n        safety.mazda_angle_build_ok = true;",
+   "} else if (true) {\n        safety.mazda_angle_build_ok = true;"),
   ("gate_flag_bits_swapped", M, "const bool ref_latched = GET_BIT(msg, 42U);", "const bool ref_latched = GET_BIT(msg, 43U);"),
   ("fb_checksum_ignored", M, "  return ((~sum) & 0xFFU) == (uint32_t)msg->data[7];\n}\n\n// The angle EPS's telemetry",
    "  SAFETY_UNUSED(sum);\n  return true;\n}\n\n// The angle EPS's telemetry"),
@@ -126,7 +160,7 @@ def build(tmp: Path, mutant) -> Path:
   return lib
 
 
-def child(name):
+def child(name, all_failures=False):
   """Build the mutant (or the original for name 'none'), run the tests, exit 0 if they all pass."""
   mutant = None if name == "none" else next(m for m in MUTANTS if m[0] == name)
   with tempfile.TemporaryDirectory() as tmp:
@@ -138,27 +172,29 @@ def child(name):
     from opendbc.safety.tests.libsafety import libsafety_py
     libsafety_py.load(lib)
     suite = unittest.defaultTestLoader.loadTestsFromNames(TEST_MODULES)
-    result = unittest.TextTestRunner(stream=open(os.devnull, "w"), failfast=True).run(suite)
+    result = unittest.TextTestRunner(stream=open(os.devnull, "w"), failfast=not all_failures).run(suite)
     if result.wasSuccessful():
       return 0
-    failed = (result.failures + result.errors)[0][0]
-    print(failed.id())
+    failed = [t.id().rsplit(".", 1)[-1] for t, _ in result.failures + result.errors]
+    print(" ".join(sorted(set(failed))) if all_failures else (result.failures + result.errors)[0][0].id())
     return 1
 
 
 def main():
-  if len(sys.argv) == 3 and sys.argv[1] == "--child":
-    sys.exit(child(sys.argv[2]))
+  if len(sys.argv) in (3, 4) and sys.argv[1] == "--child":
+    sys.exit(child(sys.argv[2], all_failures=len(sys.argv) == 4))
 
   parser = argparse.ArgumentParser()
   parser.add_argument("-j", type=int, default=os.cpu_count() or 1)
   parser.add_argument("--only", nargs="+")
+  parser.add_argument("--all", action="store_true", help="list every failing test, not only the first")
   args = parser.parse_args()
   names = args.only or [m[0] for m in MUTANTS]
   env = dict(os.environ, PYTHONPATH=str(ROOT))
 
   def run(name):
-    r = subprocess.run([sys.executable, "-m", "opendbc.safety.tests.mazda_angle_negative_controls", "--child", name],
+    r = subprocess.run([sys.executable, "-m", "opendbc.safety.tests.mazda_angle_negative_controls", "--child", name,
+                        *(["--all"] if args.all and name != "none" else [])],
                        capture_output=True, text=True, env=env, cwd=ROOT)
     return name, r.returncode, r.stdout.strip().splitlines()[-1] if r.stdout.strip() else r.stderr.strip()[-300:]
 

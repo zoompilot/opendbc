@@ -6,8 +6,10 @@ See the LICENSE.md file in the root directory for more details.
 
 The angle EPS end to end: synthetic CAN through CarInterface.update and apply, every frame through
 the panda's safety model in the angle configuration, and a behavioural stand-in for the M1 EPS that
-answers on 0x6B2 / 0x6B3 as the spec says (protocol_m1.md): it arms on STANDBY, steers on DRIVE once
-armed, reports only while called with angle frames, and can be told to fault or fall silent.
+answers on 0x6B2 / 0x6B3 as the spec says (protocol_m1.md, telemetry layout 2): it arms on STANDBY,
+steers on DRIVE once armed, reports ARMED, sends both frames every 12 ms only in angle mode, starts every
+run (after stock frames or a call gap) with counter 0 and the IDENT page, and can be told to fault or to
+stop being called (a call gap).
 
 The stand-in is not the EPS reference (angle_ref_mazda.py): it does not model the loop, the law or the
 tables, only the contract the controller and the panda depend on.
@@ -35,59 +37,83 @@ def steer_frame(angle_01deg, ctr):
   return bytes(d)
 
 
+PAGE_SEQ = (angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR, angle.Page.LAW, angle.Page.LOOP, angle.Page.MOTOR, angle.Page.TBAR,
+            angle.Page.IDENT)
+
+
 class AngleEpsCar(SimCar):
-  """SimCar with a wheel angle on 0x082 and the M1 EPS's contract."""
+  """SimCar with a wheel angle on 0x082 and the M1 EPS's contract, telemetry layout 2."""
 
   def __init__(self):
     super().__init__()
     self.wheel = 0.          # deg
+    self.stock = True        # the last frame the EPS took was a stock frame: no telemetry
     self.armed = False
     self.drive = False
-    self.called = 0          # frames since the last angle frame
     self.reason = Reason.NO_REQUEST
     self.fault = False
     self.latched = False
-    self.silent = False      # the EPS stops reporting
+    self.silent = False      # a call gap: the EPS's hook is not called, no telemetry, disarmed
     self.inject_fault = False
-    self.fb_ctr = 0
-    self.slow_ctr = 0
+    self.restart = True      # the next telemetry frame starts a run: counter 0, page IDENT
+    self.ctr = 0
+    self.page_ix = len(PAGE_SEQ) - 1  # index of the next page
     self.steer_ctr = 0
     self.tick = 0
+    self.drive_unarmed = 0   # DRIVE frames the EPS got while not armed (MODE_SWITCH_PENDING)
+    self.runs = 0
+
+  def end_run(self):
+    self.armed = self.drive = False
+    self.restart = True
 
   def can(self):
     msgs = [m for m in super().can() if m[0] != 0x082]
     if self.frame % 2 == 0:
       self.steer_ctr = (self.steer_ctr + 1) & 0xF
       msgs.append((0x082, steer_frame(int(round(self.wheel * 10)), self.steer_ctr), 0))
-    # 0x6B2 every 12 ms, 0x6B3 every 24 ms: about 5 of 6 control frames carry one
-    if self.called <= 3 and not self.silent:
-      t_prev, self.tick = self.tick, self.frame * 10 // 12
-      if self.tick != t_prev:
-        self.fb_ctr = (self.fb_ctr + 1) & 0xF
-        theta = int(round(self.wheel * 16)) & 0xFFFF
-        flags = (int(self.drive and self.reason == Reason.STEERING) << 3) | (int(self.latched) << 2) | int(self.fault)
-        b = bytes([theta >> 8, theta & 0xFF, 0, 0, 0, flags, (int(self.reason) << 4) | self.fb_ctr])
-        msgs.append((angle.FB_FAST_ADDR, b + bytes([angle.fb_checksum(angle.FB_FAST_ADDR, b)]), 0))
-        if self.tick % 2 == 0:
-          self.slow_ctr = (self.slow_ctr + 1) & 0xF
-          b = bytes([(angle.LAYOUT_VERSION << 4) | self.slow_ctr, angle.BUILD_ID, 0x7F, 0x7F, 0, 0, 0])
-          msgs.append((angle.FB_SLOW_ADDR, b + bytes([angle.fb_checksum(angle.FB_SLOW_ADDR, b)]), 0))
+    if self.silent:
+      self.end_run()
+    # both frames every 12 ms on the same EPS tick: about 5 of 6 control frames carry a pair
+    t_prev, self.tick = self.tick, self.frame * 10 // 12
+    if self.tick != t_prev and not self.stock and not self.silent:
+      if self.restart:
+        self.restart = False
+        self.ctr = angle.CTR_RESTART
+        self.page_ix = len(PAGE_SEQ) - 1
+        self.runs += 1
+      else:
+        self.ctr = angle.next_counter(self.ctr)
+      # the spec's stage_telemetry: page_ix is the next page, a restart points it at IDENT
+      page = PAGE_SEQ[self.page_ix]
+      self.page_ix = (self.page_ix + 1) % len(PAGE_SEQ)
+      theta = int(round(self.wheel * 16)) & 0xFFFF
+      flags = ((int(self.drive and self.reason == Reason.STEERING) << 3) | (int(self.latched) << 2) |
+               (int(self.armed and not self.fault) << 1) | int(self.fault))
+      b = bytes([theta >> 8, theta & 0xFF, 0, 0, 0, flags, (int(self.reason) << 4) | self.ctr])
+      msgs.append((angle.FB_FAST_ADDR, b + bytes([angle.fb_checksum(angle.FB_FAST_ADDR, b)]), 0))
+      payload = [angle.BUILD_ID, 0x15, 0x0D] if page == angle.Page.IDENT else [0, 0, 0]
+      b = bytes([(angle.LAYOUT_VERSION << 4) | self.ctr, page << 5, 0, 0, *payload])
+      msgs.append((angle.FB_SLOW_ADDR, b + bytes([angle.fb_checksum(angle.FB_SLOW_ADDR, b)]), 0))
     return msgs
 
   def react(self, sends, allowed):
     super().react(sends, allowed)
-    self.called += 1
     for (addr, dat, bus), ok in zip(sends, allowed, strict=True):
       if addr != 0x243 or bus != 0:
         continue
+      if self.silent:
+        continue  # not called: the frame changes nothing
       if not ok:
-        # the panda forwards the camera's stock frame instead: the EPS disarms
-        self.armed = self.drive = False
+        # the panda forwards the camera's stock frame instead: stock mode, the run ends
+        self.stock = True
         self.reason = Reason.NO_REQUEST
+        self.fault = False
+        self.end_run()
         continue
       f = angle.decode_m1(dat)
       assert f["marker"] == angle.MARKER and f["req"] == 0x800, dat.hex()
-      self.called = 0
+      self.stock = False
       self.latched = True
       if self.inject_fault:
         self.fault, self.reason, self.armed, self.drive = True, Reason.JUMP, False, False
@@ -102,6 +128,7 @@ class AngleEpsCar(SimCar):
         self.wheel += (f["target"] / 10. - self.wheel) * 0.3
       else:
         self.reason = Reason.MODE_SWITCH_PENDING
+        self.drive_unarmed += 1
 
 
 def car_control(lat_active, angle_deg):
@@ -112,11 +139,11 @@ def car_control(lat_active, angle_deg):
   return cc.as_reader()
 
 
-def run(phases, v=20.):
+def run(phases, v=20., sim=None):
   """phases: (name, frames, lat_active, desired(i) -> deg, sim setup(sim, i) or None)."""
   ci = stack_interface(CAR.MAZDA_CX5_2022, car_fw=eps_fw(ANGLE_FW))
   assert ci.CP.flags & MazdaFlags.ANGLE_EPS
-  sim = AngleEpsCar()
+  sim = AngleEpsCar() if sim is None else sim
   sim.state.update(v=v, gear=D, brake=False, armed=True)
   safety = libsafety_py.libsafety
   safety.set_current_safety_param_sp(0)
@@ -146,7 +173,7 @@ def run(phases, v=20.):
       records.append({"phase": name, "i": i, "mode": f["mode"], "target": f["target"], "ok": lkas[0][1], "frame": f, "dat": lkas[0][0],
                       "torque_can": actuators.torqueOutputCan, "angle_out": actuators.steeringAngleDeg,
                       "fault_temp": cs.steerFaultTemporary, "fault_perm": cs.steerFaultPermanent, "wheel": cs.steeringAngleDeg,
-                      "panda_lat": safety.get_controls_allowed()})
+                      "panda_lat": safety.get_controls_allowed(), "eps_runs": sim.runs, "eps_armed": sim.armed})
       sim.react(sends, allowed)
   return records
 
@@ -224,3 +251,37 @@ class TestAngleStack:
     recs = run([("engage", 400, True, _sine(200., 50), None)], v=25.)
     assert all(r["ok"] for r in recs)
     assert any(r["mode"] == angle.MODE_DRIVE for r in recs)
+
+  def test_engage_waits_for_armed(self):
+    # the first DRIVE comes only after a fresh 0x6B2 with ARMED, and the EPS never gets a DRIVE it is not armed for
+    sim = AngleEpsCar()
+    recs = run([("idle", 50, False, lambda i: 0., None), ("engaged", 300, True, _sine(5., 150), None)], sim=sim)
+    engaged = phase(recs, "engaged")
+    first_drive = next(i for i, r in enumerate(engaged) if r["mode"] == angle.MODE_DRIVE)
+    assert all(r["eps_armed"] for r in engaged[first_drive - angle.STANDBY_HOLD_FRAMES:first_drive])
+    assert sim.drive_unarmed == 0
+    # idle was stock mode (the panda refused every frame): the engaged run started at counter 0
+    assert sim.runs == 1
+
+  def test_call_gap_resume(self):
+    # the EPS stops being called mid-drive and comes back: the controller drops to STANDBY, the new run
+    # starts at counter 0 disarmed, and DRIVE returns only after a STANDBY armed it and the hold ran again
+    sim = AngleEpsCar()
+
+    def gap(sim, i):
+      sim.silent = True
+
+    def back(sim, i):
+      sim.silent = False
+    recs = run([("engage", 200, True, _sine(5., 200), None), ("gap", 30, True, _sine(5., 200), gap),
+                ("resume", 200, True, _sine(5., 200), back)], sim=sim)
+    assert all(r["ok"] for r in recs if r["phase"] != "idle")
+    gap_recs, resume = phase(recs, "gap"), phase(recs, "resume")
+    drop = next(r["i"] for r in gap_recs if r["mode"] == angle.MODE_STANDBY)
+    assert drop <= angle.FB_SEND_FRAMES + 2
+    assert all(r["mode"] == angle.MODE_STANDBY for r in gap_recs[drop:])
+    assert resume[-1]["eps_runs"] == 2
+    first_drive = next(r["i"] for r in resume if r["mode"] == angle.MODE_DRIVE)
+    assert first_drive >= angle.STANDBY_HOLD_FRAMES + 1
+    assert all(r["mode"] == angle.MODE_DRIVE for r in resume[first_drive:])
+    assert sim.drive_unarmed == 0
