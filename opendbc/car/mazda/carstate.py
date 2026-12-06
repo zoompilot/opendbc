@@ -132,6 +132,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.angle_unpressed_frames = ANGLE_STOCK_OVERRIDE_FRAMES  # frames since steeringPressed (none yet)
     self.angle_inhibit_origin_speed: float | None = None  # vEgoRaw where the stock inhibit (0x241 block / STOCK_INHIBIT) began
     self.angle_inhibit_frames = 0    # frames since it began, or since the last steeringPressed in it
+    self.angle_pressed = False       # steeringPressed with the angle EPS's hysteresis
+    self.angle_press_on_frames = 0
+    self.angle_press_off_frames = 0
     self.angle_auth_clipped = False   # the EPS's authority table has limited the steering for about 0.5 s (AUTH_CLIP)
     self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
 
@@ -153,6 +156,17 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # that acknowledged our programming request has left its application, so a shorter one does.
     guard = STOCK_RADAR_ACK_GUARD_FRAMES if self.radar_programming_acked else STOCK_RADAR_GUARD_FRAMES
     return self.radar_bus_healthy and self.stock_radar_silent_frames >= guard
+
+  def update_angle_pressed(self, torque: float) -> bool:
+    """steeringPressed on the angle EPS, with hysteresis in level and time (values.py ANGLE_PRESS_*)."""
+    p = self.params
+    self.angle_press_on_frames = self.angle_press_on_frames + 1 if torque > p.ANGLE_PRESS_ON else 0
+    self.angle_press_off_frames = self.angle_press_off_frames + 1 if torque < p.ANGLE_PRESS_OFF else 0
+    if not self.angle_pressed and self.angle_press_on_frames >= round(p.ANGLE_PRESS_ON_T / DT_CTRL):
+      self.angle_pressed = True
+    elif self.angle_pressed and self.angle_press_off_frames >= round(p.ANGLE_PRESS_OFF_T / DT_CTRL):
+      self.angle_pressed = False
+    return self.angle_pressed
 
   def update_lkas_arming(self, lkas_setting_invalid: bool) -> None:
     # Armed on the setting's return (self.lkas_setting_invalid is still last frame's) until the EPS
@@ -236,6 +250,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.steeringAngleDeg = cp.vl["STEER"]["STEER_ANGLE"]
     ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD, 5)
+    if self.angle_eps:
+      ret.steeringPressed = self.update_angle_pressed(abs(ret.steeringTorque))
 
     ret.steeringTorqueEps = cp.vl["STEER_TORQUE"]["STEER_TORQUE_MOTOR"]
     ret.steeringRateDeg = cp.vl["STEER_RATE"]["STEER_ANGLE_RATE"]

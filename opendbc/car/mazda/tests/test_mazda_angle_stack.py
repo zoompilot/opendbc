@@ -288,7 +288,7 @@ def run(phases, v=20., sim=None, controlsd=False, pause=None):
                       "meas_offset": cast(CarState, ci.CS).angle_fb.meas_offset, "can_valid": cs.canValid,
                       "lat": lat, "t_us": sim.frame * 10_000, "auth_clipped": cast(CarState, ci.CS).angle_auth_clipped,
                       "v_ego": cs.vEgo, "standstill": cs.standstill, "reason": sim.reason, "eps_drive": sim.drive,
-                      "cause": ci.CC.angle_sender.cause})
+                      "cause": ci.CC.angle_sender.cause, "pressed": cs.steeringPressed})
       sim.react(sends, allowed)
   return records
 
@@ -773,3 +773,25 @@ class TestStopAndGo:
     # 0.3 m/s to the EPS steering: the stock gate's 3.0 s at 1 km/h, then the re-arm (3.64 s measured)
     assert 3.0 <= (steer - i03) * DT_CTRL <= 4.0
     assert all(r["mode"] == angle.MODE_DRIVE for r in pull[drive:])
+
+
+class TestSteeringPressed:
+  """Rev 2.4 item 7d: steeringPressed on the angle EPS with hysteresis from the 0x240 statistics (values.py ANGLE_PRESS_*)."""
+
+  def _run(self, torque):
+    def setup(s, i):
+      s.state["driver_torque"] = torque(i)
+    return run([("x", 300, True, lambda i: 0., setup)], controlsd=True)
+
+  def test_hands_off_runs_are_not_presses(self):
+    # the longest hands-off run over 15 counts on the dev routes: 0.42 s
+    recs = self._run(lambda i: 25 if 50 <= i < 92 else 0)
+    assert not any(r["pressed"] for r in recs)
+
+  def test_press_and_release(self):
+    recs = self._run(lambda i: 25 if 50 <= i < 200 else (12 if 200 <= i < 230 else 0))
+    on = next(r["i"] for r in recs if r["pressed"])
+    assert 50 + 48 <= on <= 50 + 53
+    # 12 counts is between the levels: still pressed; under 10 for 0.2 s: released
+    off = next(r["i"] for r in recs[on:] if not r["pressed"])
+    assert 230 + 18 <= off <= 230 + 23

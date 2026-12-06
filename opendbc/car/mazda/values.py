@@ -91,6 +91,16 @@ class CarControllerParams:
   ANGLE_STOCK_GATE_SPEED = 1.0 * CV.KPH_TO_MS
   ANGLE_STOCK_GATE_T = 3.5
   ANGLE_STOCK_OVERRIDE_T = 5.0
+  # steeringPressed on the angle EPS (report-only: the EPS's override law owns the wheel; openpilot reads it for its
+  # own logic, lane-change nudges, saturation). Hysteresis from 0x240 statistics (eps_angle override/tables dist_runs.md,
+  # dev routes, the law input in 0x240 counts): hands-off with the EPS steering, runs over 15 counts come 27 times an
+  # hour and last at most 104 ticks (0.42 s), over 10 at most 107 (0.43 s); a driver steering stays over 15 for 1.5 s
+  # at p99 of its runs. So: pressed after ANGLE_PRESS_ON_T over ANGLE_PRESS_ON, released after ANGLE_PRESS_OFF_T under
+  # ANGLE_PRESS_OFF. The torque path's 5-frame debounce at 15 would have reported those hands-off runs as presses.
+  ANGLE_PRESS_ON = 15
+  ANGLE_PRESS_ON_T = 0.5
+  ANGLE_PRESS_OFF = 10
+  ANGLE_PRESS_OFF_T = 0.2
   # openpilot's own frames count as reaching the EPS while the panda returned one (src 128) in this long
   ANGLE_OWN_FRAME_T = 0.1
 
