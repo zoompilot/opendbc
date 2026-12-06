@@ -360,9 +360,30 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       while self._standby(w):
         n += 1
         self.assertLess(n, 20)
+        # inside the open window too: 0x440 stays the camera's
+        self.assertFalse(self._tx(libsafety_py.make_CANPacket(0x440, 0, bytes(8))))
       # 10 ms a frame: the last DRIVE at 0, the refused DRIVE at 10 and STANDBY off the wheel at 20 ms, then
       # STANDBY at 30 to 100 ms
       self.assertEqual(n, 8)
+
+  def test_release_is_a_subset_of_the_inactive_rule(self):
+    # P8 (owner decision 1): the 100 ms window passes only frames the generic inactive-angle rule (the STANDBY openpilot
+    # may always send while it controls) passes: same wheel, same target, never more
+    passed = 0
+    for wheel in (0., -12.3, 25.6, 469.9, -470., 476.):
+      w = round(wheel * self.DEG_TO_CAN)
+      for target in sorted({w + d for d in (-30, -3, -2, -1, 0, 1, 2, 3, 30)} | {4700, -4700, 4701, -4701}):
+        self._reset_speed_measurement(20)
+        self._reset_angle_measurement(wheel)
+        self.safety.set_controls_allowed(True)
+        generic = self._standby(target)
+        self.safety.safety_a.state.rt_angle_msgs = self.safety.safety_b.state.rt_angle_msgs = 0
+        self._steer_then_drop(0.)
+        self._reset_angle_measurement(wheel)
+        window = self._standby(target)
+        self.assertTrue(generic or not window, (wheel, target))
+        passed += window
+    self.assertGreater(passed, 6)
 
   def test_release_window_boundary(self):
     for dt, ok in ((10000, True), (100000, True), (100001, False), (1000000, False)):

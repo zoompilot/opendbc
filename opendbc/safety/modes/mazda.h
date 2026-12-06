@@ -498,8 +498,9 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   }
 
   // Run after steering checks, which reset rate-limit state while disengaged.
+  // (angle_release is only ever set for a 0x243 frame above: 0x440 stays the camera's whenever openpilot is not controlling)
   if ((msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN) || msg_matches(msg, MAZDA_LKAS_HUD, MAZDA_MAIN)) && !mazda_openpilot_controlling() &&
-      !(angle_release && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN))) {
+      !angle_release) {
     tx = false;
   }
 

@@ -112,8 +112,14 @@ MUTANTS = [
    "true"),
   ("release_200ms", M, "#define MAZDA_ANGLE_RELEASE_MAX 100000U", "#define MAZDA_ANGLE_RELEASE_MAX 200000U"),
   ("release_ignores_camera", M, "    safety.mazda_angle_release_open = false;\n", ""),
-  # (dropping "!drive" or the 0x243 match from the release condition is equivalent: DRIVE without controls is
-  # already a controls_violation in steer_angle_cmd_checks_vm, and angle_release is only set for 0x243)
+  # (dropping "!drive" from the release condition is equivalent: DRIVE without controls is already a
+  # controls_violation in steer_angle_cmd_checks_vm. angle_release is only set for 0x243, so the release exception
+  # carries no 0x243 match of its own; the next mutant lets the window pass 0x440 too)
+  # P8: the window may only pass what the generic inactive-angle rule passes
+  ("release_skips_inactive_rule", M, "if (!frame_valid || rate_violation || vm_violation ||",
+   "if (!frame_valid || rate_violation || (vm_violation && !angle_release) ||"),
+  ("release_passes_0x440", M, "      !angle_release) {",
+   "      !(angle_release || (safety.mazda_angle_release_open && msg_matches(msg, MAZDA_LKAS_HUD, MAZDA_MAIN)))) {"),
   ("release_without_steering", M, "      angle_release = !drive && safety.mazda_angle_release_open &&",
    "      angle_release = !drive &&"),
   ("release_always_open", M, "    if (mazda_openpilot_controlling()) {\n      safety.mazda_angle_release_ts = safety_ts;",
