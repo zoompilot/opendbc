@@ -1790,7 +1790,9 @@ class TestTrackingMonitor:
     modes = [m for m, _ in out]
     drop = modes.index(angle.MODE_STANDBY)
     # the plan leaves 5 deg + 10 % after about 0.6 s; past the 1 s hold-off, 1.5 s of frames in a row
-    assert 0.9 * (angle.TRACK_HOLDOFF_S + angle.TRACK_TRIP_S) * 100 <= drop <= (angle.TRACK_HOLDOFF_S + angle.TRACK_TRIP_S) * 100 + 5
+    # (the brief's numbers: hold-off about 1 s, trip about 1.5 s)
+    assert angle.TRACK_HOLDOFF_S == 1.0 and angle.TRACK_TRIP_S == 1.5 and angle.TRACK_BLOCK_S == 1.0
+    assert 225 <= drop <= 255
     assert self.causes[drop] == angle.Cause.TRACKING
     back = drop + modes[drop:].index(angle.MODE_DRIVE)
     assert back - drop >= angle.TRACK_BLOCK_S * 100
