@@ -58,6 +58,12 @@ MUTANTS = [
   ("jump_keeps_streak", M, "        safety.mazda_angle_fb_streak = 0U;",
    "        safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 0U);"),
   ("streak_one", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    1U"),
+  # revision 2.5: every reason-12 0x6B2 has counter 0 and ARMED 0, anything else is sticky
+  ("gap_rule_removed", M, "safety.mazda_angle_build_bad = true;\n      }\n      if (counter == MAZDA_ANGLE_CTR_RESTART) {",
+   "safety.mazda_angle_build_bad = false;\n      }\n      if (counter == MAZDA_ANGLE_CTR_RESTART) {"),
+  ("gap_armed_ignored", M, "((counter != MAZDA_ANGLE_CTR_RESTART) || armed)", "((counter != MAZDA_ANGLE_CTR_RESTART) || false)"),
+  ("gap_ctr_ignored", M, "((counter != MAZDA_ANGLE_CTR_RESTART) || armed)", "(false || armed)"),
+  ("gap_reason_13", M, "#define MAZDA_ANGLE_REASON_CALL_GAP 12U", "#define MAZDA_ANGLE_REASON_CALL_GAP 13U"),
   ("streak_three", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    3U"),
   ("armed_ignored", M, "|| !armed || !ref_latched || fault) {", "|| (!armed && false) || !ref_latched || fault) {"),
   ("armed_wrong_bit", M, "const bool armed = GET_BIT(msg, 41U);", "const bool armed = GET_BIT(msg, 43U);"),

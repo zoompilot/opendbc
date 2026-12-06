@@ -623,9 +623,11 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.assertFalse(self._gate_case(f))
 
   def test_gate_reason_is_the_controllers(self):
-    # the panda gates on the flags only; the controller reads REASON
+    # the panda gates on the flags only; the controller reads REASON. Reason 12 is the exception (revision 2.5): it
+    # must come with counter 0 and ARMED 0, which these continuing, armed frames break (test_gate_event_reasons)
     for reason in range(16):
-      self.assertTrue(self._gate_case(lambda r=reason: (self._slow(), [self._fast(reason=r) for _ in range(3)])))
+      if reason != m1.Reason.CALL_GAP:
+        self.assertTrue(self._gate_case(lambda r=reason: (self._slow(), [self._fast(reason=r) for _ in range(3)])), reason)
 
   # ---- 0x6B3: LAYOUT 4 on every frame, BUILD on IDENT, a run starts on IDENT, sticky ----
   def test_gate_no_ident(self):
@@ -670,6 +672,28 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.assertFalse(self._gate_case(lambda: (self._arm(), self._slow(counter=0), self._fast_ctr(0, reason=12, armed=False))))
     self.assertFalse(self._gate_case(lambda: (self._arm(), self._slow(counter=0), self._fast_ctr(0, reason=12, armed=True))))
     self.assertFalse(self._gate_case(lambda: (self._arm(), self._fast(reason=13, armed=False))))
+    # a well-formed reason-12 frame (counter 0, ARMED 0) is a restart like any other: the run after it is fresh again,
+    # after one or many of them (revision 2.5: the number of counter-0 frames is never counted)
+    for zeros in (1, 2, 101):
+      def gaps(zeros=zeros):
+        self._arm()
+        for _ in range(zeros):
+          self._slow(counter=0)
+          self._fast_ctr(0, reason=12, armed=False)
+        [self._fast() for _ in range(2)]
+      self.assertTrue(self._gate_case(gaps), zeros)
+
+  def test_gate_gap_frame_breaking_the_rule_is_sticky(self):
+    # revision 2.5: every reason-12 0x6B2 has counter 0 and ARMED 0. One with ARMED 1 or another counter is a firmware
+    # this mode does not speak: no DRIVE for good, even after a clean run (as a wrong build)
+    for ctr, armed in ((0, True), (1, False), (5, False), (5, True), (15, False)):
+      def bad(ctr=ctr, armed=armed):
+        self._arm()
+        self._slow(counter=ctr, page=angle.Page.IDENT if ctr == 0 else angle.Page.LOOP)
+        self._fast_ctr(ctr, reason=12, armed=armed)
+        self._restart()
+        [self._fast() for _ in range(3)]
+      self.assertFalse(self._gate_case(bad), (ctr, armed))
 
   def test_gate_build_byte_only_on_ident(self):
     # byte 4 is payload on every other page: any value there is fine

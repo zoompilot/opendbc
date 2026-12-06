@@ -71,6 +71,9 @@
 // as fresh only as the second frame of an unbroken sequence or later; counter 0 counts as the first.
 #define MAZDA_ANGLE_CTR_RESTART  0U
 #define MAZDA_ANGLE_FB_STREAK    2U
+// 0x6B2 REASON 12 CALL_GAP (revision 2.5): always counter 0, page IDENT and ARMED 0. Any other is a firmware this mode
+// does not speak (sticky). How many counter-0 frames start a run is never counted: one or many are all legal.
+#define MAZDA_ANGLE_REASON_CALL_GAP 12U
 
 // Keep SET/RES intent fresh until PEDALS reports engagement.
 #define MAZDA_ENGAGE_BTN_WINDOW 10U
@@ -174,6 +177,10 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       const bool fault = GET_BIT(msg, 40U);
       const bool armed = GET_BIT(msg, 41U);
       const bool ref_latched = GET_BIT(msg, 42U);
+      const uint8_t reason = msg->data[6] >> 4;
+      if ((reason == MAZDA_ANGLE_REASON_CALL_GAP) && ((counter != MAZDA_ANGLE_CTR_RESTART) || armed)) {
+        safety.mazda_angle_build_bad = true;
+      }
       if (counter == MAZDA_ANGLE_CTR_RESTART) {
         // resumed after a call gap or a stock period: nothing before it counts, a new sequence starts here
         safety.mazda_angle_fb_streak = 1U;

@@ -104,7 +104,8 @@ class Reason(IntEnum):
   CAL_INVALID = 10        # never clears on the EPS
   SPEED_INVALID = 11      # the EPS does not trust its speed (0xFFF8A168): gated to zero, not latched, stays ARMED
   # revision 2.4: a call gap the EPS did not predict, on the first call after it: disarmed, slot 0, both frames at once
-  # with counter 0 and IDENT (a new run). Needs STANDBY then DRIVE
+  # with counter 0 and IDENT (a new run). Needs STANDBY then DRIVE. Revision 2.5: every reason-12 frame has counter 0,
+  # page IDENT and ARMED 0; one that does not is a firmware this code does not speak (AngleFeedback.protocol_bad)
   CALL_GAP = 12
   # revision 2.4: a state word outside its invariant: slot 0, disarmed, both frames at once with the ordinary counter;
   # the block re-initialises on the next call (counter 0, reference re-latch)
@@ -136,6 +137,8 @@ class Cause(IntEnum):
   TRACKING = 16           # this side's tracking monitor tripped: STANDBY, no DRIVE for TRACK_BLOCK_S (temporary)
   BUILD_OLD = 17          # an IDENT page with a BUILD older than BUILD_ID: the EPS needs this side's firmware
   BUILD_NEW = 18          # an IDENT page with a BUILD newer than BUILD_ID: this side needs the EPS's software
+  CAL_INVALID = 19        # reason 10 with FAULT: the EPS refuses its own calibration block, never clears (permanent)
+  PROTOCOL = 20           # a reason-12 0x6B2 with a counter other than 0 or ARMED 1: not revision 2.5's EPS (permanent)
 
 # ---- the panda's row: mazda.h MAZDA_ANGLE_LIMITS / MAZDA_ANGLE_PARAMS, the spec's consts.panda_row() ----
 # The EPS clamp and jump rows were generated never tighter than this model, so the panda is the
@@ -465,7 +468,10 @@ class AngleFeedback:
   must never count toward canValid, and their checksum and counter are checked here exactly as the
   panda checks them (mazda.h mazda_angle_rx_unchecked):
   - a frame counts only with a good checksum and length;
-  - counter 0 starts a new run: everything before it stops counting (freshness, the engage hold);
+  - counter 0 starts a new run: everything before it stops counting (freshness, the engage hold). A run starts with
+    one or more counter-0 frames (revision 2.5): each one restarts again, and their number is never counted;
+  - every reason-12 (CALL_GAP) 0x6B2 has counter 0 and ARMED 0 (and its 0x6B3, counter 0 too, is IDENT): any other
+    is sticky (protocol_bad), like a build this code does not speak;
   - a counter that is neither 0 nor next(previous) is a missed or repeated frame;
   - a 0x6B2 is fresh only as the FB_STREAK-th frame of an unbroken sequence or later (counter 0 counts
     as the first), and only its own flags count: ARMED, REF_LATCHED, FAULT.
@@ -492,6 +498,8 @@ class AngleFeedback:
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
     self.bad_build: int | None = None # the BUILD of the first IDENT page with another BUILD (same LAYOUT)
     self.cal_bad = False              # an IDENT page with a CAL_ID not in CAL_IDS: sticky
+    self.cal_invalid = False          # a 0x6B2 with FAULT and reason CAL_INVALID: sticky (the EPS never clears it)
+    self.protocol_bad = False         # a reason-12 0x6B2 with counter not 0 or ARMED 1: sticky
     self.call_gaps = 0                # 0x6B2 with reason CALL_GAP / STATE_FAULT this ignition, for logs
     self.state_faults = 0
     self.mismatch_frames = 0
@@ -543,6 +551,12 @@ class AngleFeedback:
       self.counter = c
       self.seen = True
       self.fast = fast
+      if fast["reason"] == Reason.CALL_GAP and (c != CTR_RESTART or fast["armed"]):
+        if not self.protocol_bad:
+          carlog.error({"event": "mazdaAngleEpsGapFrameBad", "counter": c, "armed": fast["armed"]})
+        self.protocol_bad = True
+      if fast["fault"] and fast["reason"] == Reason.CAL_INVALID:
+        self.cal_invalid = True
       if fast["reason"] in (Reason.CALL_GAP, Reason.STATE_FAULT):
         # revision 2.4: the EPS has already dropped to slot 0 and disarmed on this frame (ARMED 0 ends DRIVE here and
         # in the panda); a call gap also started a new run (counter 0). Logged: neither should happen on a healthy EPS.
@@ -672,7 +686,7 @@ class AngleFeedback:
     """The EPS's side, what the panda also checks: a fresh 0x6B2 with ARMED, REF_LATCHED and no FAULT, the
     right build; and no gross mismatch."""
     return (self.fresh and self.fast["armed"] and self.fast["ref_latched"] and not self.fast["fault"] and self.build_ok
-            and not self.build_bad and not self.cal_bad and not self.mismatch)
+            and not self.build_bad and not self.cal_bad and not self.protocol_bad and not self.cal_invalid and not self.mismatch)
 
   @property
   def ready(self) -> bool:
@@ -713,10 +727,14 @@ class AngleFeedback:
     if self.bad_build is not None:
       # the EPS's software and this side's are from different revisions: which one to update
       return Cause.BUILD_OLD if self.bad_build < BUILD_ID else Cause.BUILD_NEW
+    if self.protocol_bad:
+      return Cause.PROTOCOL
     if self.build_bad or not self.build_ok:
       return Cause.BUILD
     if self.cal_bad:
       return Cause.CAL_UNKNOWN
+    if self.cal_invalid:
+      return Cause.CAL_INVALID
     if self.eps_event is not None:
       return self.eps_event
     if not self.fresh:
@@ -757,10 +775,9 @@ class AngleFeedback:
 
   @property
   def permanent_fault(self) -> bool:
-    """Nothing this ignition can fix: a build or layout this code does not speak, a calibration not on the list, or a
-    calibration the EPS refuses (CAL_INVALID)."""
-    return (self.build_bad or self.cal_bad or
-            (self.fast is not None and self.fast["fault"] and self.fast["reason"] == Reason.CAL_INVALID))
+    """Nothing this ignition can fix: a build or layout this code does not speak, a reason-12 frame that breaks the
+    counter rule, a calibration not on the list, or a calibration the EPS refuses (CAL_INVALID)."""
+    return self.build_bad or self.protocol_bad or self.cal_bad or self.cal_invalid
 
 
 # ---- the host tracking monitor (rev24 item 7a: rev22_checks/rev24 mon24.py on the tuned loop's simulated tracking) ----

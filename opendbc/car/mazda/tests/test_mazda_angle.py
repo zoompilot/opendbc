@@ -606,7 +606,17 @@ class TestFeedback:
   def test_cal_invalid_is_permanent(self):
     fb = _ready_fb()
     _feed(fb, [(angle.FB_FAST_ADDR, fast(3, Reason.CAL_INVALID, fault=True, armed=False))])
-    assert fb.permanent_fault
+    assert fb.permanent_fault and fb.cause == angle.Cause.CAL_INVALID
+    # its own cause (rev 2.5 item 5), not EPS_FAULT, and sticky: a later good frame, a new run, or no telemetry at all
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(4))])
+    assert fb.permanent_fault and not fb.ready and not fb.eps_ready and fb.cause == angle.Cause.CAL_INVALID
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(0)), (angle.FB_FAST_ADDR, fast(0))])
+    _feed(fb, [], dt=1.)
+    assert fb.permanent_fault and fb.cause == angle.Cause.CAL_INVALID
+    # reason 10 without FAULT is not the EPS's refusal of its calibration
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(3, Reason.CAL_INVALID))])
+    assert not fb.permanent_fault and fb.cause != angle.Cause.CAL_INVALID
     fb = _ready_fb()
     _feed(fb, [(angle.FB_FAST_ADDR, fast(3, Reason.JUMP, fault=True, armed=False))])
     assert not fb.permanent_fault and not fb.ready
@@ -1707,14 +1717,12 @@ class TestRevision24:
       assert r.step(reason=Reason.STEERING)[0] == angle.MODE_DRIVE
     return r
 
-  @pytest.mark.parametrize("armed", [False, True])
-  def test_call_gap_ends_drive_and_rearms(self, armed):
-    # reason 12 comes on a restart frame (counter 0, IDENT): ARMED 0 as protocol_m1.md says, or ARMED 1 where that call
-    # also took a STANDBY (spec golden alias50, ticks 200 and 670). Either way: STANDBY at once, named, then the run
-    # restarts and DRIVE needs the reference estimate and the STANDBY hold again
+  def test_call_gap_ends_drive_and_rearms(self):
+    # reason 12 comes on a restart frame (counter 0, IDENT, ARMED 0; revision 2.5 always disarms on it): STANDBY at
+    # once, named, then the run restarts and DRIVE needs the reference estimate and the STANDBY hold again
     r = self._engaged()
     r.fb.add_frame(angle.FB_SLOW_ADDR, slow(0))
-    assert r.restart(reason=Reason.CALL_GAP, armed=armed) == (angle.MODE_STANDBY, 0)
+    assert r.restart(reason=Reason.CALL_GAP, armed=False) == (angle.MODE_STANDBY, 0)
     assert r.s.cause == angle.Cause.CALL_GAP and r.fb.cause == angle.Cause.CALL_GAP and r.fb.call_gaps == 1
     assert not r.fb.ready and not r.fb.permanent_fault
     r.ctr = 0   # the run's second counter-0 frame
@@ -1742,10 +1750,41 @@ class TestRevision24:
     assert reason not in angle.DRIVE_REASONS
     r = self._engaged()
     # even with the flags right and the counter continuing (not a frame the spec sends), and inside the engage grace,
-    # the reason alone ends DRIVE at once
+    # the reason alone ends DRIVE at once. For reason 12 that frame also breaks the revision 2.5 rule: refused for good
     assert r.s.drive_frames < angle.ENGAGE_GRACE_FRAMES
     assert r.step(reason=reason)[0] == angle.MODE_STANDBY
-    assert r.s.cause == {Reason.CALL_GAP: angle.Cause.CALL_GAP, Reason.STATE_FAULT: angle.Cause.STATE_FAULT}[reason]
+    assert r.s.cause == {Reason.CALL_GAP: angle.Cause.PROTOCOL, Reason.STATE_FAULT: angle.Cause.STATE_FAULT}[reason]
+    assert r.fb.permanent_fault == (reason == Reason.CALL_GAP)
+
+  @pytest.mark.parametrize("ctr,armed", [(0, True), (5, False), (5, True), (15, False)])
+  def test_gap_frame_breaking_the_rule_is_sticky(self, ctr, armed):
+    # revision 2.5 (car-port finding 1 and 2): every reason-12 frame has counter 0 and ARMED 0. One that does not is not
+    # the 2.5 EPS: refused for good, like a wrong build, whatever comes after it
+    r = self._engaged()
+    r.fb.add_frame(angle.FB_SLOW_ADDR, slow(ctr, Page.IDENT if ctr == 0 else Page.LOOP))
+    r.ctr = ctr
+    assert r.step(reason=Reason.CALL_GAP, armed=armed)[0] == angle.MODE_STANDBY
+    assert r.fb.protocol_bad and r.fb.permanent_fault and r.fb.cause == angle.Cause.PROTOCOL
+    r.restart(reason=Reason.NO_REQUEST)
+    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.REF_OFFSET_SAMPLES + 4 * angle.STANDBY_HOLD_FRAMES)]
+    assert angle.MODE_DRIVE not in modes and r.fb.cause == angle.Cause.PROTOCOL
+
+  @pytest.mark.parametrize("zeros", [1, 2, 3, 101])
+  def test_any_number_of_restart_frames(self, zeros):
+    # revision 2.5: a run starts with one or more counter-0 frames (rev24 stress: 101 in a row, each reason 12); none is
+    # fresh, the counter-1 frame after the last is the first that can be, and the number is never counted
+    r = self._engaged()
+    r.fb.add_frame(angle.FB_SLOW_ADDR, slow(0))
+    runs = r.fb.restarts
+    for _ in range(zeros):
+      r.ctr = 0
+      assert r.step(reason=Reason.CALL_GAP, armed=False)[0] == angle.MODE_STANDBY
+      assert not r.fb.fresh and not r.fb.permanent_fault
+    assert r.fb.call_gaps == zeros and r.fb.restarts == runs + 1
+    r.step(reason=Reason.NO_REQUEST)
+    assert r.fb.fresh and r.fb.counter == 1 and not r.fb.permanent_fault
+    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES + 1)]
+    assert modes[-1] == angle.MODE_DRIVE
 
   def test_event_cause_ages_out(self):
     r = self._engaged()
