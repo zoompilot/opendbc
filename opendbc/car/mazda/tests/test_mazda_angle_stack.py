@@ -642,3 +642,38 @@ class TestFaultHolds:
     # the panda not letting openpilot own 0x243: the EPS is silent by design, no frame of openpilot's is returned
     recs = run([("engage", 400, True, lambda i: 2., None), ("off", 600, False, lambda i: 2., None)], controlsd=True)
     assert not any(r["fault_temp"] for r in recs)
+
+
+def _angle_state(CS):
+  """CarState's angle attributes and the feedback's, as plain values (objects by their own plain attributes)."""
+  def plain(o, depth=0):
+    if isinstance(o, (bool, int, float, str, bytes, type(None))):
+      return o
+    if isinstance(o, (list, tuple)):
+      return tuple(plain(x, depth + 1) for x in o)
+    if isinstance(o, dict):
+      return tuple(sorted((str(k), plain(v, depth + 1)) for k, v in o.items()))
+    if hasattr(o, "__dict__") and depth < 3:
+      return plain(vars(o), depth + 1)
+    return repr(type(o))
+  keys = sorted(k for k in vars(CS) if "angle" in k or k in ("eps_speed", "sas_deg"))
+  return keys, plain({k: vars(CS)[k] for k in keys})
+
+
+def test_controller_writes_nothing_into_carstate():
+  # P6: the angle controller's state stays in the controller; carstate's angle attributes (and the feedback) are the bus
+  from opendbc.car.mazda import carcontroller
+  seen = []
+  orig = carcontroller.CarController.update
+
+  def update(self, CC, CC_SP, CS, now_nanos):
+    before = _angle_state(CS)
+    r = orig(self, CC, CC_SP, CS, now_nanos)
+    seen.append(before == _angle_state(CS) and not hasattr(CS, "angle_cause"))
+    return r
+  carcontroller.CarController.update = update
+  try:
+    run([("engage", 300, True, _sine(5., 100), None), ("off", 50, False, lambda i: 0., None)])
+  finally:
+    carcontroller.CarController.update = orig
+  assert len(seen) == 350 and all(seen)

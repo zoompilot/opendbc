@@ -130,7 +130,6 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.angle_own_age = ANGLE_OWN_FRAME_FRAMES   # frames since the last of them
     self.angle_rolling_frames = 0    # frames in a row with ENGINE_DATA at ANGLE_STOCK_GATE_SPEED or more
     self.angle_unpressed_frames = ANGLE_STOCK_OVERRIDE_FRAMES  # frames since steeringPressed (none yet)
-    self.angle_cause = 0         # angle.Cause: why DRIVE is not available (set by the controller), for an alert
     self.angle_auth_clipped = False   # the EPS's authority table has limited the steering for about 0.5 s (AUTH_CLIP)
     self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
 
