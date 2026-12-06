@@ -164,6 +164,14 @@ The EPS leaves its LKAS state 6 below 0.5 km/h of the 0x202 speed and comes back
 
 The sender holds STANDBY at the wheel through it (`latActive` drops at 0.3 m/s, and DRIVE needs a fresh ARMED, which the EPS does not give while inhibited), and re-arms through STANDBY with the first DRIVE target at the measured angle. Stack harness, stop then 3 s then a pull-away at 1.5 m/s^2 with the plan turning from the first frame: 3.64 s from 0.3 m/s to the EPS steering, nothing refused by the panda, no fault, EPS reasons 8 then 1 then 0.
 
+## Host-side additions (rev 2.4 port round)
+
+- Tracking monitor (`angle.TrackingMonitor`): from 1 s after DRIVE starts, while the EPS reports STEERING and `steeringPressed` is false, frames in a row with `|target - THETA| > 5 deg + 0.1 |target|` while 0x241 `LKAS_EFFECTIVE` is not pushing toward the error (under 50 counts, or the other way); 1.5 s of them: STANDBY, no DRIVE for 1 s, `Cause.TRACKING`. A wrong-direction term (error over 8 deg, the output the other way, 0.5 s) catches an output stuck the other way sooner. The error bound alone false-trips on the tuned loop in a sharp low-speed turn; the numbers are in angle.py and the port report. The sign of `LKAS_EFFECTIVE` against the angle (`TRACK_U_SIGN`) is from the plant model and must be checked on logged 0x241 first.
+- Engage fade (`ENGAGE_FADE_S` 1.25 s): the plan is blended in from the wheel with a smoothstep after each DRIVE start, under the same limits.
+- `steeringPressed` (angle EPS only): over 15 counts for 0.5 s to press, under 10 for 0.2 s to release (the 0x240 statistics in values.py). Report-only: the EPS's override law owns the wheel; the sender does not leave DRIVE on it.
+- Causes: `BUILD_OLD` / `BUILD_NEW` say which side's software is behind; `TRACKING`; `CAL_UNKNOWN`, `CALL_GAP`, `STATE_FAULT`.
+- Not adopted: a rate- and acceleration-limited trajectory in front of the panda-model limits (no change in the simulated wheel's peak acceleration or jerk, lag on 1.6-4.6 % of frames).
+
 ## Choices stricter than the spec
 
 Revision 2.1 adopted the receiver rules this port had chosen (counter 0 alone never fresh, two continuous frames after a jump or the first counter seen, IDENT first). Since revision 2.2 the panda follows the contract otherwise exactly (review F9): a jumped frame no longer takes DRIVE away. Still stricter than the spec:
