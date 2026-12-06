@@ -848,6 +848,10 @@ class AngleSender:
     self.standby_frames = 0
     self.drive_frames = 0
     self.apply_angle_last = 0.
+    # the angle openpilot reports as sent (actuatorsOutput.steeringAngleDeg), in THETA's frame as the plan and openpilot's
+    # measured angle are: the DRIVE target as on the wire; in STANDBY the wheel plus the offset estimate (carstate's
+    # steeringAngleDeg), not the 0x082 value the STANDBY frame carries
+    self.output_deg = 0.
     self.standby_target = 0         # 0.1 deg: the last STANDBY target sent, the EPS's and the panda's last angle
     self.drive_start_ns = 0
     self.not_running = False        # the last DRIVE ended because the EPS never reported STEERING
@@ -907,7 +911,7 @@ class AngleSender:
       self.drive_start_ns = fb.now_ns
       self.resyncing = False
       self.cause = Cause.NONE
-      self.apply_angle_last = self.standby_target / DEG_TO_CAN
+      self.apply_angle_last = self.output_deg = self.standby_target / DEG_TO_CAN
       return MODE_DRIVE, self.standby_target
 
     if self.drive:
@@ -928,7 +932,7 @@ class AngleSender:
       # on the 0.1 deg grid the panda sees, so the next step is measured from what went out (the panda's 2.5 deg
       # cap is exact: a float step of 2.5 must never round to 26 counts)
       target = int(np.clip(round(angle * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
-      self.apply_angle_last = target / DEG_TO_CAN
+      self.apply_angle_last = self.output_deg = target / DEG_TO_CAN
       self.drive_frames += 1
       return MODE_DRIVE, target
 
@@ -949,6 +953,7 @@ class AngleSender:
     elif fb.cause != Cause.NONE:
       self.cause = fb.cause
     self.apply_angle_last = wheel_deg
+    self.output_deg = wheel_deg + fb.meas_offset
     self.standby_target = int(np.clip(round(wheel_deg * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
     return MODE_STANDBY, self.standby_target
 

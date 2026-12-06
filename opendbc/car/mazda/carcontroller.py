@@ -205,8 +205,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     new_actuators.torque = settled * fade / self.params.STEER_MAX
     new_actuators.torqueOutputCan = apply_torque
     if self.angle_sender is not None:
-      # the angle on the wire: the plan, limited, in DRIVE; the wheel in STANDBY
-      new_actuators.steeringAngleDeg = self.angle_sender.apply_angle_last
+      # the angle on the wire, in THETA's frame (the plan's): the plan, limited, in DRIVE; openpilot's measured angle in
+      # STANDBY (the wheel plus the offset estimate, while the frame itself carries 0x082)
+      new_actuators.steeringAngleDeg = self.angle_sender.output_deg
     # Report the command sent on the wire after clipping, holds, slew, and overrides.
     new_actuators.accel = self.accel_last
 

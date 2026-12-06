@@ -518,6 +518,11 @@ class TestAngleStack:
     assert all(r["ok"] for r in recs if r["mode"] == angle.MODE_DRIVE or r["panda_lat"])
     first = next(i for i, r in enumerate(hold) if r["mode"] == angle.MODE_DRIVE)
     assert hold[first]["target"] == hold[first - 1]["target"] == round(hold[first - 1]["sas"] * 10)
+    # actuatorsOutput.steeringAngleDeg is in THETA's frame, the plan's (rev 2.5 item 5): in STANDBY openpilot's measured
+    # angle (carState steeringAngleDeg, so a plan that matches it is never "limited by safety"), in DRIVE the wire target
+    assert all(r["angle_out"] == pytest.approx(r["wheel"], abs=1e-4) for r in recs if r["mode"] == angle.MODE_STANDBY)
+    assert all(r["angle_out"] == pytest.approx(r["target"] / 10., abs=1e-4) for r in recs if r["mode"] == angle.MODE_DRIVE)
+    assert any(abs(r["angle_out"] - r["sas"]) > 0.9 for r in recs if r["mode"] == angle.MODE_STANDBY)
 
   def test_every_reengage_resumes_from_the_wheel(self):
     # after a fault (closing frame), a call gap (closing frame, new run) and a disengage: the first DRIVE target
