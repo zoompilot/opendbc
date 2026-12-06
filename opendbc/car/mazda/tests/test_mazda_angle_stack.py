@@ -896,6 +896,26 @@ class TestStopAndGo:
     assert sim.seeds == 0 and 3.0 <= (steer - i1k) * DT_CTRL <= 4.0
     assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
 
+  def test_fault_follows_the_gate_not_a_model_of_it(self):
+    # the quiet window ends when LKAS_BLOCK clears, not 3.5 s after 1 km/h: a seeded gate (0.5 s) that opens onto an EPS
+    # that stays silent raises the fault 1 s later, as soon as the car is at the alert speed (3 m/s^2 pull-away)
+    def ramp(v, dv, lim):
+      return min(v + dv, lim) if dv > 0 else max(v + dv, lim)
+
+    def pull(s, i):
+      s.state.update(v=ramp(s.state["v"], 0.03, 20.))
+      s.silent = s.silent or s.gate_open
+    sim = seeded(125)
+    recs = run([("cruise", 400, True, lambda i: 2., None),
+                ("brake", 500, True, lambda i: 0., lambda s, i: s.state.update(v=ramp(s.state["v"], -0.03, 0.))),
+                ("stopped", 300, True, lambda i: 0., None),
+                ("pull", 600, True, lambda i: 2., pull)], v=12., sim=sim, controlsd=True)
+    p = phase(recs, "pull")
+    i03 = next(r["i"] for r in p if r["v_ego"] > 0.3)
+    first = next(r["i"] for r in p if r["fault_temp"])
+    alert_speed = next(r["i"] for r in p if r["v_ego"] >= 12. * 0.44704)
+    assert sim.seeds == 1 and first == alert_speed and (first - i03) * DT_CTRL < 2.
+
   @pytest.mark.parametrize("seed_n", [25, 125, 750])
   def test_block_from_a_stop_is_quiet_however_long(self, seed_n):
     # the fault follows the bus, not a model of the gate: a block that began at a stop is the engage debounce, however
