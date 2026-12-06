@@ -5,7 +5,7 @@ This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
 In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 4
-(zoompilot-research eps_angle/spec24/protocol_m1.md, revision 2.4).
+(zoompilot-research eps_angle/spec25/protocol_m1.md, revision 2.5).
 
 openpilot sends a target steering angle in the existing LKAS frame 0x243 and a position loop inside the
 modified EPS turns it into torque. The EPS answers with 0x6B2 and 0x6B3, both every 3rd EPS tick (12 ms),
@@ -19,7 +19,7 @@ The contract with the EPS:
   frame of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again
   (the second 0 of a run is the same restart).
 - STANDBY (mode 1), target = the wheel angle (0x082), until a fresh 0x6B2 shows ARMED, REF_LATCHED and no FAULT,
-  and a 0x6B3 IDENT page shows BUILD 0x06 and a CAL_ID on this side's list (every 0x6B3: LAYOUT 4).
+  and a 0x6B3 IDENT page shows BUILD 0x07 and a CAL_ID on this side's list (every 0x6B3: LAYOUT 4).
   STANDBY_HOLD_FRAMES of that, answered with NO_REQUEST, are kept as an extra on top of ARMED.
 - openpilot's own check of the EPS's latched reference (RefCheck): THETA (0x6B2) against 0x082. No DRIVE
   until a still-wheel estimate of the latched offset exists and is small, and none while |THETA - 0x082 -
@@ -57,7 +57,7 @@ DEG_TO_CAN = 10
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-BUILD_ID = 0x06           # the only EPS build this code speaks to (revision 2.4), 0x6B3 page IDENT
+BUILD_ID = 0x07           # the only EPS build this code speaks to (revision 2.5), 0x6B3 page IDENT
 LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
 # The calibrations DRIVE is allowed with, by CAL_ID (0x6B3 page IDENT: the CRC-16/CCITT-FALSE of the calibration block,
@@ -65,13 +65,13 @@ CTR_RESTART = 0           # both counters: the first frame of a run, never insid
 # section 5), so this list is what pins the tune openpilot steers with (review F12). An EPS reporting any other CAL_ID
 # never gets DRIVE (steerFaultPermanent, Cause.CAL_UNKNOWN), and neither does the panda (mazda.h MAZDA_ANGLE_CAL_IDS,
 # the same list, checked by test). A new calibration is a new entry here and there, in the same change.
-# Revision 2.4 (spec24 cal_sources.py; test_mazda_angle.py recomputes them from the spec when it is beside this repo).
-# All three are still refused by the spec's own serialise_cal(for_car=True) (the lock angle is [open], and the v3 tunes
-# wait for the owner): the list says which blocks this code accepts, not that any of them is ready.
+# Revision 2.5 (spec25 cal_sources.py, calibration v6; test_mazda_angle.py recomputes them from the spec when it is
+# beside this repo). Exactly the two the spec's serialise_cal(for_car=True) accepts, owner-confirmed (confirmed_cals.py,
+# DECISIONS.md 2026-12-07), both with seed_n 125. Every CAL_ID changed with layout v6, so no 2.4 block is on the list.
+# The list says which blocks this code accepts, not that any image is ready (the builder's proof stamp is still needed).
 CAL_IDS = {
-  0xBC7B: "cal_first_drive",
-  0x7010: "cal_fd_v3",
-  0x083A: "cal_target_v3",
+  0x5F86: "cal_fd_r5",
+  0xF272: "cal_target_r5",
 }
 
 
@@ -142,7 +142,7 @@ class Cause(IntEnum):
 # limit that binds. The vehicle model is the CX-5 2022's (MAZDA_CX5_2022: wheelbase 2.698,
 # steerRatio 18.1, centerToFront 0.41 wb, tireStiffnessFactor 1.0).
 PANDA_MAX_ANGLE = 4700    # 0.1 deg: the EPS's absolute cap (CAP_DEG 470)
-# The wheel's lock, owner-accepted 2026-12-07 (logs reach +-487 deg of 0x082; spec24 consts.LOCK_DEG is still 520 [open]).
+# The wheel's lock, owner-accepted 2026-12-07 (logs reach +-487 deg of 0x082; spec25 consts.LOCK_DEG 484, CAP_DEG 470).
 # Between the cap and the lock the wheel is out of the angle path's reach: STANDBY goes out at the cap, which the
 # panda's inactive check takes (it clamps the measured angle to the cap too), and DRIVE never engages there.
 WHEEL_LOCK_DEG = 484.

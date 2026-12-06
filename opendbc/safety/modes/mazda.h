@@ -61,8 +61,8 @@
 // forwarded, openpilot's STANDBY at the wheel (the inactive frame other brands may always send) still reaches the
 // EPS: it steers nothing and ends the angle loop at once. DRIVE stays refused, and 0x440 stays the camera's.
 #define MAZDA_ANGLE_RELEASE_MAX 100000U  // us
-// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (spec revision 2.4)
-#define MAZDA_ANGLE_BUILD        0x06U
+// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (spec revision 2.5)
+#define MAZDA_ANGLE_BUILD        0x07U
 #define MAZDA_ANGLE_LAYOUT       0x4U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
 #define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 4
@@ -146,9 +146,8 @@ static bool mazda_openpilot_controlling(void);
 // CAL_ID is the calibration block's CRC, so any other block (another tune, a test calibration) is refused like a wrong build
 static bool mazda_angle_cal_known(uint16_t cal_id) {
   static const uint16_t MAZDA_ANGLE_CAL_IDS[] = {
-    0xBC7BU,  // cal_first_drive
-    0x7010U,  // cal_fd_v3
-    0x083AU,  // cal_target_v3
+    0x5F86U,  // cal_fd_r5
+    0xF272U,  // cal_target_r5
   };
   bool known = false;
   for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_CAL_IDS) / sizeof(MAZDA_ANGLE_CAL_IDS[0])); i++) {

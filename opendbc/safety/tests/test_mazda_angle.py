@@ -11,8 +11,8 @@ mazda.h with MAZDA_PARAM_ANGLE: the angle EPS (wire protocol M1, opendbc car/maz
 CX-5 2022 vehicle model at speed - 1 m/s (3.6 m/s^2, 3.6 m/s^3), 250 deg/s, the EPS's 470 deg cap, and is
 gated on telemetry layout 4: the latest fresh 0x6B2 (the second of an unbroken counter sequence or later;
 counter 0 starts one, next(c) = c % 15 + 1) at most 36 ms old, showing ARMED, REF_LATCHED and no FAULT, and
-no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with BUILD 0x06 and a listed CAL_ID
-(spec revision 2.4), and no 0x6B3 this mode does not speak (sticky); and a fresh 0x082. No 0x243 repeats the counter of the last one on the bus.
+no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with BUILD 0x07 and a listed CAL_ID
+(spec revision 2.5), and no 0x6B3 this mode does not speak (sticky); and a fresh 0x082. No 0x243 repeats the counter of the last one on the bus.
 0x6B2 / 0x6B3 are not rx checks: their absence keeps DRIVE out and nothing else.
 """
 import json
@@ -41,7 +41,7 @@ ANGLE = MazdaSafetyFlags.ANGLE
 TORQUE_PARAMS = (0, MazdaSafetyFlags.EPS_HW, MazdaSafetyFlags.EPS_HW | MazdaSafetyFlags.LONG)
 DT_US = 10000  # 100 Hz
 RATE_MAX = 25  # 0.1 deg per frame, mazda.h MAZDA_ANGLE_RATE_MAX: 250 deg/s
-CAL_ID = 0xBC7B  # cal_first_drive: on the allow-list (mazda.h MAZDA_ANGLE_CAL_IDS, angle.CAL_IDS)
+CAL_ID = 0x5F86  # cal_fd_r5: on the allow-list (mazda.h MAZDA_ANGLE_CAL_IDS, angle.CAL_IDS)
 
 
 def angle_frame(ctr, mode, target, req=0x800, marker=5, reserved=0, b2=0, p7=0, pc=0, p13=0, low=0, chk=None):
@@ -635,22 +635,24 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._gate_case(lambda p=page: (self._fast(), self._slow(page=p), self._fast(), self._fast())), page)
 
   def test_gate_wrong_build_on_ident(self):
-    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x07, 0xFF):  # 0x05: revision 2.3
+    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x08, 0xFF):  # 0x06: revision 2.4
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), build)
       # sticky: a right build after a wrong one does not clear it, nor a wrong one after a right one
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), self._slow(), [self._fast() for _ in range(3)])), build)
       self.assertFalse(self._gate_case(lambda b=build: (self._arm(), self._slow(build=b), self._fast())), build)
 
   def test_gate_listed_cal_ids(self):
-    # revision 2.4: the IDENT page's CAL_ID must be on the list (angle.CAL_IDS), each of them passes
+    # revision 2.5: the IDENT page's CAL_ID must be on the list (angle.CAL_IDS), each of them passes
     for cal_id in angle.CAL_IDS:
       payload = [angle.BUILD_ID, *cal_id.to_bytes(2, "big")]
       self.assertTrue(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])), hex(cal_id))
 
   def test_gate_unknown_cal_id(self):
-    # any other CAL_ID is refused like a wrong build, and sticky the same way: 0x4586 / 0xB3F7 / 0x07B6 are the same
-    # tunes as built for revision 2.3, one bit off a listed id, 0 and 0xFFFF
-    for cal_id in (0x0000, 0x150D, 0x4586, 0xB3F7, 0x07B6, 0xBC7A, 0xBC7F, 0x3C7B, 0x7011, 0x083B, 0xFFFF):
+    # any other CAL_ID is refused like a wrong build, and sticky the same way: the revision 2.4 list (0xBC7B, 0x7010,
+    # 0x083A), the spec's other v6 blocks it refuses for the car (0xC8A5, 0x5FA9, 0x0E69), a revision 2.3 build (0x4586),
+    # one bit off a listed id, 0 and 0xFFFF
+    for cal_id in (0x0000, 0x150D, 0x4586, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69, 0x5F87, 0x5F06, 0xDF86, 0xF273,
+                   0xF262, 0xFFFF):
       payload = [angle.BUILD_ID, *cal_id.to_bytes(2, "big")]
       self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])), hex(cal_id))
       self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), self._slow(), [self._fast() for _ in range(3)])),

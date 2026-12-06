@@ -8,8 +8,8 @@ The angle EPS (wire protocol M1), car side: the frame builder against the spec's
 telemetry decode against the spec's own decode, detection, the feedback interlock, openpilot's reference
 check and the sender.
 
-golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec24/tests/golden/frames_m1.json and
-logged_243.json (SHA256 below), and telemetry_m1.json (layout 4, spec revision 2.4): the 0x6B2 / 0x6B3
+golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec25/tests/golden/frames_m1.json and
+logged_243.json (SHA256 below), and telemetry_m1.json (layout 4, spec revision 2.5): the 0x6B2 / 0x6B3
 streams of the spec's tick vectors as they reach the bus (closing frames included, frames can_transmit
 refused left out) and the spec's own decode of every frame. All three come from gen_golden_m1.py; never edit
 them by hand.
@@ -38,7 +38,7 @@ SOURCE_SHA256 = {
 }
 ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
 STOCK_FW = b'KSD5-3210X-C-00' + b'\x00' * 9
-CAL_ID = 0xBC7B   # cal_first_drive: on the allow-list (angle.CAL_IDS)
+CAL_ID = 0x5F86   # cal_fd_r5: on the allow-list (angle.CAL_IDS)
 
 
 def _load(name):
@@ -175,9 +175,9 @@ SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 class TestTelemetry:
   def test_golden_is_layout_4(self):
     data, frames = _telemetry()
-    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x06)
+    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x07)
     assert len(frames) > 1000
-    assert len(data["streams"]) == len(data["sources_sha256"]) == 35
+    assert len(data["streams"]) == len(data["sources_sha256"]) == 36
 
   def test_speed_margin_is_the_specs(self):
     # the speed allowance the EPS rows were made with (spec consts.CLAMP_SPEED_MARGIN_RAW), carried by the golden:
@@ -575,7 +575,8 @@ class TestFeedback:
     assert not fb.ready
 
   def test_build_and_layout(self):
-    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x05), slow(0, build=0x07), slow(4, build=0x00),  # wrong build
+    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x05), slow(0, build=0x06), slow(0, build=0x08),
+           slow(4, build=0x00),  # wrong build
            slow(4, Page.LAW, layout=1), slow(4, layout=2), slow(4, Page.SPEED, layout=3), slow(4, layout=3), slow(4, layout=5),
            slow(4, layout=0),  # wrong layout (3 is revision 2.2's)
            slow(0, Page.LOOP), slow(0, Page.LAW), slow(0, Page.SPEED),  # a run that does not start on IDENT
@@ -1609,8 +1610,9 @@ class TestCause22:
     assert _ready_fb().cause == angle.Cause.NONE
 
 
-def _spec24_cal_ids():
-  """{name: CAL_ID} recomputed from the spec's own calibrations (cal_sources.load, serialise_cal, cal_id_of)."""
+def _spec_cal_ids(for_car=False):
+  """{name: CAL_ID} recomputed from the spec's own calibrations (cal_sources.load, serialise_cal, cal_id_of): this side's
+  names, or (for_car) every calibration the spec's serialise_cal(for_car=True) accepts."""
   import importlib.util
   import sys
   sys.dont_write_bytecode = True
@@ -1624,7 +1626,15 @@ def _spec24_cal_ids():
       sys.modules[name] = mods[name]
       s.loader.exec_module(mods[name])
     C, S = mods["consts"], mods["cal_sources"]
-    return {name: C.cal_id_of(C.serialise_cal(S.load(name))) for name in angle.CAL_IDS.values()}
+    if not for_car:
+      return {name: C.cal_id_of(C.serialise_cal(S.load(name))) for name in angle.CAL_IDS.values()}
+    out = {}
+    for name in S.SOURCES:
+      try:
+        out[name] = C.cal_id_of(C.serialise_cal(S.load(name), for_car=True))
+      except ValueError:
+        pass
+    return out
   finally:
     sys.path.remove(SPEC)
     for name in ("consts", "cal_sources"):
@@ -1636,7 +1646,13 @@ class TestRevision24:
 
   @pytest.mark.skipif(not os.path.isfile(os.path.join(SPEC, "cal_sources.py")), reason="the eps_angle spec is not beside this repo")
   def test_cal_ids_are_the_specs(self):
-    assert _spec24_cal_ids() == {name: cid for cid, name in angle.CAL_IDS.items()}
+    assert _spec_cal_ids() == {name: cid for cid, name in angle.CAL_IDS.items()}
+
+  @pytest.mark.skipif(not os.path.isfile(os.path.join(SPEC, "cal_sources.py")), reason="the eps_angle spec is not beside this repo")
+  def test_cal_ids_are_what_the_spec_accepts_for_the_car(self):
+    # revision 2.5: the list is exactly the calibrations the spec's serialise_cal(for_car=True) accepts, no more
+    assert _spec_cal_ids(for_car=True) == {name: cid for cid, name in angle.CAL_IDS.items()} == \
+      {"cal_fd_r5": 0x5F86, "cal_target_r5": 0xF272}
 
   def test_cal_ids_match_the_panda(self):
     # mazda.h MAZDA_ANGLE_CAL_IDS is the same list, in the same order
@@ -1646,9 +1662,10 @@ class TestRevision24:
     body = re.search(r"MAZDA_ANGLE_CAL_IDS\[\] = \{(.*?)\};", src, re.S).group(1)
     assert [int(x, 16) for x in re.findall(r"0x([0-9A-F]{4})U", body)] == list(angle.CAL_IDS)
 
-  @pytest.mark.parametrize("cal_id", [0x0000, 0x150D, 0xBC7A, 0x4586, 0xB3F7, 0x07B6, 0xFFFF])
+  @pytest.mark.parametrize("cal_id", [0x0000, 0x150D, 0x5F87, 0xF273, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69, 0x4586, 0xFFFF])
   def test_unknown_cal_refuses_drive(self, cal_id):
-    # 0x4586 / 0xB3F7 / 0x07B6: the same tunes built for revision 2.3 (CAL_VERSION 4)
+    # 0xBC7B / 0x7010 / 0x083A: the revision 2.4 list (CAL_VERSION 5); 0xC8A5 / 0x5FA9 / 0x0E69: cal_first_drive, cal_fd_v3
+    # and cal_target_v3 in layout v6, which the spec still refuses for the car; 0x4586: a revision 2.3 build
     fb = _ready_fb()
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[angle.BUILD_ID, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
     assert not fb.ready and not fb.eps_ready and fb.permanent_fault and fb.cause == angle.Cause.CAL_UNKNOWN
@@ -1663,7 +1680,9 @@ class TestRevision24:
     assert fb.ready and not fb.permanent_fault and fb.cal_id == cal_id
 
   def test_spec_streams_by_their_own_cal_id(self):
-    # unrebadged, every spec stream on a listed calibration is accepted and every other one refused for good
+    # unrebadged, every spec stream on a listed calibration is accepted and every other one refused for good. Revision
+    # 2.5's vectors all run on calibrations the car side does not list (cal_first_drive in layout v6, 0xC8A5, and test
+    # blocks), so every one of them is refused
     data, _ = _telemetry()
     listed = refused = 0
     for name, stream in data["streams"].items():
@@ -1677,7 +1696,7 @@ class TestRevision24:
       else:
         assert fb.cal_bad and fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.CAL_UNKNOWN, name
         refused += 1
-    assert listed >= 15 and refused >= 10
+    assert listed == 0 and refused == len(data["streams"]) == 36
 
   def _engaged(self):
     r = Run()
