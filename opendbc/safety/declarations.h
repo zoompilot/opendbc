@@ -236,6 +236,9 @@ typedef struct {
   rx_hook rx;
   tx_hook tx;
   fwd_hook fwd;
+  // zoompilot: sees every message that is not an rx check, for a mode that reads messages which may
+  // be absent (no lagging, no rx_checks_invalid). NULL in every mode that does not set it.
+  rx_hook rx_unchecked;
   get_checksum_t get_checksum;
   compute_checksum_t compute_checksum;
   get_counter_t get_counter;
@@ -368,6 +371,15 @@ typedef struct {
   bool mazda_acc_armed;               // live cruise arming from PEDALS, both longitudinal modes (carstate mrcc_armed_raw)
   uint32_t mazda_engage_btn_frames;   // CRZ_BTNS frames since the last SET/RES press
   uint32_t mazda_main_off_samples;    // PEDALS samples with both cruise bits low
+  // the angle EPS (mazda.h, MAZDA_PARAM_ANGLE)
+  uint32_t mazda_angle_fb_ts;         // last 0x6B2 whose counter followed the last good one
+  uint32_t mazda_angle_meas_ts;       // last 0x082 with a good checksum
+  uint8_t mazda_angle_fb_counter;     // last good 0x6B2's counter
+  bool mazda_angle_fb_counter_seen;
+  bool mazda_angle_fb_ok;             // last counted 0x6B2: REF_LATCHED, no FAULT
+  bool mazda_angle_meas_seen;
+  bool mazda_angle_build_ok;          // a good 0x6B3 with BUILD and LAYOUT this mode speaks
+  bool mazda_angle_build_bad;         // a good 0x6B3 with any other: no DRIVE until the mode is set again
 } SafetyState;
 
 typedef struct {
@@ -440,6 +452,7 @@ typedef struct {
   bool mazda_longitudinal;
   bool mazda_tja_button;  // declared by the driver: the TJA button owns lateral and MRCC no longer drives the main edge
   bool mazda_eps_hw;
+  bool mazda_angle;  // the angle EPS: 0x243 carries M1 angle frames only
 } SafetySetup;
 
 typedef struct {

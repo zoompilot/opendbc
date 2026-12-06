@@ -26,6 +26,9 @@
 #define MAZDA_STEER_TORQUE  0x240U
 #define MAZDA_ENGINE_DATA   0x202U
 #define MAZDA_PEDALS        0x165U
+#define MAZDA_STEER         0x082U  // steering angle sensor
+#define MAZDA_ANGLE_FB      0x6B2U  // the angle EPS's feedback
+#define MAZDA_ANGLE_STATUS  0x6B3U  // the angle EPS's build and law
 
 // CAN bus numbers
 #define MAZDA_MAIN 0
@@ -34,6 +37,20 @@
 #define MAZDA_PARAM_LONGITUDINAL 1U
 // The measured gen1 EPS envelope; the interface sets it on every Mazda it admits.
 #define MAZDA_PARAM_EPS_HW 2U
+// The angle EPS (MazdaSafetyFlags.ANGLE): 0x243 carries M1 angle frames only. 4 is retired.
+#define MAZDA_PARAM_ANGLE 8U
+
+// The M1 angle frame on 0x243 (zoompilot-research eps_angle/spec/protocol_m1.md, opendbc car/mazda/angle.py)
+#define MAZDA_ANGLE_REQ_ZERO     0x800U  // LKAS_REQUEST held at zero torque
+#define MAZDA_ANGLE_MARKER       0x5U    // P+8 [11:8]
+#define MAZDA_ANGLE_MODE_STANDBY 1U
+#define MAZDA_ANGLE_MODE_DRIVE   2U
+#define MAZDA_ANGLE_MAX          4700    // 0.1 deg: the EPS's absolute cap
+// DRIVE needs a counted 0x6B2 (every 12 ms) and a 0x082 (every 15 ms) this recent
+#define MAZDA_ANGLE_FB_MAX_AGE   50000U  // us
+#define MAZDA_ANGLE_MEAS_MAX_AGE 50000U  // us
+#define MAZDA_ANGLE_BUILD        0x01U
+#define MAZDA_ANGLE_LAYOUT       0x1U
 
 // Keep SET/RES intent fresh until PEDALS reports engagement.
 #define MAZDA_ENGAGE_BTN_WINDOW 10U
@@ -87,8 +104,76 @@ static bool mazda_radar_capture_msg_valid(const CANPacket_t *msg) {
   return valid;
 }
 
+// 0x082 checksum (byte 4) over the 15-bit angle and the counter, matched on every frame of a drive
+static bool mazda_steer_checksum_valid(const CANPacket_t *msg) {
+  const uint32_t angle = GET_BYTES_BE(msg, 2, 2) >> 1;
+  const uint32_t sum = ((angle >> 8) & 0x7FU) + (angle & 0xFFU) + ((uint32_t)msg->data[5] >> 4);
+  return ((~sum) & 0xFFU) == (uint32_t)msg->data[4];
+}
+
+// 0x6B2 / 0x6B3 checksum: ~(bytes 0-6 + both address bytes)
+static bool mazda_angle_fb_checksum_valid(const CANPacket_t *msg) {
+  uint32_t sum = (msg->addr >> 8) + (msg->addr & 0xFFU);
+  for (int i = 0; i < 7; i++) {
+    sum += msg->data[i];
+  }
+  return ((~sum) & 0xFFU) == (uint32_t)msg->data[7];
+}
+
+// The angle EPS's telemetry. Not an rx check: it exists only while the EPS is in angle mode on the
+// stock LKAS output path, and its absence must not invalidate the mode, only keep DRIVE out.
+static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
+  if (safety_setup.mazda_angle && (msg->bus == (unsigned char)MAZDA_MAIN) && (GET_LEN(msg) == 8U) &&
+      mazda_angle_fb_checksum_valid(msg)) {
+    if (msg->addr == MAZDA_ANGLE_FB) {
+      const uint8_t counter = msg->data[6] & 0xFU;
+      const bool follows = safety.mazda_angle_fb_counter_seen && (counter == ((safety.mazda_angle_fb_counter + 1U) & 0xFU));
+      const bool ref_latched = GET_BIT(msg, 42U);
+      const bool fault = GET_BIT(msg, 40U);
+      safety.mazda_angle_fb_counter = counter;
+      safety.mazda_angle_fb_counter_seen = true;
+      // bad news counts at once; good news only from a frame whose counter moved on by one
+      if (!ref_latched || fault) {
+        safety.mazda_angle_fb_ok = false;
+      } else if (follows) {
+        safety.mazda_angle_fb_ok = true;
+        safety.mazda_angle_fb_ts = safety_ts;
+      } else {
+      }
+    }
+    if (msg->addr == MAZDA_ANGLE_STATUS) {
+      if (((msg->data[0] >> 4) == MAZDA_ANGLE_LAYOUT) && (msg->data[1] == MAZDA_ANGLE_BUILD)) {
+        safety.mazda_angle_build_ok = true;
+      } else {
+        safety.mazda_angle_build_bad = true;
+      }
+    }
+  }
+}
+
+// DRIVE may be sent: fresh, latched, fault-free feedback from a build this mode speaks, and a fresh angle
+static bool mazda_angle_drive_ready(void) {
+  const bool fb_fresh = safety.mazda_angle_fb_ok && (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE);
+  const bool meas_fresh = safety.mazda_angle_meas_seen &&
+                          (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_meas_ts) <= MAZDA_ANGLE_MEAS_MAX_AGE);
+  return fb_fresh && meas_fresh && safety.mazda_angle_build_ok && !safety.mazda_angle_build_bad;
+}
+
 // track msgs coming from OP so that we know what CAM msgs to drop and what to forward
 static void mazda_rx_hook(const CANPacket_t *msg) {
+  if (safety_setup.mazda_angle) {
+    if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {
+      // the speed carstate's eps_speed and the angle limits read: 0.01 kph
+      UPDATE_VEHICLE_SPEED((float)GET_BYTES_BE(msg, 2, 2) * 0.01f * KPH_TO_MS);
+    }
+    if (msg_matches(msg, MAZDA_STEER, MAZDA_MAIN) && mazda_steer_checksum_valid(msg)) {
+      // 0.05 deg - 1600 deg on the wire, its LSB always 0: 0.1 deg
+      update_sample(&safety.angle_meas, from_offset(GET_BYTES_BE(msg, 2, 2) >> 1, 16000));
+      safety.mazda_angle_meas_ts = safety_ts;
+      safety.mazda_angle_meas_seen = true;
+    }
+  }
+
   if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {
     // sample speed: scale by 0.01 to get kph
     uint32_t speed = GET_BYTES_BE(msg, 2, 2);
@@ -205,6 +290,25 @@ static int mazda_flat_span(int a, int b) {
   return safety_max_int(pos, 0) + safety_max_int(neg, 0);
 }
 
+// Every bit of an M1 angle frame outside CTR, the mode and the target is pinned, and its checksum holds
+static bool mazda_angle_frame_valid(const CANPacket_t *msg) {
+  const uint32_t ctr = (uint32_t)msg->data[0] >> 4;
+  const uint32_t req = GET_BYTES_BE(msg, 0, 2) & 0xFFFU;
+  const uint32_t p7 = (uint32_t)msg->data[3] >> 6;
+  const uint32_t p8 = (((uint32_t)msg->data[3] & 0x3FU) << 6) | ((uint32_t)msg->data[4] >> 2);
+  const uint32_t pa = (((uint32_t)msg->data[4] & 0x3U) << 10) | ((uint32_t)msg->data[5] << 2) | ((uint32_t)msg->data[6] >> 6);
+  const uint32_t pc = ((uint32_t)msg->data[6] >> 4) & 0x3U;
+  const uint32_t p13 = ((uint32_t)msg->data[6] >> 3) & 0x1U;
+  const uint32_t sum = (uint32_t)msg->data[2] + (req >> 8) + ctr + req + (((p7 & 0x3U) << 4) | (p8 >> 8)) + p8 + (pa >> 6) +
+                       (((pa & 0x3FU) << 2) | pc) + p13;
+  const uint32_t mode = (p8 >> 6) & 0x3U;
+
+  bool valid = (req == MAZDA_ANGLE_REQ_ZERO) && ((p8 >> 8) == MAZDA_ANGLE_MARKER) && (((p8 >> 2) & 0xFU) == 0U);
+  valid = valid && ((mode == MAZDA_ANGLE_MODE_STANDBY) || (mode == MAZDA_ANGLE_MODE_DRIVE));
+  valid = valid && (msg->data[2] == 0U) && (p7 == 0U) && (((uint32_t)msg->data[6] & 0x3FU) == 0U);
+  return valid && (((~sum) & 0xFFU) == (uint32_t)msg->data[7]);
+}
+
 static bool mazda_tx_hook(const CANPacket_t *msg) {
   const TorqueSteeringLimits MAZDA_STEERING_LIMITS = {
     .max_torque = 800,
@@ -245,10 +349,43 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
     .inactive_accel = 0,
   };
 
+  // The angle EPS's row: the CX-5 2022 vehicle model (angle.py, the spec's consts.panda_row())
+  const AngleSteeringLimits MAZDA_ANGLE_LIMITS = {
+    .max_angle = MAZDA_ANGLE_MAX,
+    .angle_deg_to_can = 10,
+    .frequency = 100U,
+  };
+  const AngleSteeringParams MAZDA_ANGLE_PARAMS = {
+    .slip_factor = -0.0006216761363459784f,
+    .steer_ratio = 18.1f,
+    .wheelbase = 2.698f,
+  };
+
   bool tx = true;
   // Check if msg is sent on the main BUS
   // steer cmd checks
-  if (msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {
+  if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {
+    // only M1 frames: never a torque request, never a malformed angle frame
+    const bool frame_valid = mazda_angle_frame_valid(msg);
+    const uint32_t p8 = (((uint32_t)msg->data[3] & 0x3FU) << 6) | ((uint32_t)msg->data[4] >> 2);
+    const uint32_t target_raw = ((p8 & 0x3U) << 12) | (((uint32_t)msg->data[4] & 0x3U) << 10) | ((uint32_t)msg->data[5] << 2) |
+                                ((uint32_t)msg->data[6] >> 6);
+    const int desired_angle = to_signed(target_raw, 14);
+    const bool drive = ((p8 >> 6) & 0x3U) == MAZDA_ANGLE_MODE_DRIVE;
+
+    // STANDBY is the inactive state: its target must be the wheel angle
+    const bool vm_violation = steer_angle_cmd_checks_vm(desired_angle, drive, MAZDA_ANGLE_LIMITS, MAZDA_ANGLE_PARAMS);
+    // the vehicle model allows any angle at a crawl: the EPS's cap holds there
+    const bool cap_violation = drive && safety_max_limit_check(desired_angle, MAZDA_ANGLE_MAX, -MAZDA_ANGLE_MAX);
+    const bool gate_violation = drive && !mazda_angle_drive_ready();
+    if (!frame_valid || vm_violation || cap_violation || gate_violation) {
+      tx = false;
+      // the next DRIVE starts from the wheel again
+      safety.desired_angle_last = safety_clamp_int(safety.angle_meas.values[0], -MAZDA_ANGLE_MAX, MAZDA_ANGLE_MAX);
+    }
+  }
+
+  if (!safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {
     int desired_torque = from_offset(GET_BYTES_BE(msg, 0, 2) & 0xFFFU, 2048);
 
     const TorqueSteeringLimits *limits = &MAZDA_STEERING_LIMITS;
@@ -256,6 +393,11 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
       limits = &MAZDA_EPS_HW_STEERING_LIMITS;
     }
     if (steer_torque_cmd_checks(desired_torque, true, *limits)) {
+      tx = false;
+    }
+    // never an angle frame: P+8 below the camera's BIT_1 is zero in every torque frame
+    const uint32_t p8 = (((uint32_t)msg->data[3] & 0x3FU) << 6) | ((uint32_t)msg->data[4] >> 2);
+    if ((p8 & 0x7FFU) != 0U) {
       tx = false;
     }
   }
@@ -394,6 +536,16 @@ static safety_config mazda_init(uint16_t param) {
     {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
+  // The angle EPS adds the steering angle, which its checks measure against.
+  static const RxCheck mazda_angle_rx_checks[] = {
+    {.msg = {{MAZDA_CRZ_CTRL,     0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_CRZ_BTNS,     0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_STEER_TORQUE, 0, 8, 83U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_STEER,        0, 8, 67U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
   // CRZ_CTRL intentionally disappears after radar teardown.
   static const RxCheck mazda_long_rx_checks[] = {
     {.msg = {{MAZDA_CRZ_BTNS,     0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
@@ -402,12 +554,28 @@ static safety_config mazda_init(uint16_t param) {
     {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
   };
 
+  static const RxCheck mazda_long_angle_rx_checks[] = {
+    {.msg = {{MAZDA_CRZ_BTNS,     0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_STEER_TORQUE, 0, 8, 83U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    {.msg = {{MAZDA_STEER,        0, 8, 67U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+  };
+
   safety_setup.mazda_longitudinal = GET_FLAG(param, MAZDA_PARAM_LONGITUDINAL);
   safety_setup.mazda_eps_hw = GET_FLAG(param, MAZDA_PARAM_EPS_HW);
   safety_setup.mazda_tja_button = GET_FLAG(safety_setup.current_safety_param_sp, MAZDA_PARAM_SP_TJA_BUTTON);
+  safety_setup.mazda_angle = GET_FLAG(param, MAZDA_PARAM_ANGLE);
 
-  return safety_setup.mazda_longitudinal ? BUILD_SAFETY_CFG(mazda_long_rx_checks, MAZDA_LONG_TX_MSGS) :
-                              BUILD_SAFETY_CFG(mazda_rx_checks, MAZDA_TX_MSGS);
+  safety_config ret;
+  if (safety_setup.mazda_angle) {
+    ret = safety_setup.mazda_longitudinal ? BUILD_SAFETY_CFG(mazda_long_angle_rx_checks, MAZDA_LONG_TX_MSGS) :
+                                            BUILD_SAFETY_CFG(mazda_angle_rx_checks, MAZDA_TX_MSGS);
+  } else {
+    ret = safety_setup.mazda_longitudinal ? BUILD_SAFETY_CFG(mazda_long_rx_checks, MAZDA_LONG_TX_MSGS) :
+                                            BUILD_SAFETY_CFG(mazda_rx_checks, MAZDA_TX_MSGS);
+  }
+  return ret;
 }
 
 static const safety_hooks mazda_hooks = {
@@ -415,6 +583,7 @@ static const safety_hooks mazda_hooks = {
   .rx = mazda_rx_hook,
   .tx = mazda_tx_hook,
   .fwd = mazda_fwd_hook,
+  .rx_unchecked = mazda_angle_rx_unchecked,
 };
 
 #endif  // SAFETY_MODES_MAZDA_H

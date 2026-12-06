@@ -2,6 +2,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
+from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, AngleFeedback
 from opendbc.car.mazda.radar_session import RadarSessionManager
 from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
@@ -17,6 +18,8 @@ STOCK_RADAR_ACK_GUARD_FRAMES = round(CarControllerParams.STOCK_RADAR_ACK_GUARD_T
 CAM_LANEINFO_FRESH_FRAMES = int(CarControllerParams.CAM_LANEINFO_FRESH_T / DT_CTRL)
 LKAS_REARM_FRAMES = round(CarControllerParams.LKAS_REARM_T / DT_CTRL)
 LKAS_REARM_FAULT_FRAMES = round(CarControllerParams.LKAS_REARM_FAULT_T / DT_CTRL)
+# The angle EPS could not be put in DRIVE for this long while lateral is active: steerFaultTemporary
+ANGLE_UNAVAILABLE_ALERT_FRAMES = round(CarControllerParams.ANGLE_UNAVAILABLE_ALERT_T / DT_CTRL)
 # Bus witnesses: vehicle messages whose silence means the bus is gone, not the radar, over the
 # CANParser's own ten-period validity window. {message: (signal, fresh frames)}
 MAIN_CAN_WITNESSES = {"PEDALS": ("ACC_ACTIVE", round(0.2 / DT_CTRL)), "ENGINE_DATA": ("SPEED", round(0.1 / DT_CTRL))}
@@ -111,6 +114,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.fsc_settled_frames = 0
     # The body ECU owns the standstill brake hold.
     self.body_hold = False
+
+    # The angle EPS (angle.py): its 0x6B2 / 0x6B3 telemetry, fed raw by the interface, the DRIVE
+    # frames the panda refused, and how long the controller has wanted DRIVE and could not send it.
+    self.angle_eps = bool(CP.flags & MazdaFlags.ANGLE_EPS)
+    self.angle_fb = AngleFeedback()
+    self.angle_drive_rejected = 0
+    self.angle_unavailable_frames = 0
 
   @property
   def fsc_settled(self) -> bool:
@@ -237,6 +247,12 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.lkas_rejected = sum(1 for v in can_parsers[Bus.loopback].vl_all["CAM_LKAS"]["LKAS_REQUEST"] if v != 0)
     if self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       self.update_steer_undelivered(ret.vEgoRaw, cp.vl["STEER_RATE"]["LKAS_REQUEST"])
+    if self.angle_eps:
+      # angle frames carry zero torque, so lkas_rejected never counts them: count the refused DRIVE frames
+      lkas = can_parsers[Bus.loopback].vl_all["CAM_LKAS"]
+      self.angle_drive_rejected = sum(1 for marker, mode in zip(lkas["ANG_MARKER"], lkas["ANG_MODE"], strict=True)
+                                      if marker == MARKER and mode == MODE_DRIVE)
+      self.angle_fb.update(ret.steeringAngleDeg)
 
     if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # LKAS is enabled at 52kph going up and disabled at 45kph going down
@@ -375,6 +391,12 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # cost MADS its lateral on the older EPS just as it comes back.
     if self.lkas_arming and self.lkas_arming_frames < LKAS_REARM_FAULT_FRAMES:
       ret.steerFaultTemporary = False
+    if self.angle_eps:
+      # Lateral is active and the angle EPS has not been in DRIVE for a while at road speed: no or stale
+      # telemetry, reference not latched, an EPS fault, or the EPS not steering on DRIVE. Below the speed
+      # the stock LKAS may be in standby at a crawl, as for the torque path's non-delivery alert.
+      ret.steerFaultTemporary |= (self.angle_unavailable_frames >= ANGLE_UNAVAILABLE_ALERT_FRAMES and
+                                  ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED)
 
     self.acc_active_last = ret.cruiseState.enabled
 
@@ -386,6 +408,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.cam_laneinfo = cp_cam.vl["CAM_LANEINFO"]
     # The EPS's own fault; the camera's ERR_BIT_1 follows it (docs/zoompilot/mazda-lateral.md).
     ret.steerFaultPermanent = cp.vl["STEER_RATE"]["LKAS_FAULT"] == 1
+    if self.angle_eps:
+      # a build or layout this code does not speak, or a calibration the EPS refuses: never DRIVE
+      ret.steerFaultPermanent |= self.angle_fb.permanent_fault
     self.hbc_request = cam_laneinfo_fresh and self.cam_laneinfo["BIT2"] == 1
 
     # Decode distance, set-speed, resume, cancel, and main-button events.

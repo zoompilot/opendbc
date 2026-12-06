@@ -8,7 +8,7 @@ from opendbc.car import Bus, DT_CTRL, rate_limit, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
-from opendbc.car.mazda import eps_model, mazdacan
+from opendbc.car.mazda import angle, eps_model, mazdacan
 from opendbc.car.mazda.longitudinal import AccelShaper, LeadIcon, StandstillHold
 from opendbc.car.mazda.radar_session import RadarSessionManager, RadarSessionState
 from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags
@@ -92,6 +92,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.lead_icon = LeadIcon()
     self.dash_steer_warning = DashSteerWarning()
     self.dash_warning_on_bus = False
+    # The angle EPS (angle.py): 0x243 carries M1 angle frames only, never a torque request.
+    self.angle_sender = angle.AngleSender() if CP.flags & MazdaFlags.ANGLE_EPS else None
 
   def update(self, CC, CC_SP, CS, now_nanos):
     CS.update_mads_feedback(CC, CC_SP)
@@ -150,6 +152,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     # non-delivery latch, or through its first engagement of the cycle. Recovery ramps from zero.
     if self.steer_to_zero and (CS.steer_undelivered or CS.steer_first_engage_hold):
       apply_torque = 0
+    # an angle EPS gets zero torque from this side, whatever the request above came to
+    if self.angle_sender is not None:
+      apply_torque = 0
 
     # Do not cancel a stock MRCC engagement while the stock radar still owns the bus.
     stock_mrcc_owns_cruise = self.CP.openpilotLongitudinalControl and not CS.radar_was_silenced
@@ -179,8 +184,15 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     can_sends.extend(self.update_hud(CC, CC_SP, CS))
 
     # send steering command
-    can_sends.append(mazdacan.create_steering_control(self.packer, self.CP,
-                                                      self.frame, apply_torque, CS.cam_lkas))
+    if self.angle_sender is None:
+      can_sends.append(mazdacan.create_steering_control(self.packer, self.CP,
+                                                        self.frame, apply_torque, CS.cam_lkas))
+    else:
+      mode, angle_target = self.angle_sender.update(CC.latActive, CC.actuators.steeringAngleDeg, CS.out.steeringAngleDeg,
+                                                    CS.eps_speed, CS.angle_fb, CS.angle_drive_rejected > 0)
+      # carstate's steerFaultTemporary: lateral active and no DRIVE
+      CS.angle_unavailable_frames = CS.angle_unavailable_frames + 1 if CC.latActive and mode != angle.MODE_DRIVE else 0
+      can_sends.append(mazdacan.create_angle_control(self.packer, self.frame, mode, angle_target))
 
     # Suppress ICBM while cancel/resume is active or the MRCC cleanup owns CRZ_BTNS:
     # the wheel's press pattern owns the counter stream until release.
@@ -193,6 +205,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     # what the EPS applies for this request, settled, with its fade
     new_actuators.torque = settled * fade / self.params.STEER_MAX
     new_actuators.torqueOutputCan = apply_torque
+    if self.angle_sender is not None:
+      # the angle on the wire: the plan, limited, in DRIVE; the wheel in STANDBY
+      new_actuators.steeringAngleDeg = self.angle_sender.apply_angle_last
     # Report the command sent on the wire after clipping, holds, slew, and overrides.
     new_actuators.accel = self.accel_last
 

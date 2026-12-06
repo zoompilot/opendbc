@@ -6,7 +6,8 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.radar_interface import RadarInterface
-from opendbc.car.mazda.values import AUTHORITY_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
+from opendbc.car.mazda.angle import ANGLE_PLATFORMS, FB_FAST_ADDR, FB_SLOW_ADDR
+from opendbc.car.mazda.values import ANGLE_EPS_FW, AUTHORITY_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
   TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -63,6 +64,19 @@ class CarInterface(CarInterfaceBase):
       # Same envelope and tune; only the firmware's floor, latch semantics and alpha long differ.
       ret.minSteerSpeed = LKAS_LIMITS.DISABLE_SPEED * CV.KPH_TO_MS
       ret.flags |= MazdaFlags.LEGACY_FW_EPS.value
+
+    # A modified EPS image reports '+' separators. The angle EPS on a platform the panda's angle row
+    # models steers by angle; any other modified image, or the angle EPS in another body, is dashcam
+    # only: its torque behaviour and its vehicle model are unknown here (angle.py, ANGLE_EPS_FW).
+    if any(b'+' in fw for fw in eps_fw):
+      if not eps_fw.isdisjoint(ANGLE_EPS_FW) and str(candidate) in ANGLE_PLATFORMS:
+        ret.flags |= MazdaFlags.ANGLE_EPS.value
+        ret.steerControlType = structs.CarParams.SteerControlType.angle
+        ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.ANGLE.value
+      else:
+        carlog.error({"event": "mazdaModifiedEps", "hint": "dashcamOnly: modified EPS firmware not supported on this platform",
+                      "eps_fw": sorted(fw.decode(errors="replace") for fw in eps_fw)})
+        ret.dashcamOnly = True
 
     # Alpha-long silences the radar and stands in for it, so it needs the radar's dialect,
     # not its tracks: offer it wherever the platform's radar speaks the 2022 family dialect
@@ -122,10 +136,14 @@ class CarInterface(CarInterfaceBase):
     if can_packets and not isinstance(can_packets[0], (list, tuple)):
       can_packets = [can_packets]
     raw, received = self.CS.cam_laneinfo_raw, False
+    angle_eps = self.CS.angle_eps
     for _t, frames in can_packets:
       for addr, dat, src in frames:
         if addr == 0x440 and src == 2 and len(dat) == 8:
           raw, received = bytes(dat), True
+        # the angle EPS's telemetry, checked frame by frame (angle.AngleFeedback): kept out of the parser
+        elif angle_eps and src == 0 and addr in (FB_FAST_ADDR, FB_SLOW_ADDR):
+          self.CS.angle_fb.add_frame(addr, bytes(dat))
     self.CS.cam_laneinfo_raw = raw
     self.CS.cam_laneinfo_stale_frames = 0 if received else self.CS.cam_laneinfo_stale_frames + 1
     return super().update(can_packets)

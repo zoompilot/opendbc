@@ -1,4 +1,5 @@
 from opendbc.car.can_definitions import CanData
+from opendbc.car.mazda import angle
 from opendbc.car.mazda.values import Buttons, CarControllerParams, MazdaFlags
 
 # Captured empty radar tracks required by the body ECU for stop-and-go. Only the counter
@@ -143,6 +144,24 @@ def create_steering_control(packer, CP, frame, apply_torque, lkas):
       "CHKSUM": csum
     }
 
+  return packer.make_can_msg("CAM_LKAS", 0, values)
+
+
+def create_angle_control(packer, frame, mode, target):
+  """An M1 angle frame for the angle EPS (angle.py): LKAS_REQUEST held at zero torque, the marker,
+  the mode (STANDBY or DRIVE) and the target in 0.1 deg, sign of 0x082. Every other bit is 0."""
+  assert mode in (angle.MODE_STANDBY, angle.MODE_DRIVE)
+  assert angle.TARGET_MIN <= target <= angle.TARGET_MAX
+  values = {
+    "LKAS_REQUEST": 0,  # raw 0x800
+    "CTR": frame % 16,
+    "ANG_MARKER": angle.MARKER,
+    "ANG_MODE": mode,
+    "ANG_RSVD": 0,
+    "ANG_TARGET": target / angle.DEG_TO_CAN,
+  }
+  dat = packer.make_can_msg("CAM_LKAS", 0, values)[1]
+  values["CHKSUM"] = angle.lkas_checksum(dat)
   return packer.make_can_msg("CAM_LKAS", 0, values)
 
 

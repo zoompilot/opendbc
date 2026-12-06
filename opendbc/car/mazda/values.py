@@ -72,6 +72,10 @@ class CarControllerParams:
   LKAS_REARM_T = 3.0           # no lift of the block counts before this
   LKAS_REARM_FAULT_T = 4.0     # the block it raises is not a fault for this long
 
+  # The angle EPS out of DRIVE this long with lateral active, at road speed, is steerFaultTemporary.
+  ANGLE_UNAVAILABLE_ALERT_T = 1.0
+  ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's non-delivery alert speed
+
   # Both PEDALS cruise bits low this many samples (100 Hz) is a main-off; mazda.h's MAZDA_MAIN_OFF_DEBOUNCE.
   MAIN_OFF_DEBOUNCE_SAMPLES = 10
   CANCEL_SETTLE_T = 0.2       # s a cancel request must hold before the first press; the car answers its own inside it
@@ -193,6 +197,9 @@ class MazdaFlags(IntFlag):
   # it, older logs carry it.
   HAS_BSM = 32
 
+  # The KSD5 EPS with the in-EPS angle loop (wire protocol M1, angle.py): openpilot steers by angle.
+  ANGLE_EPS = 128
+
 
 class MazdaSafetyFlags(IntFlag):
   LONG = 1
@@ -200,6 +207,9 @@ class MazdaSafetyFlags(IntFlag):
   # 4 was the legacy-firmware copy of this bit until 2026-10: do not reuse it, an older car side
   # may still send it.
   EPS_HW = 2
+  # The angle EPS (MazdaFlags.ANGLE_EPS): 0x243 carries M1 angle frames only, checked against the
+  # CX-5 2022 vehicle model and gated on the EPS's fresh 0x6B2. 4 stays retired.
+  ANGLE = 8
 
 
 class WMI(StrEnum):
@@ -286,8 +296,16 @@ TORQUE_TUNES = {
 STEER_TO_ZERO_EPS_FW = {
   b'K0A1-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # CX-8 2023 (Japan)
   b'KBST-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
+  b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # the angle EPS: KSD5-3210X-C plus the angle loop
   b'KSD5-3210X-C-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
   b'KSD5-3210X-Z-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
+}
+
+# The in-EPS angle loop on KSD5-3210X-C, wire protocol M1 build 0x01 (angle.py). One byte of the image
+# turns every F188 separator into '+'. Angle mode runs only for an EPS on this list and only on
+# ANGLE_PLATFORMS, whose vehicle model the panda's angle row is; any other '+' EPS is dashcam only.
+ANGLE_EPS_FW = {
+  b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }
 
 # KSD5-3210X-C with the authority patch, which reports revision Z (zoompilot-research
@@ -359,7 +377,8 @@ def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str
   return {str(c) for c in candidates}
 
 FW_QUERY_CONFIG = FwQueryConfig(
-  fw_version_regex=br"[A-Z0-9-]{11,16}\x00{8,13}",
+  # '+' separators mark a modified EPS image (ANGLE_EPS_FW)
+  fw_version_regex=br"[A-Z0-9+-]{11,16}\x00{8,13}",
   requests=[
     # TODO: check data to ensure ABS does not skip ISO-TP frames on bus 0
     Request(
