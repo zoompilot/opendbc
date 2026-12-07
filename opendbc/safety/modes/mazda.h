@@ -74,6 +74,10 @@
 // 0x6B2 REASON 12 CALL_GAP (revision 2.5): always counter 0, page IDENT and ARMED 0. Any other is a firmware this mode
 // does not speak (sticky). How many counter-0 frames start a run is never counted: one or many are all legal.
 #define MAZDA_ANGLE_REASON_CALL_GAP 12U
+// 0x6B2 REASON 10 CAL_INVALID (receiver rule R3, revision 2.5.1): the EPS refuses its own calibration until power-off.
+// Any such frame, whatever its FAULT bit says, refuses DRIVE for the rest of the mode (sticky). ARMED 0 on every such
+// frame already ends DRIVE; the latch keeps it out even if a later frame says otherwise.
+#define MAZDA_ANGLE_REASON_CAL_INVALID 10U
 
 // Keep SET/RES intent fresh until PEDALS reports engagement.
 #define MAZDA_ENGAGE_BTN_WINDOW 10U
@@ -179,6 +183,9 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       const bool ref_latched = GET_BIT(msg, 42U);
       const uint8_t reason = msg->data[6] >> 4;
       if ((reason == MAZDA_ANGLE_REASON_CALL_GAP) && ((counter != MAZDA_ANGLE_CTR_RESTART) || armed)) {
+        safety.mazda_angle_build_bad = true;
+      }
+      if (reason == MAZDA_ANGLE_REASON_CAL_INVALID) {
         safety.mazda_angle_build_bad = true;
       }
       if (counter == MAZDA_ANGLE_CTR_RESTART) {

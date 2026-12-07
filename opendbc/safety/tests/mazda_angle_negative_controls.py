@@ -59,11 +59,16 @@ MUTANTS = [
    "        safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 0U);"),
   ("streak_one", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    1U"),
   # revision 2.5: every reason-12 0x6B2 has counter 0 and ARMED 0, anything else is sticky
-  ("gap_rule_removed", M, "safety.mazda_angle_build_bad = true;\n      }\n      if (counter == MAZDA_ANGLE_CTR_RESTART) {",
-   "safety.mazda_angle_build_bad = false;\n      }\n      if (counter == MAZDA_ANGLE_CTR_RESTART) {"),
+  ("gap_rule_removed", M, "|| armed)) {\n        safety.mazda_angle_build_bad = true;", "|| armed)) {\n        safety.mazda_angle_build_bad = false;"),
   ("gap_armed_ignored", M, "((counter != MAZDA_ANGLE_CTR_RESTART) || armed)", "((counter != MAZDA_ANGLE_CTR_RESTART) || false)"),
   ("gap_ctr_ignored", M, "((counter != MAZDA_ANGLE_CTR_RESTART) || armed)", "(false || armed)"),
   ("gap_reason_13", M, "#define MAZDA_ANGLE_REASON_CALL_GAP 12U", "#define MAZDA_ANGLE_REASON_CALL_GAP 13U"),
+  # revision 2.5.1, receiver rule R3: any reason-10 0x6B2 is sticky, whatever FAULT says
+  ("cal_invalid_rule_removed", M, "if (reason == MAZDA_ANGLE_REASON_CAL_INVALID) {", "if (reason == 16U) {"),
+  ("cal_invalid_reason_11", M, "#define MAZDA_ANGLE_REASON_CAL_INVALID 10U", "#define MAZDA_ANGLE_REASON_CAL_INVALID 11U"),
+  ("cal_invalid_needs_fault", M, "if (reason == MAZDA_ANGLE_REASON_CAL_INVALID) {", "if ((reason == MAZDA_ANGLE_REASON_CAL_INVALID) && fault) {"),
+  ("cal_invalid_not_sticky", M, "MAZDA_ANGLE_REASON_CAL_INVALID) {\n        safety.mazda_angle_build_bad = true;",
+   "MAZDA_ANGLE_REASON_CAL_INVALID) {\n        safety.mazda_angle_fb_ok = false;"),
   ("streak_three", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    3U"),
   ("armed_ignored", M, "|| !armed || !ref_latched || fault) {", "|| (!armed && false) || !ref_latched || fault) {"),
   ("armed_wrong_bit", M, "const bool armed = GET_BIT(msg, 41U);", "const bool armed = GET_BIT(msg, 43U);"),

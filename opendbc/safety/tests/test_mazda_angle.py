@@ -624,9 +624,10 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
 
   def test_gate_reason_is_the_controllers(self):
     # the panda gates on the flags only; the controller reads REASON. Reason 12 is the exception (revision 2.5): it
-    # must come with counter 0 and ARMED 0, which these continuing, armed frames break (test_gate_event_reasons)
+    # must come with counter 0 and ARMED 0, which these continuing, armed frames break (test_gate_event_reasons); and
+    # reason 10 (revision 2.5.1, R3) refuses for good (test_gate_cal_invalid_is_sticky)
     for reason in range(16):
-      if reason != m1.Reason.CALL_GAP:
+      if reason not in (m1.Reason.CALL_GAP, m1.Reason.CAL_INVALID):
         self.assertTrue(self._gate_case(lambda r=reason: (self._slow(), [self._fast(reason=r) for _ in range(3)])), reason)
 
   # ---- 0x6B3: LAYOUT 4 on every frame, BUILD on IDENT, a run starts on IDENT, sticky ----
@@ -694,6 +695,31 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
         self._restart()
         [self._fast() for _ in range(3)]
       self.assertFalse(self._gate_case(bad), (ctr, armed))
+
+  def test_gate_cal_invalid_is_sticky(self):
+    # revision 2.5.1, receiver rule R3: any good 0x6B2 with reason 10 CAL_INVALID, whatever FAULT says, refuses DRIVE for
+    # good: the EPS keeps it until power-off. The EPS sends it with FAULT 0 and ARMED 0; the latch holds even after a
+    # clean run that says otherwise, on a restart frame too
+    for ctr, fault, armed in ((None, False, False), (None, True, False), (None, False, True), (0, False, False), (0, True, False)):
+      def bad(ctr=ctr, fault=fault, armed=armed):
+        self._arm()
+        if ctr is None:
+          self._fast(reason=10, fault=fault, armed=armed)
+        else:
+          self._slow(counter=0)
+          self._fast_ctr(0, reason=10, fault=fault, armed=armed)
+        self._restart()
+        [self._fast() for _ in range(3)]
+      self.assertFalse(self._gate_case(bad), (ctr, fault, armed))
+
+    # a bad checksum is not a frame: ignored
+    def bad_checksum():
+      self._arm()
+      dat = bytearray(fast_bytes(angle.next_counter(self.fb_ctr), reason=10, armed=False))
+      dat[7] ^= 0xFF
+      self._rx_raw(angle.FB_FAST_ADDR, bytes(dat))
+      self._fast()
+    self.assertTrue(self._gate_case(bad_checksum))
 
   def test_gate_build_byte_only_on_ident(self):
     # byte 4 is payload on every other page: any value there is fine
