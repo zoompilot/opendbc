@@ -19,7 +19,7 @@ The contract with the EPS:
   frame of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again
   (the second 0 of a run is the same restart).
 - STANDBY (mode 1), target = the wheel angle (0x082), until a fresh 0x6B2 shows ARMED, REF_LATCHED and no FAULT,
-  and a 0x6B3 IDENT page shows BUILD 0x08 and a CAL_ID on this side's list (every 0x6B3: LAYOUT 4).
+  and a 0x6B3 IDENT page shows BUILD 0x09 and a CAL_ID on this side's list (every 0x6B3: LAYOUT 4).
   STANDBY_HOLD_FRAMES of that, answered with NO_REQUEST, are kept as an extra on top of ARMED.
 - openpilot's own check of the EPS's latched reference (RefCheck): THETA (0x6B2) against 0x082. No DRIVE
   until a still-wheel estimate of the latched offset exists and is small, and none while |THETA - 0x082 -
@@ -57,7 +57,7 @@ DEG_TO_CAN = 10
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-BUILD_ID = 0x08           # the only EPS build this code speaks to (revision 2.5.1), 0x6B3 page IDENT
+BUILD_ID = 0x09           # the only EPS build this code speaks to (revision 2.5.2), 0x6B3 page IDENT
 LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
 # The calibrations DRIVE is allowed with, by CAL_ID (0x6B3 page IDENT: the CRC-16/CCITT-FALSE of the calibration block,

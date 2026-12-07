@@ -175,9 +175,9 @@ SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 class TestTelemetry:
   def test_golden_is_layout_4(self):
     data, frames = _telemetry()
-    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x08)
+    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x09)
     assert len(frames) > 1000
-    assert len(data["streams"]) == len(data["sources_sha256"]) == 39
+    assert len(data["streams"]) == len(data["sources_sha256"]) == 52   # 2.5.2: 13 cross_<rule> goldens
 
   def test_speed_margin_is_the_specs(self):
     # the speed allowance the EPS rows were made with (spec consts.CLAMP_SPEED_MARGIN_RAW), carried by the golden:
@@ -594,7 +594,7 @@ class TestFeedback:
     assert not fb.ready
 
   def test_build_and_layout(self):
-    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x05), slow(0, build=0x06), slow(0, build=0x07), slow(0, build=0x09),
+    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x05), slow(0, build=0x06), slow(0, build=0x07), slow(0, build=0x08),
            slow(4, build=0x00),  # wrong build
            slow(4, Page.LAW, layout=1), slow(4, layout=2), slow(4, Page.SPEED, layout=3), slow(4, layout=3), slow(4, layout=5),
            slow(4, layout=0),  # wrong layout (3 is revision 2.2's)
@@ -1741,7 +1741,7 @@ class TestRevision24:
       else:
         assert fb.cal_bad and fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.CAL_UNKNOWN, name
         refused += 1
-    assert listed == 0 and refused == len(data["streams"]) == 39
+    assert listed == 0 and refused == len(data["streams"]) == 52
 
   def _engaged(self):
     r = Run()
