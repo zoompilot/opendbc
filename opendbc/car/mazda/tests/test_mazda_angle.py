@@ -175,9 +175,9 @@ SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 class TestTelemetry:
   def test_golden_is_layout_4(self):
     data, frames = _telemetry()
-    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x07)
+    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x08)
     assert len(frames) > 1000
-    assert len(data["streams"]) == len(data["sources_sha256"]) == 36
+    assert len(data["streams"]) == len(data["sources_sha256"]) == 39
 
   def test_speed_margin_is_the_specs(self):
     # the speed allowance the EPS rows were made with (spec consts.CLAMP_SPEED_MARGIN_RAW), carried by the golden:
@@ -271,8 +271,7 @@ class TestTelemetry:
     # ends after it), and the divider restarts there. A frame can_transmit refused is missing from the
     # bus: the counters jump over it, and only there.
     data, _ = _telemetry()
-    restarts = closing = short = pairs = blind = gap_runs = 0
-    zero_start = zero_gaps = 0
+    restarts = closing = short = pairs = blind = gap_runs = fault_runs = 0
     for name, stream in data["streams"].items():
       refused = {tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs}
       rows = []
@@ -284,6 +283,7 @@ class TestTelemetry:
         rows.append((tick, f, sl))
       prev = None
       zeros, zero_start = 0, None   # counter-0 frames in a row on the bus, and the tick before the first of them
+      zero_rows: list = []          # (tick, reason) of each of those frames
       for i, (tick, f, sl) in enumerate(rows):
         if f is None:
           continue
@@ -292,16 +292,31 @@ class TestTelemetry:
           (prev[1]["armed"] and not f["armed"]) or (f["fault"] and not prev[1]["fault"]) or nxt is None or nxt["counter"] == angle.CTR_RESTART)
         if f["counter"] == angle.CTR_RESTART:
           if zeros == 0:
-            zero_start, zero_gaps = (prev[0] if prev is not None else -1), 0
+            zero_start, zero_rows = (prev[0] if prev is not None else -1), []
           zeros += 1
-          zero_gaps += f["reason"] == Reason.CALL_GAP
+          zero_rows.append((tick, f["reason"]))
         elif zeros:
-          # two counter-0 frames per run, one of them only where can_transmit refused the other; revision 2.4: more
-          # where every call is a detected call gap (reason 12 on each, golden stress), since each restarts the run
-          lost = sum(1 for t in refused if zero_start < t < tick)
-          assert zeros == 2 or (zeros == 1 and lost >= 1) or zero_gaps >= zeros - 1, (name, tick, zeros)
-          pairs += zeros == 2
-          gap_runs += zeros > 2
+          # revision 2.5.1 (protocol 2.6 state checks, 3.3): a STATE_FAULT frame goes out with the ordinary counter and
+          # ends its run, the next call restarts at 0. Where the run had only just begun (stock mode, or the call that
+          # enters angle mode) that is a lone counter-0 pair, then silence or the next run's zeros (goldens flag_flip,
+          # word_poke). So split the zeros after each STATE_FAULT frame: a run it ended had one or two of them, and
+          # it is never followed by counter 1 directly
+          segs, seg, seg_start = [], [], zero_start
+          for t, r in zero_rows:
+            seg.append(r)
+            if r == Reason.STATE_FAULT:
+              segs.append(seg)
+              seg, seg_start = [], t
+          assert seg and all(len(s) <= 2 for s in segs), (name, tick, zero_rows)
+          fault_runs += len(segs)
+          # the run that goes on: two counter-0 frames, one of them only where can_transmit refused the other;
+          # revision 2.4: more where every call is a detected call gap (reason 12 on each, golden stress), since each
+          # restarts the run
+          n, n_gaps = len(seg), sum(r == Reason.CALL_GAP for r in seg)
+          lost = sum(1 for t in refused if seg_start < t < tick)
+          assert n == 2 or (n == 1 and lost >= 1) or n_gaps >= n - 1, (name, tick, zero_rows)
+          pairs += n == 2
+          gap_runs += n > 2
           zeros = 0
         closing += is_closing
         if f["counter"] == angle.CTR_RESTART:
@@ -326,12 +341,16 @@ class TestTelemetry:
             short += gap in (1, 2)
         if f["reason"] == Reason.STEERING:
           assert f["armed"], (name, tick)
+        if f["reason"] == Reason.CALL_GAP:
+          # receiver rule (c), protocol 3.3: every reason-12 frame has counter 0, page IDENT and ARMED 0
+          assert f["counter"] == angle.CTR_RESTART and not f["armed"], (name, tick)
         prev = (tick, f)
     # every stream starts a run, and the gap / stock-period scenarios start more; closing frames exist,
     # some of them off the 3-tick divider
     assert restarts > len(data["streams"])
     assert closing > 10 and short >= 5 and pairs >= len(data["streams"])
     assert blind == 1 and gap_runs >= 1
+    assert fault_runs >= 4   # 2.5.1: three stock-mode flips in flag_flip, the fault-word poke entering angle mode in word_poke
 
 
 # ---- detection ----
@@ -575,7 +594,7 @@ class TestFeedback:
     assert not fb.ready
 
   def test_build_and_layout(self):
-    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x05), slow(0, build=0x06), slow(0, build=0x08),
+    bad = [slow(0, build=0x01), slow(0, build=0x03), slow(0, build=0x04), slow(0, build=0x05), slow(0, build=0x06), slow(0, build=0x07), slow(0, build=0x09),
            slow(4, build=0x00),  # wrong build
            slow(4, Page.LAW, layout=1), slow(4, layout=2), slow(4, Page.SPEED, layout=3), slow(4, layout=3), slow(4, layout=5),
            slow(4, layout=0),  # wrong layout (3 is revision 2.2's)
@@ -622,10 +641,17 @@ class TestFeedback:
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(0)), (angle.FB_FAST_ADDR, fast(0))])
     _feed(fb, [], dt=1.)
     assert fb.permanent_fault and fb.cause == angle.Cause.CAL_INVALID
-    # reason 10 without FAULT is not the EPS's refusal of its calibration
+    # R3 (spec 2.5.1): reason 10 latches whatever FAULT says; the EPS normally sends it with FAULT 0
     fb = _ready_fb()
-    _feed(fb, [(angle.FB_FAST_ADDR, fast(3, Reason.CAL_INVALID))])
-    assert not fb.permanent_fault and fb.cause != angle.Cause.CAL_INVALID
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(3, Reason.CAL_INVALID, armed=False))])
+    assert fb.permanent_fault and fb.cause == angle.Cause.CAL_INVALID
+    # on any checksum-good frame, fresh or not: the first frame of a run (counter 0, never fresh) latches it too
+    fb = AngleFeedback()
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(0)), (angle.FB_FAST_ADDR, fast(0, Reason.CAL_INVALID, armed=False))])
+    assert fb.permanent_fault and fb.cause == angle.Cause.CAL_INVALID
+    for c in READY_CTRS:
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(c))])
+    assert fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.CAL_INVALID
     fb = _ready_fb()
     _feed(fb, [(angle.FB_FAST_ADDR, fast(3, Reason.JUMP, fault=True, armed=False))])
     assert not fb.permanent_fault and not fb.ready
@@ -1715,7 +1741,7 @@ class TestRevision24:
       else:
         assert fb.cal_bad and fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.CAL_UNKNOWN, name
         refused += 1
-    assert listed == 0 and refused == len(data["streams"]) == 36
+    assert listed == 0 and refused == len(data["streams"]) == 39
 
   def _engaged(self):
     r = Run()

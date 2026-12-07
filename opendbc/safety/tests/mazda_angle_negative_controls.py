@@ -5,7 +5,7 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 4, spec revision 2.5): each
+Negative controls for the angle EPS's panda rules (mazda.h MAZDA_PARAM_ANGLE, telemetry layout 4, spec revision 2.5.1): each
 mutant below is a deliberate, plausible bug in the angle path, built from a temp copy (the worktree is
 never edited). The safety library is rebuilt from a patched copy of
 opendbc/safety in a temp dir and the Mazda safety tests run against it; every mutant must make at
@@ -90,7 +90,7 @@ MUTANTS = [
   ("page_range_ignored", M, "(page <= MAZDA_ANGLE_PAGE_LAST);", "((page <= MAZDA_ANGLE_PAGE_LAST) || true);"),
   ("build_ignored_on_ident", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD) && mazda_angle_cal_known(cal_id);",
    "status_ok = status_ok && ((msg->data[4] == MAZDA_ANGLE_BUILD) || true) && mazda_angle_cal_known(cal_id);"),
-  ("build_value_rev24", M, "#define MAZDA_ANGLE_BUILD        0x07U", "#define MAZDA_ANGLE_BUILD        0x06U"),
+  ("build_value_rev24", M, "#define MAZDA_ANGLE_BUILD        0x08U", "#define MAZDA_ANGLE_BUILD        0x07U"),
   # revision 2.4: the CAL_ID allow-list (F12)
   ("cal_ignored", M, "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD) && mazda_angle_cal_known(cal_id);",
    "status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD) && (mazda_angle_cal_known(cal_id) || true);"),

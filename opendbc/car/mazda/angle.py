@@ -19,7 +19,7 @@ The contract with the EPS:
   frame of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again
   (the second 0 of a run is the same restart).
 - STANDBY (mode 1), target = the wheel angle (0x082), until a fresh 0x6B2 shows ARMED, REF_LATCHED and no FAULT,
-  and a 0x6B3 IDENT page shows BUILD 0x07 and a CAL_ID on this side's list (every 0x6B3: LAYOUT 4).
+  and a 0x6B3 IDENT page shows BUILD 0x08 and a CAL_ID on this side's list (every 0x6B3: LAYOUT 4).
   STANDBY_HOLD_FRAMES of that, answered with NO_REQUEST, are kept as an extra on top of ARMED.
 - openpilot's own check of the EPS's latched reference (RefCheck): THETA (0x6B2) against 0x082. No DRIVE
   until a still-wheel estimate of the latched offset exists and is small, and none while |THETA - 0x082 -
@@ -57,7 +57,7 @@ DEG_TO_CAN = 10
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-BUILD_ID = 0x07           # the only EPS build this code speaks to (revision 2.5), 0x6B3 page IDENT
+BUILD_ID = 0x08           # the only EPS build this code speaks to (revision 2.5.1), 0x6B3 page IDENT
 LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
 # The calibrations DRIVE is allowed with, by CAL_ID (0x6B3 page IDENT: the CRC-16/CCITT-FALSE of the calibration block,
@@ -137,7 +137,7 @@ class Cause(IntEnum):
   TRACKING = 16           # this side's tracking monitor tripped: STANDBY, no DRIVE for TRACK_BLOCK_S (temporary)
   BUILD_OLD = 17          # an IDENT page with a BUILD older than BUILD_ID: the EPS needs this side's firmware
   BUILD_NEW = 18          # an IDENT page with a BUILD newer than BUILD_ID: this side needs the EPS's software
-  CAL_INVALID = 19        # reason 10 with FAULT: the EPS refuses its own calibration block, never clears (permanent)
+  CAL_INVALID = 19        # any reason-10 frame (R3): the EPS refuses its own calibration block, never clears (permanent)
   PROTOCOL = 20           # a reason-12 0x6B2 with a counter other than 0 or ARMED 1: not revision 2.5's EPS (permanent)
 
 # The causes that clear by themselves: the EPS re-arms on its own after a call gap or a state fault, and the next STANDBY
@@ -506,7 +506,7 @@ class AngleFeedback:
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
     self.bad_build: int | None = None # the BUILD of the first IDENT page with another BUILD (same LAYOUT)
     self.cal_bad = False              # an IDENT page with a CAL_ID not in CAL_IDS: sticky
-    self.cal_invalid = False          # a 0x6B2 with FAULT and reason CAL_INVALID: sticky (the EPS never clears it)
+    self.cal_invalid = False          # any 0x6B2 with reason CAL_INVALID (R3): sticky (the EPS never clears it)
     self.protocol_bad = False         # a reason-12 0x6B2 with counter not 0 or ARMED 1: sticky
     self.call_gaps = 0                # 0x6B2 with reason CALL_GAP / STATE_FAULT this ignition, for logs
     self.state_faults = 0
@@ -564,7 +564,7 @@ class AngleFeedback:
         if not self.protocol_bad:
           carlog.error({"event": "mazdaAngleEpsGapFrameBad", "counter": c, "armed": fast["armed"]})
         self.protocol_bad = True
-      if fast["fault"] and fast["reason"] == Reason.CAL_INVALID:
+      if fast["reason"] == Reason.CAL_INVALID:
         self.cal_invalid = True
       if fast["reason"] in (Reason.CALL_GAP, Reason.STATE_FAULT):
         # revision 2.4: the EPS has already dropped to slot 0 and disarmed on this frame (ARMED 0 ends DRIVE here and
