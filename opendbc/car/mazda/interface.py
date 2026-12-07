@@ -6,7 +6,7 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.radar_interface import RadarInterface
-from opendbc.car.mazda.angle import ANGLE_MODEL_PLATFORM, ANGLE_PLATFORMS, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
+from opendbc.car.mazda.angle import ANGLE_MODEL_BODIES, ANGLE_MODEL_PLATFORM, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
 from opendbc.car.mazda.angle import MIN_STEER_SPEED as ANGLE_MIN_STEER_SPEED, STEER_ACTUATOR_DELAY as ANGLE_STEER_ACTUATOR_DELAY, \
   STEER_LIMIT_TIMER as ANGLE_STEER_LIMIT_TIMER
 from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
@@ -63,18 +63,18 @@ class CarInterface(CarInterfaceBase):
       ret.minSteerSpeed = LKAS_LIMITS.DISABLE_SPEED * CV.KPH_TO_MS
       ret.flags |= MazdaFlags.LEGACY_FW_EPS.value
 
-    # A modified EPS image reports '+' separators. The angle EPS on a platform the panda's angle row
-    # models steers by angle; any other modified image, or the angle EPS in another body, is dashcam
-    # only: its torque behaviour and its vehicle model are unknown here (angle.py, ANGLE_EPS_FW).
+    # A modified EPS image reports '+' separators. The angle EPS steers by angle on any Mazda; any other
+    # modified image is dashcam only: its torque behaviour is unknown here (angle.py, ANGLE_EPS_FW).
     if any(b'+' in fw for fw in eps_fw):
-      if not eps_fw.isdisjoint(ANGLE_EPS_FW) and str(candidate) in ANGLE_PLATFORMS:
+      if not eps_fw.isdisjoint(ANGLE_EPS_FW):
         ret.flags |= MazdaFlags.ANGLE_EPS.value
         ret.steerControlType = structs.CarParams.SteerControlType.angle
-        # the panda row's vehicle model, on every body angle mode runs on
-        model = CAR[ANGLE_MODEL_PLATFORM].config.specs
-        ret.wheelbase, ret.steerRatio = model.wheelbase, model.steerRatio
-        ret.centerToFront = model.wheelbase * model.centerToFrontRatio
-        ret.tireStiffnessFactor = model.tireStiffnessFactor
+        if str(candidate) in ANGLE_MODEL_BODIES:
+          # the panda row's vehicle model, on the CX-5 bodies it was built for
+          model = CAR[ANGLE_MODEL_PLATFORM].config.specs
+          ret.wheelbase, ret.steerRatio = model.wheelbase, model.steerRatio
+          ret.centerToFront = model.wheelbase * model.centerToFrontRatio
+          ret.tireStiffnessFactor = model.tireStiffnessFactor
         ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.ANGLE.value
       else:
         carlog.error({"event": "mazdaModifiedEps", "hint": "dashcamOnly: modified EPS firmware not supported on this platform",

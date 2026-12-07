@@ -408,12 +408,16 @@ class TestDetection:
     stock = _get_params([STOCK_FW], CAR.MAZDA_CX5)
     assert stock.tireStiffnessFactor == pytest.approx(0.7) and stock.steerControlType == structs.CarParams.SteerControlType.torque
 
-  @pytest.mark.parametrize("car", [CAR.MAZDA_CX9_2021, CAR.MAZDA_3])
-  def test_angle_eps_elsewhere_is_dashcam(self, car):
+  @pytest.mark.parametrize("car", [c for c in CAR if c not in (CAR.MAZDA_CX5, CAR.MAZDA_CX5_2022)])
+  def test_angle_eps_in_any_other_mazda_steers_with_its_own_specs(self, car):
+    # owner 2026-12-07: the EPS is the requirement, any Mazda; the panda row stays the CX-5's
     CP = _get_params([ANGLE_FW], car)
-    assert CP.dashcamOnly
-    assert not CP.flags & MazdaFlags.ANGLE_EPS
-    assert not CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.ANGLE
+    assert not CP.dashcamOnly
+    assert CP.flags & MazdaFlags.ANGLE_EPS and CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.ANGLE
+    assert CP.steerControlType == structs.CarParams.SteerControlType.angle
+    own = car.config.specs
+    assert CP.wheelbase == pytest.approx(own.wheelbase) and CP.steerRatio == pytest.approx(own.steerRatio)
+    assert CP.tireStiffnessFactor == pytest.approx(own.tireStiffnessFactor)
 
   def test_unknown_modified_image_is_dashcam(self):
     for fw in (b'KSD5+3210X+Z+00' + b'\x00' * 9, b'KBST+3210X+A+00' + b'\x00' * 9):
@@ -424,7 +428,7 @@ class TestDetection:
 
   def test_angle_platforms_are_the_panda_row(self):
     # the panda's row is one vehicle model: the CX-5 2022's
-    assert angle.ANGLE_PLATFORMS == (CAR.MAZDA_CX5_2022, CAR.MAZDA_CX5)
+    assert angle.ANGLE_MODEL_BODIES == (CAR.MAZDA_CX5_2022, CAR.MAZDA_CX5)
     assert angle.ANGLE_MODEL_PLATFORM == CAR.MAZDA_CX5_2022
     assert ANGLE_EPS_FW <= STEER_TO_ZERO_EPS_FW
     CP = angle.get_safety_CP()
