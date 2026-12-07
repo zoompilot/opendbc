@@ -25,6 +25,7 @@ from opendbc.car.toyota.values import ToyotaSafetyFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
+from opendbc.sunnypilot.car.mazda.angle_mode import car_fw_for_params as mazda_car_fw_for_params
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP, MazdaSafetyFlagsSP
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
@@ -114,6 +115,13 @@ def has_speed_limit(CP: structs.CarParams, CP_SP: structs.CarParamsSP | None) ->
   if CP.brand == "volkswagen":
     return bool(CP.flags & VolkswagenFlags.MEB)
   return CP.brand in ("mazda", "tesla", "toyota")
+
+
+def car_fw_for_params(car_fw: list[structs.CarParams.CarFw], params_list: list[dict[str, str]] | None) -> list[structs.CarParams.CarFw]:
+  """The firmware list CarParams is built from: what the ECUs reported, unless a driver setting says to set a
+  unit up as another (the Mazda angle EPS in torque mode)."""
+  params_dict = {k: v for param in params_list or [] for k, v in param.items()}
+  return mazda_car_fw_for_params(car_fw, params_dict)
 
 
 def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
