@@ -161,8 +161,12 @@ PANDA_SLIP_FACTOR = -0.0006216761363459784
 PANDA_STEER_RATIO = 18.1
 PANDA_WHEELBASE = 2.698
 
-# the platforms whose vehicle model the panda row is
-ANGLE_PLATFORMS = ("MAZDA_CX5_2022",)
+# The bodies the angle EPS steers by angle on: the KF CX-5, 2017-25. What angle mode needs is the 2022-25 EPS
+# (KSD5, ANGLE_EPS_FW), not the model year (owner, 2026-12-07; a 2021 CX-5 carries it). The 2017-21 platform runs on
+# the CX-5 2022's vehicle model then (interface.py), the one the panda row is: same body and rack, its own specs
+# differ only in tire stiffness (0.7, never tuned) and wheelbase (2.700 vs 2.698).
+ANGLE_PLATFORMS = ("MAZDA_CX5_2022", "MAZDA_CX5")
+ANGLE_MODEL_PLATFORM = "MAZDA_CX5_2022"
 
 # ---- CarParams for the angle EPS (interface.py) ----
 # steerActuatorDelay: openpilot's lagd starts from it plus 0.2 s and measures desired lateral accel (controlsState

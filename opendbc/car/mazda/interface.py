@@ -6,11 +6,11 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.radar_interface import RadarInterface
-from opendbc.car.mazda.angle import ANGLE_PLATFORMS, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
+from opendbc.car.mazda.angle import ANGLE_MODEL_PLATFORM, ANGLE_PLATFORMS, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
 from opendbc.car.mazda.angle import MIN_STEER_SPEED as ANGLE_MIN_STEER_SPEED, STEER_ACTUATOR_DELAY as ANGLE_STEER_ACTUATOR_DELAY, \
   STEER_LIMIT_TIMER as ANGLE_STEER_LIMIT_TIMER
 from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
-  TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
+  TORQUE_TUNES, CAR, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
@@ -70,6 +70,11 @@ class CarInterface(CarInterfaceBase):
       if not eps_fw.isdisjoint(ANGLE_EPS_FW) and str(candidate) in ANGLE_PLATFORMS:
         ret.flags |= MazdaFlags.ANGLE_EPS.value
         ret.steerControlType = structs.CarParams.SteerControlType.angle
+        # the panda row's vehicle model, on every body angle mode runs on
+        model = CAR[ANGLE_MODEL_PLATFORM].config.specs
+        ret.wheelbase, ret.steerRatio = model.wheelbase, model.steerRatio
+        ret.centerToFront = model.wheelbase * model.centerToFrontRatio
+        ret.tireStiffnessFactor = model.tireStiffnessFactor
         ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.ANGLE.value
       else:
         carlog.error({"event": "mazdaModifiedEps", "hint": "dashcamOnly: modified EPS firmware not supported on this platform",

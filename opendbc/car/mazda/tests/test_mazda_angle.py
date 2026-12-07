@@ -392,7 +392,23 @@ class TestDetection:
     assert not CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.ANGLE
     assert not CP.dashcamOnly
 
-  @pytest.mark.parametrize("car", [CAR.MAZDA_CX9_2021, CAR.MAZDA_CX5, CAR.MAZDA_3])
+  def test_angle_eps_on_a_2017_21_cx5_runs_the_panda_model(self):
+    # a 2021 CX-5 carrying the 2022-25 EPS (a tester's car, 2026-12-07, VIN year M): the EPS is the requirement
+    from opendbc.car.vehicle_model import VehicleModel, calc_slip_factor
+    CP = _get_params([ANGLE_FW], CAR.MAZDA_CX5)
+    assert not CP.dashcamOnly
+    assert CP.flags & MazdaFlags.ANGLE_EPS and CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.ANGLE
+    assert CP.steerControlType == structs.CarParams.SteerControlType.angle
+    ref = _get_params([ANGLE_FW])
+    for k in ("wheelbase", "steerRatio", "centerToFront", "tireStiffnessFactor", "tireStiffnessFrontPerMass",
+              "tireStiffnessRearPerMass", "rotationalInertiaPerMass"):
+      assert getattr(CP, k) == pytest.approx(getattr(ref, k)), k
+    assert calc_slip_factor(VehicleModel(CP)) == pytest.approx(angle.PANDA_SLIP_FACTOR, rel=1e-6)
+    # the same car on stock firmware keeps its own specs
+    stock = _get_params([STOCK_FW], CAR.MAZDA_CX5)
+    assert stock.tireStiffnessFactor == pytest.approx(0.7) and stock.steerControlType == structs.CarParams.SteerControlType.torque
+
+  @pytest.mark.parametrize("car", [CAR.MAZDA_CX9_2021, CAR.MAZDA_3])
   def test_angle_eps_elsewhere_is_dashcam(self, car):
     CP = _get_params([ANGLE_FW], car)
     assert CP.dashcamOnly
@@ -408,7 +424,8 @@ class TestDetection:
 
   def test_angle_platforms_are_the_panda_row(self):
     # the panda's row is one vehicle model: the CX-5 2022's
-    assert angle.ANGLE_PLATFORMS == (CAR.MAZDA_CX5_2022,)
+    assert angle.ANGLE_PLATFORMS == (CAR.MAZDA_CX5_2022, CAR.MAZDA_CX5)
+    assert angle.ANGLE_MODEL_PLATFORM == CAR.MAZDA_CX5_2022
     assert ANGLE_EPS_FW <= STEER_TO_ZERO_EPS_FW
     CP = angle.get_safety_CP()
     from opendbc.car.vehicle_model import VehicleModel, calc_slip_factor
