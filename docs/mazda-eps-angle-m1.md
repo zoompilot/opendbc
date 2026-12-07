@@ -32,7 +32,7 @@ Tests:
 |---|---|
 | `opendbc/car/mazda/tests/test_mazda_angle.py` | golden frames, telemetry decode against the spec's decode, the spec's telemetry streams against the receiver contract (closing frames, refused frames), DBC, detection, `AngleFeedback`, `RefCheck`, `AngleSender` |
 | `opendbc/car/mazda/tests/test_mazda_angle_stack.py` | CarInterface + panda + a behavioural EPS stand-in (closing frames, latched offset, sign flip), end to end |
-| `opendbc/car/mazda/tests/test_mazda_angle_torque_unchanged.py` | stock torque path: frame bytes and every panda decision hashed against a fixture made on the tree before this work (0129ba362f) |
+| `opendbc/car/mazda/tests/test_mazda_angle_torque_unchanged.py` | stock torque path: frame bytes and every panda decision hashed against a fixture made on opendbc danger-unstable 95352ef1b8 (no angle mode), over a random sweep and a walk over the whole request range (it sees any max_torque change, e.g. 1650 -> 1320) |
 | `opendbc/safety/tests/test_mazda_angle.py` | every panda reject path, exact vehicle-model boundaries, the gate, the spec's telemetry streams, the spec's row |
 | `opendbc/safety/tests/mazda_angle_negative_controls.py` | 98 deliberate bugs in the angle path, each must fail a test (`--all` lists every failing test) |
 | `opendbc/car/mazda/tests/gen_golden_m1.py` | regenerates `golden_m1/` from the spec (read only; `EPS_SPEC_DIR`, default `eps_angle/spec25`, also for every test that imports the spec); prints the spec directory and its `consts.py` SHA256; `--check` reports a stale copy |

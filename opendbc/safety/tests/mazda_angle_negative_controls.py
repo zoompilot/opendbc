@@ -205,6 +205,8 @@ MUTANTS = [
    "if (msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {\n    // only M1"),
   ("angle_inputs_in_torque_cfg", M, "static void mazda_rx_hook(const CANPacket_t *msg) {\n  if (safety_setup.mazda_angle) {",
    "static void mazda_rx_hook(const CANPacket_t *msg) {\n  if (true) {"),
+  # the torque path's own ceiling, which the torque-unchanged sweep must see (2a47e33b28: 1650 -> 1320)
+  ("torque_ceiling_1650", M, ".max_torque = MAZDA_EPS_PLATEAU,", ".max_torque = 1650,"),
   ("param_bit", M, "#define MAZDA_PARAM_ANGLE 8U", "#define MAZDA_PARAM_ANGLE 4U"),
   ("unchecked_hook_never_called", "safety.h", "if (!whitelisted && (safety_setup.current_hooks->rx_unchecked != NULL)) {",
    "if (false && (safety_setup.current_hooks->rx_unchecked != NULL)) {"),
