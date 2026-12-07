@@ -430,8 +430,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # STOCK_INHIBIT), never a model of its timing: after a stop the debounce is the calibration's seed_n ticks (25 to 750,
       # revision 2.5) or stock's 750, and only the EPS knows which. As the torque path's old undelivered alert did, an inhibit
       # that began below ANGLE_INHIBIT_ORIGIN_SPEED is the standby from a stop and never counts, however long it lasts; one
-      # that began rolling (a driver override, the camera's fields: always stock's 3 s) counts once it outlasts that debounce
-      inhibit = self.lkas_blocked or self.angle_fb.stock_inhibit
+      # that began rolling (a driver override, the camera's fields: always stock's 3 s) counts once it outlasts that debounce.
+      # LKAS_BLOCK is read with TRACK_STATE as the torque path reads it (update_lkas_state): both follow the stock state
+      # machine unchanged in angle mode (protocol_m1.md 2.7), so a block with TRACK_STATE clear is states 4, 5 or the fault
+      # state 7, the EPS engaged but refusing (or faulted), not its standby, and it opens the window. The M1 frame's byte 2
+      # is 0, so 4 and 5 last at most the one tick of the gate's state 4 while openpilot's frames reach the EPS
+      standby = self.lkas_blocked and (self.lkas_track_state or self.lkas_setting_invalid)
+      inhibit = standby or self.angle_fb.stock_inhibit
       if not inhibit:
         self.angle_inhibit_origin_speed, self.angle_inhibit_frames = None, 0
       elif self.angle_inhibit_origin_speed is None:

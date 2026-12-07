@@ -99,6 +99,8 @@ class AngleEpsCar(SimCar):
     self.FADE_S = 4.0
     self.fade_left_s = 0.
     self.stock_exit = False   # a stock exit at road speed (driver override, the camera's fields): state 3 while set
+    # the gate closed in state 4, 5 or 7 (engaged but refusing, or faulted), not standby 3: LKAS_BLOCK, TRACK_STATE clear
+    self.track_clear = False
     # revision 2.5's engage seed (protocol_m1.md 2.7): on the first qualifying gate tick the routine writes the counter to
     # 750 - seed_n, so the gate opens after seed_n ticks instead of 750, only when all of these hold on that tick: the
     # permit (calibration valid, no fault latched, reference latched, the cave's last call not a gap), seed_n 25..750
@@ -187,6 +189,8 @@ class AngleEpsCar(SimCar):
         if self.gate_open:
           self.seed_stop = False
       self.state["lkas_block"] = not self.gate_open
+      # TRACK_STATE is the standby states (all but 4, 5 and 6): what a closed gate is here unless track_clear
+      self.state["lkas_track"] = not self.gate_open and not self.track_clear
       self.fade_left_s = 0. if self.gate_open else max(self.fade_left_s - self.TICK_MS / 1000., 0.)
     if self.gap_storm and self.gate_open and not self.silent and not self.stock:
       self.armed, self.drive, self.reason = False, False, Reason.CALL_GAP
@@ -838,6 +842,26 @@ class TestStopAndGo:
       first = next(r["i"] for r in ex if r["fault_temp"])
       assert 350 + 99 <= first <= 350 + 112
     assert ex[-1]["mode"] == angle.MODE_DRIVE and not ex[-1]["fault_temp"] and sim.seeds == 0
+
+  @pytest.mark.parametrize("track_clear,lane_keep", [(False, True), (True, True), (True, False)])
+  def test_road_speed_block_with_track_state(self, track_clear, lane_keep):
+    # 0x241 LKAS_BLOCK read with TRACK_STATE, as the torque path reads it: a standby (TRACK_STATE set) that began rolling
+    # with nothing on the bus to explain it is the fault 3.5 s from its onset + the 1 s alert (test_road_speed_stock_exit);
+    # a block with TRACK_STATE clear (states 4, 5, 7: the EPS engaged but refusing, or faulted) is no stock gate, so an
+    # EPS silent through it raises the fault after the 1 s alert alone. With the car's own lane keep off the block is the
+    # EPS's by design, as on the torque path: back to the standby rule
+    sim = seeded(125)
+
+    def exit_(s, i):
+      s.stock_exit = s.silent = i < 800
+      s.track_clear = track_clear
+      s.state["lane_keep"] = lane_keep or i >= 800
+    recs = run([("engage", 400, True, lambda i: 2., None), ("exit", 1600, True, lambda i: 2., exit_)], sim=sim, controlsd=True)
+    ex = phase(recs, "exit")
+    first = next(r["i"] for r in ex if r["fault_temp"])
+    lo, hi = (99, 112) if track_clear and lane_keep else (350 + 99, 350 + 112)
+    assert lo <= first <= hi, first
+    assert ex[-1]["mode"] == angle.MODE_DRIVE and not ex[-1]["fault_temp"]
 
   @pytest.mark.parametrize("seed_n,lo,hi", [(750, 3.0, 4.0), (125, 0.5, 1.5), (25, 0.1, 1.0)])
   def test_stop_and_go(self, seed_n, lo, hi):
