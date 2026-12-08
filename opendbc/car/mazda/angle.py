@@ -540,7 +540,8 @@ class AngleFeedback:
     self.last_update_ns: int | None = None
     self.meas_offset = 0.             # deg added to 0x082 for openpilot's measured angle (THETA's frame)
     self.seen = False                 # any good 0x6B2 this ignition
-    self.restarts = 0                 # runs started (counter 0), for logs
+    self.restarts = 0                 # runs started (counter 0), for logs and the sender's quick resume
+    self.ref_losses = 0               # 0x6B2 frames with REF_LATCHED 0: the reference the EPS steers in was dropped
     self.build_ok = False             # an IDENT page with BUILD_ID
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
     self.bad_build: int | None = None # the BUILD of the first IDENT page with another BUILD (same LAYOUT)
@@ -632,6 +633,7 @@ class AngleFeedback:
         self.pending.append((fast["theta_deg"], fast["rate_deg_s"]))
       else:
         # no reference (yet, or the EPS dropped it on ANGLE_MISMATCH): whatever was learnt about the old one goes
+        self.ref_losses += 1
         self.ref.reset(keep_trip=False)
         self.pairs.clear()
         self.pending.clear()
@@ -866,6 +868,16 @@ class AngleFeedback:
 # calibrations: peak lateral jerk of the bicycle model 0.02-2.12 -> 0.02-1.17 m/s^3, peak wheel acceleration
 # 8-327 -> 4-79 deg/s^2, 90 % of the settled angle 0.2-0.7 s later, no overshoot either way [simulated].
 ENGAGE_FADE_S = 1.25
+# Quick resume (review finding 3): DRIVE dropped for a moment (a telemetry break the one-skip rule does not cover, a
+# panda refusal, the reference estimate's settle check, a late SPEED page) and back within RESUME_WINDOW_S of the last
+# DRIVE frame, in the same telemetry run with the same reference. The re-entry still goes through STANDBY and its hold,
+# and its first DRIVE target is still the last STANDBY target (the wheel): panda requires the first DRIVE within one
+# frame's jerk step of the last STANDBY (desired_angle_last after the inactive check), the spec (2.4, F1) STANDBY before
+# DRIVE, and the EPS's budget starts from the STANDBY target. The last DRIVE target is usually further from the wheel
+# than that step (the loop's tracking error), so resuming at it would be refused. Only the fade is shortened instead,
+# in proportion to the interruption: ENGAGE_FADE_S x gap / RESUME_WINDOW_S, the full fade at the window's edge. The
+# rate, jerk, lateral-accel and clamp limits apply as on any frame; the tracking monitor's hold-offs are unchanged.
+RESUME_WINDOW_S = 0.25
 
 
 def smoothstep(x: float) -> float:
@@ -931,6 +943,10 @@ class AngleSender:
     self.track_block_ns: int | None = None   # a tracking trip: no DRIVE until TRACK_BLOCK_S after it
     self.track_trips = 0
     self.steering_since_ns: int | None = None  # the EPS has reported STEERING, hands off, since then
+    self.fade_s = ENGAGE_FADE_S     # this DRIVE's engage fade: shorter on a quick resume
+    # the last DRIVE frame: its time and the telemetry run and reference it was sent in (fb.restarts, fb.ref_losses)
+    self.last_drive: tuple[int, int, int] | None = None
+    self.resumes = 0                # quick resumes, for logs
 
   def max_angle(self, v_ego_raw: float) -> float:
     return min(get_max_angle_vm(max(v_ego_raw, 1.), self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX)
@@ -990,7 +1006,15 @@ class AngleSender:
       self.drive_start_ns = fb.now_ns
       self.resyncing = False
       self.cause = Cause.NONE
+      self.fade_s = ENGAGE_FADE_S
+      if self.last_drive is not None:
+        last_ns, run, ref = self.last_drive
+        gap_s = (fb.now_ns - last_ns) * 1e-9
+        if 0. < gap_s <= RESUME_WINDOW_S and (run, ref) == (fb.restarts, fb.ref_losses):
+          self.fade_s = ENGAGE_FADE_S * gap_s / RESUME_WINDOW_S
+          self.resumes += 1
       self.apply_angle_last = self.output_deg = self.standby_target / DEG_TO_CAN
+      self.last_drive = (fb.now_ns, fb.restarts, fb.ref_losses)
       return MODE_DRIVE, self.standby_target
 
     if self.drive:
@@ -1002,7 +1026,7 @@ class AngleSender:
       want = fb.fast["theta_deg"] if self.resyncing else desired_deg
       if not self.resyncing:
         start = self.standby_target / DEG_TO_CAN
-        want = start + smoothstep((fb.now_ns - self.drive_start_ns) / (ENGAGE_FADE_S * 1e9)) * (want - start)
+        want = start + smoothstep((fb.now_ns - self.drive_start_ns) / (self.fade_s * 1e9)) * (want - start)
       # never past what the EPS's clamp accepts at its own speed (TGT_CLAMP)
       clamp = fb.eps_clamp_deg
       if clamp is not None:
@@ -1013,6 +1037,7 @@ class AngleSender:
       target = int(np.clip(round(angle * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
       self.apply_angle_last = self.output_deg = target / DEG_TO_CAN
       self.drive_frames += 1
+      self.last_drive = (fb.now_ns, fb.restarts, fb.ref_losses)
       return MODE_DRIVE, target
 
     # STANDBY: the wheel angle, which the EPS takes as its last accepted target and the panda requires.

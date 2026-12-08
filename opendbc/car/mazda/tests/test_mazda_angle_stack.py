@@ -118,6 +118,7 @@ class AngleEpsCar(SimCar):
     self.seeds = 0            # seed writes (page TBAR SEEDS)
     self.cal_valid = True
     self.gap_storm = False    # every call a detected call gap: reason 12, counter 0, IDENT, ARMED 0 (rev24 stress)
+    self.lose = 0             # telemetry pairs still to lose on the bus: built (counter and page advance), never received
 
   GATE_TICKS = 750
   SEED_K = 5
@@ -169,6 +170,9 @@ class AngleEpsCar(SimCar):
     b = bytes([(angle.LAYOUT_VERSION << 4) | self.ctr, (page << 5) | (int(self.tgt_clamp) << 4) | (int(self.auth_clip) << 3),
                0, 0, *payload])
     msgs.append((angle.FB_SLOW_ADDR, b + bytes([angle.fb_checksum(angle.FB_SLOW_ADDR, b)]), 0))
+    if self.lose and self.ctr != angle.CTR_RESTART:
+      del msgs[-2:]
+      self.lose -= 1
     self.armed_sent, self.fault_sent, self.div = armed, self.fault, 0
     self.sent.append((tick, fast, closing))
 
@@ -343,7 +347,8 @@ def run(phases, v=20., sim=None, controlsd=False, pause=None):
                       "v_ego": cs.vEgo, "standstill": cs.standstill, "reason": sim.reason, "eps_drive": sim.drive,
                       "cause": ci.CC.angle_sender.cause, "pressed": cs.steeringPressed,
                       "fault_cause": cast(CarState, ci.CS).angle_fault_cause,
-                      "self_clearing": cast(CarState, ci.CS).angle_fault_self_clearing})
+                      "self_clearing": cast(CarState, ci.CS).angle_fault_self_clearing,
+                      "fade_s": getattr(ci.CC.angle_sender, "fade_s", angle.ENGAGE_FADE_S), "desired": desired(i)})
       sim.react(sends, allowed)
   return records
 
@@ -1004,6 +1009,57 @@ class TestStopAndGo:
     first = next(r["i"] for r in pull if r["fault_temp"])
     assert at_speed + 350 + 99 <= first <= at_speed + 350 + 112, (at_speed, first)
     assert pull[first]["fault_cause"] == angle.Cause.NO_TELEMETRY and not pull[first]["self_clearing"]
+
+
+class TestQuickResume:
+  """Review finding 3: a short break in DRIVE (here telemetry pairs lost on the bus, a counter jump the one-skip rule
+  does not cover) re-enters through STANDBY as before, but with the engage fade shortened in proportion to the break."""
+
+  PLAN = staticmethod(_sine(5., 300))
+
+  def _run(self, setup, v=25., refused=0):
+    sim = AngleEpsCar()
+    recs = run([("engage", 600, True, self.PLAN, None), ("break", 400, True, self.PLAN, setup)], sim=sim, v=v)
+    brk = phase(recs, "break")
+    # (a telemetry silence past the panda's 36 ms but inside the car side's 100 ms host age: the panda refuses the DRIVE
+    # frames in between, and the refusal ends DRIVE here too; see FB_HOST_MAX_AGE_S)
+    assert sum(not r["ok"] for r in brk) == refused and sim.drive_unarmed == 0
+    assert all(r["ok"] for r in brk if r["mode"] == angle.MODE_STANDBY)
+    assert all(r["mode"] == angle.MODE_DRIVE for r in brk[:145])
+    s0 = next(r["i"] for r in brk if r["mode"] == angle.MODE_STANDBY)
+    back = next(r["i"] for r in brk[s0:] if r["mode"] == angle.MODE_DRIVE)
+    # panda's and the spec's re-entry: STANDBY at the wheel, and the first DRIVE target is the last STANDBY target
+    assert brk[back]["target"] == brk[back - 1]["target"]
+    assert abs(brk[back - 1]["target"] / 10. - brk[back - 1]["sas"]) <= 0.1
+    return sim, brk, s0, back
+
+  def test_counter_jump_resumes_with_a_short_fade(self):
+    # two pairs lost at the sine's steepest point: the panda's 36 ms window runs out, DRIVE drops, the plan moves on
+    def setup(s, i):
+      if i == 148:
+        s.lose = 2
+    sim, brk, s0, back = self._run(setup)
+    assert back - s0 <= 12 and sim.runs == 1
+    assert brk[back]["fade_s"] < 0.5 * angle.ENGAGE_FADE_S
+    # back on the plan 0.4 s after the re-entry (the full fade would still be a quarter of the way there)
+    assert max(abs(r["target"] / 10. - r["desired"]) for r in brk[back + 40:back + 125]) <= 0.3
+    assert not any(r["fault_temp"] for r in brk)
+
+  def test_long_break_keeps_the_full_fade(self):
+    def setup(s, i):
+      if i == 148:
+        s.lose = 30
+    _, brk, s0, back = self._run(setup, refused=1)
+    assert (back - s0) * DT_CTRL > angle.RESUME_WINDOW_S
+    assert brk[back]["fade_s"] == angle.ENGAGE_FADE_S
+
+  def test_new_run_keeps_the_full_fade(self):
+    # a call gap of a few frames: the EPS starts a new run (counter 0), re-arms, and DRIVE comes back with the full fade
+    def setup(s, i):
+      s.silent = 148 <= i < 151
+    sim, brk, s0, back = self._run(setup)
+    assert sim.runs == 2 and (back - s0) * DT_CTRL <= angle.RESUME_WINDOW_S
+    assert brk[back]["fade_s"] == angle.ENGAGE_FADE_S
 
 
 class TestLkaSetting:
