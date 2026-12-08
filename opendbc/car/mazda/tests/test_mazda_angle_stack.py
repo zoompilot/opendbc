@@ -119,6 +119,8 @@ class AngleEpsCar(SimCar):
     self.cal_valid = True
     self.gap_storm = False    # every call a detected call gap: reason 12, counter 0, IDENT, ARMED 0 (rev24 stress)
     self.lose = 0             # telemetry pairs still to lose on the bus: built (counter and page advance), never received
+    # a driver override (the EPS's law at gain zero: AUTHORITY_ZERO while it takes DRIVE): the driver holds the wheel here
+    self.override_wheel: float | None = None
 
   GATE_TICKS = 750
   SEED_K = 5
@@ -276,6 +278,8 @@ class AngleEpsCar(SimCar):
         continue
       if f["mode"] == angle.MODE_STANDBY:
         self.fault, self.armed, self.drive, self.reason = False, True, False, Reason.NO_REQUEST
+      elif self.armed and self.override_wheel is not None:
+        self.drive, self.reason, self.wheel = True, Reason.AUTHORITY_ZERO, self.override_wheel
       elif self.armed:
         self.drive, self.reason = True, Reason.STEERING
         # the EPS closes its loop on THETA (= theta_sign x wheel + theta_offset): the wheel follows the target
@@ -1043,6 +1047,48 @@ class TestStopAndGo:
     first = next(r["i"] for r in pull if r["fault_temp"])
     assert at_speed + 350 + 99 <= first <= at_speed + 350 + 112, (at_speed, first)
     assert pull[first]["fault_cause"] == angle.Cause.NO_TELEMETRY and not pull[first]["self_clearing"]
+
+
+class TestCeilingStep:
+  """Review item F (route 00000156 t=898.0): the lateral-accel ceiling falls with the speed, and a target held at it (a plan
+  past it, or THETA followed through a driver override beyond it) must walk down at the jerk step, never jump: the panda
+  checks the step from its last target on every frame. Random speed profiles, steps in the speed signal included, through
+  the sender and the panda's own checks: no DRIVE frame is ever refused."""
+
+  @staticmethod
+  def _profile(seed):
+    rng = np.random.default_rng(seed)
+    n = 1500
+    v = float(rng.uniform(6., 25.))
+    vs, accel = [], 0.
+    for i in range(n):
+      if i % 100 == 0:
+        accel = float(rng.uniform(-2., 3.))
+      v += accel * DT_CTRL
+      if rng.random() < 0.05:
+        v += float(rng.choice([-1., 1.]) * rng.uniform(0.03, 0.12))   # a step in the speed signal
+      v = float(np.clip(v, 5.5, 32.))
+      vs.append(v)
+    sign = float(rng.choice([-1., 1.]))
+    # the plan past the ceiling, then a driver override holding the wheel past it while the speed rises, then the plan again
+    over = [(int(rng.integers(300, 700)), int(rng.integers(150, 400)))]
+    return vs, sign, over
+
+  @pytest.mark.parametrize("seed", range(12))
+  def test_no_refused_drive_frame(self, seed):
+    vs, sign, over = self._profile(seed)
+    sim = AngleEpsCar()
+    (o0, olen), = over
+
+    def setup(s, i):
+      s.state["v"] = vs[i]
+      s.override_wheel = sign * 300. if o0 <= i < o0 + olen else None
+    recs = run([("x", len(vs), True, lambda i: sign * 300., setup)], sim=sim, v=vs[0])
+    drive = [r for r in recs if r["mode"] == angle.MODE_DRIVE]
+    refused = [(r["i"], r["target"], r["v_ego"]) for r in drive if not r["ok"]]
+    assert not refused, refused[:5]
+    assert len(drive) > 800 and sim.drive_unarmed == 0
+    assert any(r["reason"] == Reason.AUTHORITY_ZERO and r["mode"] == angle.MODE_DRIVE for r in recs)
 
 
 class TestQuickResume:

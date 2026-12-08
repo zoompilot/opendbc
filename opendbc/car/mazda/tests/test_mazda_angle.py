@@ -1689,6 +1689,21 @@ class TestOverrideResync22:
     assert r.s.drive
     return r
 
+  def test_ceiling_falls_under_a_resync(self):
+    # review item F, route 00000156 t=898.0: THETA followed at -68.75 deg with the driver holding the wheel past the
+    # lateral-accel ceiling; the speed steps 12.683 -> 12.772 m/s and the ceiling falls 68.73 -> 67.80 deg. The target
+    # walks down at the jerk step (the panda's, from its slowest recent speed less 1 m/s, + 1 count), never 9 counts
+    r = self._engaged_at(12.683)
+    for _ in range(400):
+      _, last = r.step(v=12.683, wheel=-70.3, reason=Reason.AUTHORITY_ZERO, theta_deg=-68.75)
+    assert r.s.drive and last == round(-r.s.max_angle(12.683) * angle.DEG_TO_CAN)
+    panda_step = get_max_angle_delta_vm(12.683 - 1., r.s.VM, angle.AngleLimits) * angle.DEG_TO_CAN + 1
+    for _ in range(5):
+      mode, t = r.step(v=12.772, wheel=-70.3, reason=Reason.AUTHORITY_ZERO, theta_deg=-68.75)
+      assert mode == angle.MODE_DRIVE and abs(t - last) <= panda_step, (t, last, panda_step)
+      last = t
+    assert last == round(-r.s.max_angle(12.772) * angle.DEG_TO_CAN)
+
   def test_target_tracks_theta(self):
     v = 3.
     r = self._engaged_at(v)

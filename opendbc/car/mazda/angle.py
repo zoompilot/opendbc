@@ -41,7 +41,7 @@ import numpy as np
 
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.carlog import carlog
-from opendbc.car.lateral import AngleSteeringLimitsVM, apply_steer_angle_limits_vm, get_max_angle_vm
+from opendbc.car.lateral import AngleSteeringLimitsVM, get_max_angle_delta_vm, get_max_angle_vm, rate_limit
 from opendbc.car.vehicle_model import VehicleModel
 
 # ---- 0x243, M1 frame (protocol_m1.md section 2) ----
@@ -942,8 +942,9 @@ class TrackingMonitor:
 
 
 class AngleSender:
-  """STANDBY -> DRIVE -> STANDBY, and the angle on the wire. Limits: apply_steer_angle_limits_vm with the
-  panda's own vehicle model at ENGINE_DATA speed (the panda's speed source, which it reads 1 m/s lower)."""
+  """STANDBY -> DRIVE -> STANDBY, and the angle on the wire. Limits: apply_steer_angle_limits_vm's (lateral accel, then
+  jerk and rate, in that order here) with the panda's own vehicle model at ENGINE_DATA speed (the panda's speed source,
+  which it reads 1 m/s lower)."""
 
   def __init__(self):
     self.VM = VehicleModel(get_safety_CP())
@@ -1051,19 +1052,36 @@ class AngleSender:
       if not self.resyncing:
         start = self.standby_target / DEG_TO_CAN
         want = start + smoothstep((fb.now_ns - self.drive_start_ns) / (self.fade_s * 1e9)) * (want - start)
-      # never past what the EPS's clamp accepts at its own speed (TGT_CLAMP)
+      # The limits, in the panda's order of concern: the wanted angle inside the lateral-accel ceiling (and the EPS's
+      # clamp at its own speed, TGT_CLAMP), THEN the jerk / rate step from the last target. The shared
+      # apply_steer_angle_limits_vm clips to the ceiling after its rate limit, so a ceiling that falls faster than the
+      # jerk step (the speed signal stepping up, a target held at the ceiling or THETA followed past it in a driver
+      # override) moved the target further than the panda's step check allows (route 00000156 t=898.0: 9 counts
+      # where the panda allows 8.98). Here a target above the new ceiling walks down to it at the jerk step.
+      v = max(v_ego_raw, 1.)
+      ceiling = self.max_angle(v_ego_raw)
       clamp = fb.eps_clamp_deg
       if clamp is not None:
-        want = float(np.clip(want, -clamp, clamp))
-      angle = apply_steer_angle_limits_vm(want, self.apply_angle_last, v_ego_raw, wheel_deg, True, AngleLimits, self.VM)
+        ceiling = min(ceiling, clamp)
+      want = float(np.clip(want, -ceiling, ceiling))
+      step = min(get_max_angle_delta_vm(v, self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.MAX_ANGLE_RATE)
+      angle = rate_limit(want, self.apply_angle_last, -step, step)
       # on the 0.1 deg grid the panda sees, so the next step is measured from what went out (the panda's 2.5 deg
       # cap is exact: a float step of 2.5 must never round to 26 counts)
       target = int(np.clip(round(angle * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
-      self.apply_angle_last = target / DEG_TO_CAN
-      self.output_deg = self.apply_angle_last - fb.meas_offset
-      self.drive_frames += 1
-      self.last_drive = (fb.now_ns, fb.restarts, fb.ref_losses)
-      return MODE_DRIVE, target
+      # The panda also checks the ceiling itself on every frame (steer_angle_cmd_checks_vm), at its slowest recent speed
+      # less 1 m/s, so at or above eps_clamp_vm(v) of the speed here; while walking down, the target is above this side's
+      # ceiling but far below that one. Only a ceiling falling by more than that margin in one frame could put both rules
+      # out of reach at once: then STANDBY at the wheel, which the panda always takes, never a frame it refuses.
+      if abs(target) <= eps_clamp_vm(v) * DEG_TO_CAN:
+        self.apply_angle_last = target / DEG_TO_CAN
+        self.output_deg = self.apply_angle_last - fb.meas_offset
+        self.drive_frames += 1
+        self.last_drive = (fb.now_ns, fb.restarts, fb.ref_losses)
+        return MODE_DRIVE, target
+      self.drive = False
+      self.standby_frames = 0
+      self.cause = Cause.PANDA_REFUSED
 
     # STANDBY: the wheel angle, which the EPS takes as its last accepted target and the panda requires.
     # ARMED in a fresh 0x6B2 (part of fb.ready) is the EPS's own word that it took a STANDBY. The hold
