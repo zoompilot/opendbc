@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 import pytest
 
 from opendbc.car import structs
+from opendbc.car.car_helpers import get_car
 from opendbc.car.mazda.interface import CarInterface
 from opendbc.car.mazda.values import CAR, MazdaFlags, MazdaSafetyFlags
 from opendbc.sunnypilot.car.interfaces import car_fw_for_params
@@ -60,6 +61,18 @@ def test_torque_mode_is_the_stock_unit(off, alpha_long):
 def test_torque_mode_touches_only_the_angle_eps():
   others = [_fw(b'KSD5+3210X+Z+00' + b'\x00' * 9), _fw(STOCK_FW), _fw(ANGLE_FW, "engine", 0x7e0)]
   assert [f.fwVersion for f in car_fw_for_params(others, [{ANGLE_MODE_PARAM: "0"}])] == [f.fwVersion for f in others]
+
+
+@pytest.mark.parametrize("platform", [CAR.MAZDA_CX5, CAR.MAZDA_CX5_2022])
+@pytest.mark.parametrize("mode", ["0", "1"])
+def test_cached_car_params_start(platform, mode):
+  # every start after the first since boot fingerprints from CarParamsCache, whose carFw are capnp readers
+  cached = structs.CarParams(carVin="JM3KF0000N0000000", carFw=_car_fw(ANGLE_FW))
+  with structs.car.CarParams.from_bytes(cached.to_bytes()) as cached_params:
+    CI = get_car(lambda wait_for_one=False: [[]], lambda msgs: None, lambda obd: None, False, False, cached_params,
+                 str(platform), [{ANGLE_MODE_PARAM: mode == "1"}])
+  assert bool(CI.CP.flags & MazdaFlags.ANGLE_EPS) == (mode == "1")
+  assert [fw.fwVersion for fw in CI.CP.carFw] == [ANGLE_FW, _car_fw(ANGLE_FW)[1].fwVersion]
 
 
 def test_reported_firmware_is_kept():

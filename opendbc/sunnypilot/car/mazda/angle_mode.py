@@ -26,7 +26,8 @@ def car_fw_for_params(car_fw: list[structs.CarParams.CarFw], params_dict: dict[s
   out = []
   for fw in car_fw:
     if fw.ecu == 'eps' and fw.fwVersion in ANGLE_EPS_FW:
-      fw = fw.copy()
+      # card's cached CarParams (every start after the first since boot) hands in readers, which have no copy()
+      fw = fw.as_builder() if hasattr(fw, "as_builder") else fw.copy()
       fw.fwVersion = fw.fwVersion.replace(b'+', b'-')
     out.append(fw)
   return out
