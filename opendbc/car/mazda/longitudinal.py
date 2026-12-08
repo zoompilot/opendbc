@@ -33,6 +33,8 @@ RELEASE_ACCEL = 0.25  # m/s^2
 BREAKAWAY_FRAMES = int(3.0 / DT_CTRL)
 # Stock's release ramp holds for this long; every stock release pulse falls inside it.
 RELEASE_SHAPE_FRAMES = int(0.2 / DT_CTRL)
+# Frames the brake release may hold the command above the plan.
+BRAKE_RELEASE_FRAMES = int(CarControllerParams.ACCEL_BRAKE_RELEASE_T / DT_CTRL)
 # leadVisible toggles 2.3 times a minute while moving, half its runs under 0.6 s, mostly on a
 # marginal lead past 100 m. Showing it after 0.5 s and dropping it after 1.0 s leaves under one
 # change a minute (routes 25e-2c1, 4a3fe2b0e8aec968/0000006e).
@@ -143,16 +145,22 @@ class AccelShaper:
 
   A hold's release ramps up from the relaxed command, with a bounded breakaway while the car is
   still stopped. Otherwise the plan is slew-limited, and positive commands are capped by a
-  ceiling and build rate keyed on speed and lift at stock's rate. The standstill hold's own
-  commands come last. accel_last is the command sent the frame before.
+  ceiling and build rate keyed on speed and lift at stock's rate. A plan that is done braking
+  walks the command up until the DSC lets go, because until then the PCM keeps the engine at fuel
+  cut and the car coasts whatever the command says. The standstill hold's own commands come last.
+  accel_last is the command sent the frame before.
   """
 
   def __init__(self):
     self.release_ramp: float | None = None
     self.breakaway_frames = 0
+    self.brake_release_frames = 0
 
   def update(self, long_active: bool, plan_accel: float, accel_last: float, sm: StandstillHold,
-             standstill: bool, body_hold: bool, v_ego: float) -> float:
+             standstill: bool, body_hold: bool, v_ego: float, friction_braking: bool = False) -> float:
+    # Each release is one bounded attempt, so a DSC that keeps braking is not leaned on.
+    if not (friction_braking and long_active) or plan_accel < 0.:
+      self.brake_release_frames = 0
     if sm.just_released:
       # Never-latched stops relax in one frame; latched holds ramp from the relaxed command.
       self.release_ramp = CarControllerParams.ACCEL_HOLD_LATCHED if sm.latched_release else \
@@ -198,6 +206,11 @@ class AccelShaper:
         if accel_last > 0. and plan_accel >= 0.:
           # Lift the throttle at stock's rate; a brake request bypasses this above.
           accel = max(accel, accel_last + CarControllerParams.ACCEL_LIFT_LIMIT * DT_CTRL)
+        if friction_braking and plan_accel >= 0. and not standstill and self.brake_release_frames < BRAKE_RELEASE_FRAMES:
+          # The plan is done braking but the DSC is not: cross the PCM's release threshold.
+          self.brake_release_frames += 1
+          accel = max(accel, min(accel_last + CarControllerParams.ACCEL_BRAKE_RELEASE_RAMP * DT_CTRL,
+                                 CarControllerParams.ACCEL_BRAKE_RELEASE_MAX))
       if sm.car_has_hold:
         # Stop requesting brake hold after the body ECU takes ownership.
         accel = CarControllerParams.ACCEL_HOLD_LATCHED

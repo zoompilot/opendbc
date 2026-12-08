@@ -283,7 +283,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
               gas_pressed=CS.out.gasPressed)
 
     accel = self.accel_shaper.update(long_active, CC.actuators.accel, self.accel_last, sm, CS.out.standstill,
-                                     CS.body_hold, CS.out.vEgoRaw)
+                                     CS.body_hold, CS.out.vEgoRaw, CS.friction_braking)
     self.accel_last = accel
     lead_shown = self.lead_icon.update(CC.hudControl.leadVisible)
 

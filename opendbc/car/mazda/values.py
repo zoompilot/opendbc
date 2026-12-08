@@ -55,6 +55,14 @@ class CarControllerParams:
   # torque controller's kp ends it on the fitted plant (docs/zoompilot/mazda-lateral.md, "Crawl");
   # below 2 m/s it gives back gain, or the wheel stays stuck short of a parking-speed target.
   LOW_SPEED_KP_SCALE_LOOKUP = ([2., 3., 7.5], [0.6, 0.4, 1.])  # m/s, factor
+  # The wheel-stop prediction's plant (WheelStopModel in opendbc/sunnypilot/car/lateral_tune.py),
+  # fitted on the CX-5 2022 behind KSD5-3210X-C and used behind every steer-to-zero EPS: the slew
+  # is the firmware's, the spring each car's own tune. docs/zoompilot/mazda-lateral.md,
+  # "Stopping the wheel on target".
+  WHEEL_STOP_DAMPING_LOOKUP = ([0.75, 1.6], [4.5, 2.5])  # m/s, delivered counts per deg/s of wheel rate
+  WHEEL_STOP_LAG = 0.1                                   # s: the firmware answers a reversal in 12 to 40 ms; the rest is the loop
+  WHEEL_STOP_SPRING_MIN = 3.5                            # delivered counts per deg: tyre scrub, what is left at a crawl
+  WHEEL_STOP_SPEED_FADE = ([3., 4.5], [1., 0.])          # m/s, factor: above it the tunes' own damping does as well or better
   # The delivered ceiling by speed: the map's plateau, then the speed limit (1117 counts to 30 km/h,
   # 995 at 40, 622 from 50). controlsd sees saturation there. Legacy firmware shares the tune and
   # adds only the 45 kph floor.
@@ -149,6 +157,13 @@ class CarControllerParams:
   ACCEL_BUILD_V = [3.0, 0.8, 0.6]  # m/s3
   # Stock's throttle lift rate, while the plan is still >= 0; a brake request skips it.
   ACCEL_LIFT_LIMIT = -2.0  # m/s3
+  # Once the DSC brakes for the cruise request the PCM holds the engine at fuel cut until the
+  # command passes its release threshold, coasting accel plus ~0.3 (0.15 to 0.2 on the flat, up to
+  # 0.45 in the low gears). A plan back at zero or above walks the command up to at most this,
+  # at this rate, for no longer than this, until the DSC lets go.
+  ACCEL_BRAKE_RELEASE_MAX = 0.45   # m/s2
+  ACCEL_BRAKE_RELEASE_RAMP = 1.5   # m/s3
+  ACCEL_BRAKE_RELEASE_T = 0.75     # s
   # Limit upward plan-command slew in the brake region without delaying braking response.
   ACCEL_WINDUP_LIMIT = 4.0 * DT_CTRL     # m/s2 per frame
   ACCEL_WINDDOWN_LIMIT = -10.0 * DT_CTRL  # m/s2 per frame, clips only the p99.9+ steps

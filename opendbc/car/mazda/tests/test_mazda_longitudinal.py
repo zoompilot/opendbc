@@ -231,6 +231,57 @@ def test_throttle_lift_follows_stock_but_braking_does_not_wait(cc, cs):
   assert cc.accel_last - prev == pytest.approx(CarControllerParams.ACCEL_WINDDOWN_LIMIT, abs=1e-6)
 
 
+def test_brake_release_walks_the_command_up_until_the_dsc_lets_go(cc, cs):
+  """With the DSC braking the PCM holds the engine at fuel cut until the command passes its release
+  threshold: 132 times in 113 engaged minutes the plan sat at zero or above while the car still
+  coasted down, half of them for over 0.37 s and a tenth for over 1.45 s. The command climbs past
+  the plan until the DSC answers, then comes back at the lift rate."""
+  ramp = CarControllerParams.ACCEL_BRAKE_RELEASE_RAMP * DT_CTRL
+  cc.accel_last = 0.02
+  prev = cc.accel_last
+  for _ in range(seconds(0.1)):
+    step_long(cc, cs, accel=0.02, cruise_engaged=True, v_ego=15., friction_braking=True)
+    assert cc.accel_last - prev == pytest.approx(ramp, abs=1e-6)
+    prev = cc.accel_last
+  step_long(cc, cs, accel=0.02, cruise_engaged=True, v_ego=15.)
+  assert cc.accel_last - prev == pytest.approx(CarControllerParams.ACCEL_LIFT_LIMIT * DT_CTRL, abs=1e-6)
+
+
+def test_brake_release_is_bounded_and_gives_up(cc, cs):
+  cc.accel_last = 0.
+  peak = 0.
+  for _ in range(seconds(CarControllerParams.ACCEL_BRAKE_RELEASE_T)):
+    step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=15., friction_braking=True)
+    peak = max(peak, cc.accel_last)
+  assert peak == pytest.approx(CarControllerParams.ACCEL_BRAKE_RELEASE_MAX, abs=1e-6)
+  # a DSC that keeps braking is not leaned on: back to the plan, and no second try in this episode
+  for _ in range(seconds(1.0)):
+    step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=15., friction_braking=True)
+  assert cc.accel_last == pytest.approx(0., abs=1e-6)
+  # the next braking episode gets its own attempt
+  step_long(cc, cs, accel=-0.5, cruise_engaged=True, v_ego=15., friction_braking=True)
+  cc.accel_last = 0.
+  step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=15., friction_braking=True)
+  assert cc.accel_last > 0.
+
+
+@pytest.mark.parametrize("kwargs", [
+  dict(accel=-0.1, v_ego=15.),                   # the plan still wants to slow: the hysteresis is the PCM's to keep
+  dict(accel=0.2, v_ego=0., standstill=True),    # the stop-and-go release owns a stopped car
+])
+def test_brake_release_leaves_braking_and_standstill_alone(cc, cs, kwargs):
+  cc.accel_last = min(kwargs["accel"], 0.)
+  for _ in range(seconds(0.3)):
+    step_long(cc, cs, cruise_engaged=True, friction_braking=True, **kwargs)
+    assert cc.accel_last <= max(kwargs["accel"], 0.) + 1e-6
+
+
+def test_brake_release_never_lowers_a_plan_already_past_it(cc, cs):
+  cc.accel_last = 1.0
+  step_long(cc, cs, accel=1.0, cruise_engaged=True, v_ego=8., friction_braking=True)
+  assert cc.accel_last == pytest.approx(1.0, abs=1e-6)
+
+
 def test_ceiling_by_speed(cc, cs):
   """In town the wire may ask for the panda's 2.0; from 14 m/s never more than stock's own
   accelerating command at that speed."""

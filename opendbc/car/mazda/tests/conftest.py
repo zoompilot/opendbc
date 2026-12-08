@@ -43,6 +43,7 @@ MSG_NAMES = {
   CRZ_CTRL: "CRZ_CTRL",
   CAM_LKAS: "CAM_LKAS",
   CAM_LANEINFO: "CAM_LANEINFO",
+  0x21f: "CRZ_EVENTS",
 }
 
 SESSION_PROG_DAT = bytes([0x02, 0x10, 0x02, 0, 0, 0, 0, 0])
@@ -155,7 +156,7 @@ def car_control_sp(handback=False, lead_d_rel=12.0, lead_v_rel=0.0, send_button=
 
 # CarState seeded without a bus
 
-def set_car_state(cs: CarState, out=None, *, body_hold=False, stock_radar_alive=False, stock_radar_gone=None,
+def set_car_state(cs: CarState, out=None, *, body_hold=False, friction_braking=False, stock_radar_alive=False, stock_radar_gone=None,
                   fsc_settled=True, radar_was_silenced=False, radar_session_refused=False,
                   radar_bus_healthy=True,
                   lkas_blocked=False, lkas_effective=0, steer_startup_hold=False, lkas_allowed_speed=True, hud_fitted=True, lkas_rejected=0,
@@ -177,6 +178,7 @@ def set_car_state(cs: CarState, out=None, *, body_hold=False, stock_radar_alive=
   cs.out = out if out is not None else car_state(**out_kwargs)
   cs.eps_speed = cs.out.vEgoRaw
   cs.body_hold = body_hold
+  cs.friction_braking = friction_braking
   cs.cruise_enabled = cs.out.cruiseState.enabled if cruise_enabled is None else cruise_enabled
   cs.cruise_available = cs.out.cruiseState.available if cruise_available is None else cruise_available
   cs.stock_radar_seen = True

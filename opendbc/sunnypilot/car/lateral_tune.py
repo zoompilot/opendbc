@@ -8,6 +8,10 @@ Per-car lateral tune data: the speed-dependent torque table and the carcontrolle
 scale, rail and slew, as the controller and the torque learner read them.
 """
 import functools
+import math
+from typing import NamedTuple
+
+from opendbc.car import DT_CTRL
 
 
 @functools.cache
@@ -59,6 +63,46 @@ def get_low_speed_kp_scale(CP):
   if lookup is None:
     return None
   return [float(x) for x in lookup[0]], [float(x) for x in lookup[1]]
+
+
+class WheelStopModel(NamedTuple):
+  """A wheel that below ~30 km/h is a damped spring behind a slew-limited EPS, on the
+  carcontroller's torque scale: torque = spring x angle + damping x rate + friction."""
+  slew: float                                     # torque per second the EPS takes off
+  damping: tuple[list[float], list[float]]        # (m/s, torque per deg/s)
+  spring_min: float                               # torque per deg, the floor at a crawl
+  speed_fade: tuple[list[float], list[float]]     # (m/s, factor)
+  lag: float                                      # s before a new command moves the EPS's output at all
+
+  def travel(self, rate: float, spring: float, damping: float) -> float:
+    """Degrees the wheel still turns, signed like rate (deg/s), if the EPS starts taking torque
+    off now at its slew: what it covers in the EPS's lag, then while the torque comes off.
+    From d(torque)/dt = -slew = spring x rate + damping x d(rate)/dt, the rate decays to zero in
+    (damping/spring) ln(1 + spring |rate| / slew) seconds."""
+    w = abs(rate)
+    if w < 1e-6:
+      return 0.0
+    x = spring * w / self.slew
+    # the series below x = 1e-3, where the closed form loses its digits: damping w^2 / (2 slew)
+    travel = damping * w * w / (2. * self.slew) if x < 1e-3 else damping / spring * (w - self.slew / spring * math.log1p(x))
+    return math.copysign(travel + w * self.lag, rate)
+
+
+def get_wheel_stop_model(CP):
+  """The car's WheelStopModel, or None: the brand's CarControllerParams.WHEEL_STOP_* behind an EPS
+  that steers to a stop (minSteerSpeed 0, as get_speed_dep_config_for_car reads it). One with a
+  floor never steers in the model's speed range."""
+  ccp = _controller_params_class(CP)
+  if not hasattr(ccp, 'WHEEL_STOP_DAMPING_LOOKUP') or CP.minSteerSpeed > 0:
+    return None
+  steer_max = float(ccp.STEER_MAX)
+  bp, damping = ccp.WHEEL_STOP_DAMPING_LOOKUP
+  fade_bp, fade = ccp.WHEEL_STOP_SPEED_FADE
+  return WheelStopModel(slew=float(ccp.EPS_SLEW) / DT_CTRL / steer_max,
+                        damping=([float(x) for x in bp], [float(x) / steer_max for x in damping]),
+                        spring_min=float(ccp.WHEEL_STOP_SPRING_MIN) / steer_max,
+                        speed_fade=([float(x) for x in fade_bp], [float(x) for x in fade]),
+                        lag=float(ccp.WHEEL_STOP_LAG))
 
 
 def get_steer_rail_schedule(CP):
