@@ -241,7 +241,7 @@ AUTH_CLIP_FRAMES = 42
 # Each 0x6B2 is paired with the mean of the two 0x082 frames around it in arrival order (continuous 0x082
 # counter): the 0x082 period is 15 ms, so the residual skew is about +-7.5 ms plus the sensor's bus lag
 # (fitted 0-14 ms), within the firmware-timing variants v2 / v3 the tables were made with.
-# (a) the latched offset x: the median of d over REF_OFFSET_SAMPLES pairs taken on quiet ticks, the
+# (a) the latched offset x: the median of d over REF_OFFSET_SAMPLES pairs (here the middle-ten mean, below) taken on quiet ticks, the
 # definition angle_tol's x uses (|w| < 3 deg/s, |ts| < 5 counts; median of SAS - angle 1), here also near
 # centre, which keeps the scale error (0.25 % median, 1.05 % p5) under 0.16 deg. Its spread with the
 # first-drive calibration's still-wheel latch (latch_tol 1.5 deg, latch_w_max 5 deg/s; angle_tol
@@ -252,6 +252,15 @@ REF_STILL_RATE = 3.         # deg/s, |0x6B2 RATE|
 REF_STILL_TORQUE = 5        # 0x240 torque sensor counts (carState steeringTorque); twist 0.038 deg per count
 REF_STILL_ANGLE = 15.       # deg, |0x082|
 REF_OFFSET_SAMPLES = 50     # quiet pairs per estimate, about 0.75 s at the 0x082 rate; again after every new run
+# The estimate is the mean of the middle REF_OFFSET_MID of those pairs (sorted), not their median. There is lash between
+# THETA and 0x082 (review item E, routes 00000156 / 00000157): quiet d after rightward motion sits 0.23-0.26 deg above d
+# after leftward motion (medians +0.19 / -0.04 and -0.38 / -0.64 deg), so the pairs are bimodal by the wheel's last
+# direction and a median jumps across the gap whenever the mix passes half: up to 0.34 deg in one update on 00000157.
+# The middle-ten mean moves at most gap / REF_OFFSET_MID per pair (largest per-update change on both routes 0.10 deg,
+# lash_check.py), still ignores up to 20 pairs on one side, and reaches a new reference about as fast as the median
+# (within REF_MEAS_SETTLED_DEG of a 1 deg step after 28 new pairs instead of 26). With both directions in the window it
+# sits between the two lash positions in proportion to the mix.
+REF_OFFSET_MID = 10
 # A new run of the same reference does not wait for REF_OFFSET_SAMPLES quiet pairs again: the estimate the last
 # run had is taken back once REF_RUN_SAMPLES pairs in a row, quiet or not, sit within REF_RUN_T0_DEG of it plus
 # the same rate and torque terms as the consistency check. A pair outside drops it and the full estimate runs
@@ -418,7 +427,7 @@ class RefCheck:
   (control/rev2/REPORT.md 6). A wrong latch makes the EPS steer to the target minus the error and hold it,
   and it masks a later sign flip from the firmware's own mismatch check.
 
-  - offset: the median of d over the last REF_OFFSET_SAMPLES quiet pairs, None until there are that
+  - offset: the mean of the middle REF_OFFSET_MID of the last REF_OFFSET_SAMPLES quiet pairs, None until there are that
     many. DRIVE needs it known and within REF_OFFSET_MAX_DEG. Not latching: it follows the latest quiet
     pairs. Started over on every new reference, and on a new telemetry run unless the run's first pairs
     agree with the last estimate (REF_RUN_*).
@@ -493,7 +502,10 @@ class RefCheck:
 
   @property
   def offset(self) -> float | None:
-    return float(np.median(self.window)) if len(self.window) == REF_OFFSET_SAMPLES else None
+    if len(self.window) != REF_OFFSET_SAMPLES:
+      return None
+    lo = (REF_OFFSET_SAMPLES - REF_OFFSET_MID) // 2
+    return sum(sorted(self.window)[lo:lo + REF_OFFSET_MID]) / REF_OFFSET_MID
 
   @property
   def offset_bad(self) -> bool:

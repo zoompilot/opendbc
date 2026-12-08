@@ -896,10 +896,11 @@ class TestRefCheck:
   def test_offset_gate_is_not_latching(self):
     fb = _ref_fb(2.)
     assert fb.ref_blocked and not fb.ready
-    # the estimate follows the latest quiet pairs: once the median is back inside, DRIVE may resume
+    # the estimate follows the latest quiet pairs: once it is back inside, DRIVE may resume. The middle-ten mean of 50:
+    # 2 - 1.5 x (new pairs past 20) / 10, inside the 1.5 deg gate from the 24th 0.5 deg pair
     for i in range(angle.REF_OFFSET_SAMPLES):
       _step(fb, 0.5, 0.)
-      assert fb.ref_blocked == (i < angle.REF_OFFSET_SAMPLES // 2 - 1), i   # median of 50: the mean of the middle two
+      assert fb.ref_blocked == (i < 23), i
     # DRIVE once openpilot's measured angle has slewed from the clipped 1.5 to 0.5 deg (2 deg/s: 0.5 s)
     n = 0
     while not fb.ready:
@@ -907,11 +908,38 @@ class TestRefCheck:
       n += 1
     assert abs(fb.meas_offset - 0.5) <= angle.REF_MEAS_SETTLED_DEG and 0.35 <= (n + angle.REF_OFFSET_SAMPLES // 2) * 0.01 <= 0.55
 
-  def test_median_ignores_a_few_outliers(self):
+  def test_estimate_ignores_a_few_outliers(self):
+    # the middle-ten mean of 50 ignores up to 20 pairs on one side (a median 24)
     fb = _ref_fb(0.)
-    for _ in range(angle.REF_OFFSET_SAMPLES // 2 - 1):
+    for _ in range((angle.REF_OFFSET_SAMPLES - angle.REF_OFFSET_MID) // 2):
       _step(fb, 3.5, 0.)   # under the dynamic bound, over the offset gate
-    assert fb.ready
+    assert fb.ready and fb.ref.offset == pytest.approx(0., abs=0.07)
+
+  def test_estimate_does_not_hop_across_lash(self):
+    # review item E: quiet pairs are bimodal by the wheel's last direction (lash, 0.23-0.26 deg on the owner's car). As
+    # the mix passes half the estimate moves in steps of at most gap / REF_OFFSET_MID per pair; a median jumped the
+    # whole gap within two pairs (route 00000157 t=175.3: 0.34 deg in one update, DRIVE lost at 26 m/s)
+    gap = 0.3
+    rc = angle.RefCheck()
+    seq = [0.] * angle.REF_OFFSET_SAMPLES + [-gap] * angle.REF_OFFSET_SAMPLES
+    offs = []
+    for d in seq:
+      rc.add(d, 0., 0., 0.)
+      offs.append(rc.offset)
+    offs = [o for o in offs if o is not None]
+    assert offs[0] == 0. and offs[-1] == pytest.approx(-gap)
+    assert max(abs(b - a) for a, b in zip(offs, offs[1:], strict=False)) <= gap / angle.REF_OFFSET_MID + 1e-9
+
+  def test_estimate_tracks_a_new_reference(self):
+    # a genuinely new latched reference (0 -> 1 deg): within REF_MEAS_SETTLED_DEG after 28 new pairs (a median: 26)
+    rc = angle.RefCheck()
+    for _ in range(angle.REF_OFFSET_SAMPLES):
+      rc.add(0., 0., 0., 0.)
+    n = 0
+    while abs(rc.offset - 1.) > angle.REF_MEAS_SETTLED_DEG:
+      rc.add(1., 0., 0., 0.)
+      n += 1
+    assert n <= 28
 
   def test_dynamic_bound(self):
     tol = angle.REF_DYN_T0_DEG
