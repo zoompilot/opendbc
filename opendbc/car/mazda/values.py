@@ -122,6 +122,13 @@ class CarControllerParams:
   ACCEL_BUILD_V = [3.0, 0.8, 0.6]  # m/s3
   # Stock's throttle lift rate, while the plan is still >= 0; a brake request skips it.
   ACCEL_LIFT_LIMIT = -2.0  # m/s3
+  # Once the DSC brakes for the cruise request the PCM holds the engine at fuel cut until the
+  # command passes its release threshold, coasting accel plus ~0.3 (0.15 to 0.2 on the flat, up to
+  # 0.45 in the low gears). A plan back at zero or above walks the command up to at most this,
+  # at this rate, for no longer than this, until the DSC lets go.
+  ACCEL_BRAKE_RELEASE_MAX = 0.45   # m/s2
+  ACCEL_BRAKE_RELEASE_RAMP = 1.5   # m/s3
+  ACCEL_BRAKE_RELEASE_T = 0.75     # s
   # Limit upward plan-command slew in the brake region without delaying braking response.
   ACCEL_WINDUP_LIMIT = 4.0 * DT_CTRL     # m/s2 per frame
   ACCEL_WINDDOWN_LIMIT = -10.0 * DT_CTRL  # m/s2 per frame, clips only the p99.9+ steps

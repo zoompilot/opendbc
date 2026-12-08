@@ -15,7 +15,7 @@ from opendbc.car import structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carstate import ButtonType, LKAS_REARM_FRAMES, LKAS_REARM_FAULT_FRAMES, STEER_REFUSED_ALERT_FRAMES
-from opendbc.car.mazda.tests.conftest import car_interface, car_params, car_params_sp, packer
+from opendbc.car.mazda.tests.conftest import car_interface, car_params, car_params_sp, packer, parse_frame
 from opendbc.car.mazda.values import CAR, CarControllerParams
 
 MAIN_OFF_DEBOUNCE_SAMPLES = CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES
@@ -30,6 +30,8 @@ NAV_SPEED_LIMIT = 0x3d1
 CLUSTER_DISPLAY = 0x4f3
 GEAR = 0x228
 EPB = 0x79
+CRZ_EVENTS = 0x21f
+DSC_CRUISE_BRAKE = 0x21e
 RADAR_UDS_RESP = 0x76c
 
 # Real CAM_LANEINFO prefixes, captured on two CX-5 2022s running the same FSC firmware
@@ -219,6 +221,37 @@ class TestBodyHold:
   def test_a_body_without_the_frame_keeps_can_valid(self, alpha_long):
     pt = car_interface(alpha_long=alpha_long).can_parsers[Bus.pt]
     assert pt.message_states[EPB].ignore_alive
+
+
+class TestFrictionBraking:
+  """The PCM asks the DSC to brake in CRZ_EVENTS (0x21F) and the DSC answers in 0x21E while it
+  does. Frames from route 0000016d, with the command openpilot was sending."""
+
+  @pytest.mark.parametrize("crz_events, dsc, expected", [
+    ("32acc15926b33855", "00000000080002f5", True),    # -1.2 m/s2, the DSC braking
+    ("32acc17926f2e46a", "0000000000000df2", False),   # -0.2 m/s2, asked but not yet applied
+    ("32acc18d071ccc77", "00000000000006f9", False),   # +0.45 m/s2
+  ])
+  def test_needs_the_request_and_the_dsc_answer(self, crz_events, dsc, expected):
+    CI = car_interface(alpha_long=True)
+    for i in range(2):
+      feed(CI, i, (CRZ_EVENTS, bytes.fromhex(crz_events), 0), (DSC_CRUISE_BRAKE, bytes.fromhex(dsc), 0))
+    assert CI.CS.friction_braking is expected
+
+  def test_the_pcm_request_is_the_command_it_forwards(self):
+    vl = parse_frame(CRZ_EVENTS, bytes.fromhex("32acc15926b33855"))
+    assert vl["BRAKE_REQUEST"] == 1
+    assert vl["ACCEL_REQUEST"] == pytest.approx(-1.2, abs=2e-3)
+
+  def test_stock_longitudinal_never_reads_it(self):
+    CI = car_interface(alpha_long=False)
+    for i in range(2):
+      feed(CI, i, (CRZ_EVENTS, bytes.fromhex("32acc15926b33855"), 0), (DSC_CRUISE_BRAKE, bytes.fromhex("00000000080002f5"), 0))
+    assert not CI.CS.friction_braking
+
+  def test_a_car_without_the_dsc_frame_keeps_can_valid(self):
+    pt = car_interface(alpha_long=True).can_parsers[Bus.pt]
+    assert pt.message_states[DSC_CRUISE_BRAKE].ignore_alive
 
 
 def feed_guard(CI, secs, radar_alive, start_frame=0, acc_active=False):

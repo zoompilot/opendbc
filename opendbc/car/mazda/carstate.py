@@ -110,6 +110,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.fsc_settled_frames = 0
     # The body ECU owns the standstill brake hold.
     self.body_hold = False
+    # The DSC is braking for the cruise request, which holds the engine at fuel cut.
+    self.friction_braking = False
 
   @property
   def fsc_settled(self) -> bool:
@@ -186,6 +188,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     can_gear = int(cp.vl["GEAR"]["GEAR"])
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(can_gear, None))
     self.body_hold = body_holds(cp.vl)
+    if self.CP.openpilotLongitudinalControl:
+      # The PCM hands the DSC the braking (CRZ_EVENTS, 0x21F) and the DSC answers while it applies it (0x21E).
+      self.friction_braking = bool(cp.vl["CRZ_EVENTS"]["BRAKE_REQUEST"]) and bool(cp.vl["NEW_MSG_33"]["BRAKE_ACTIVE"])
     self.hud_fitted = cp.vl["CLUSTER_DISPLAY"]["HUD_TYPE"] != 0
 
     ret.genericToggle = bool(cp.vl["BLINK_INFO"]["HIGH_BEAMS"])
@@ -419,6 +424,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # Do not require liveness for frames intentionally absent after radar teardown.
       pt_messages.append(("CRZ_INFO", float("nan")))
       pt_messages.append(("RADAR_UDS_RESPONSE", float("nan")))
+      # The DSC's cruise-brake status only shapes the brake release, so it never gates canValid.
+      pt_messages.append(("NEW_MSG_33", float("nan")))
     cam_messages = [
       # Read these optional camera messages without making them part of canValid.
       ("CAM_LANEINFO", float("nan")),
