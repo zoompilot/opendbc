@@ -1687,9 +1687,13 @@ class TestOverrideResync22:
     # THETA is the EPS's frame (theta_sign x wheel + theta_offset): the target follows it, not openpilot's wheel
     # (1 deg apart from the start: an offset inside REF_OFFSET_MAX_DEG, so DRIVE goes on)
     v = 3.
+    # (until the estimate has settled on the 1 deg: THETA here never follows the target, so the tracking monitor would
+    # end DRIVE 2.5 s after it began)
     r = Run(Reason.STEERING)
-    for _ in range(300):
+    for _ in range(200):
       r.step(desired=0., wheel=10., v=v, reason=Reason.STEERING if r.s.drive else Reason.NO_REQUEST, theta_deg=11.)
+      if r.s.drive and r.fb.meas_offset == 1.:
+        break
     assert r.s.drive and r.fb.meas_offset == 1.
     for _ in range(30):
       mode, t = r.step(desired=0., wheel=10., v=v, reason=Reason.AUTHORITY_ZERO, theta_deg=11.)

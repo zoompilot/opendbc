@@ -759,10 +759,17 @@ class AngleFeedback:
             and not self.build_bad and not self.cal_bad and not self.protocol_bad and not self.cal_invalid and not self.mismatch)
 
   @property
+  def steerable(self) -> bool:
+    """DRIVE may go on: eps_ready, openpilot's reference check passed (an estimate within REF_OFFSET_MAX_DEG, not
+    tripped), and the EPS's speed is known, trusted and agrees with ours. Not meas_settled: once in DRIVE a moving
+    estimate is followed by meas_offset's slew (REF_MEAS_SLEW_DEG_S), which is what the slew is for; route 00000157 lost
+    DRIVE at 26-29 m/s each time the estimate moved more than REF_MEAS_SETTLED_DEG in one update."""
+    return self.eps_ready and self.ref.ok and self.speed_ok
+
+  @property
   def ready(self) -> bool:
-    """DRIVE may be sent: eps_ready, openpilot's reference check passed, the sender's offset to THETA's frame is
-    settled on the estimate (meas_offset), and the EPS's speed is known, trusted and agrees with ours."""
-    return self.eps_ready and self.ref.ok and self.meas_settled and self.speed_ok
+    """DRIVE may start: steerable, and the sender's offset to THETA's frame is settled on the estimate (meas_offset)."""
+    return self.steerable and self.meas_settled
 
   @property
   def speed_known(self) -> bool:
@@ -984,7 +991,7 @@ class AngleSender:
       self.steering_since_ns = None
     if self.drive:
       # a CALL_GAP or STATE_FAULT frame ends DRIVE at once, inside the engage grace too (the EPS has disarmed)
-      keep = lat_active and fb.ready and not drive_rejected and not clamped and fb.eps_event is None and not tripped
+      keep = lat_active and fb.steerable and not drive_rejected and not clamped and fb.eps_event is None and not tripped
       running = (fb.reason in DRIVE_REASONS or self.drive_frames < ENGAGE_GRACE_FRAMES
                  or fb.now_ns - self.drive_start_ns < ENGAGE_GRACE_S * 1e9)
       self.not_running = keep and not running

@@ -603,6 +603,21 @@ class TestAngleStack:
     assert abs(hold[-1]["wheel"] - 2.) < 0.15 and abs(after[-1]["wheel"] - 2.) < 0.15
     assert after[-1]["mode"] == angle.MODE_DRIVE and all(r["ok"] for r in after if r["mode"] == angle.MODE_DRIVE)
 
+  def test_moving_estimate_does_not_end_drive(self):
+    # review item E1: the latched offset moves by 0.5 deg mid-drive (here THETA's frame itself, as a lash change moves the
+    # quiet pairs): the estimate moves with it, meas_offset follows at its slew, and DRIVE goes on throughout, every
+    # frame inside the panda's limits; the wheel (0x082) stays on the plan
+    sim = AngleEpsCar()
+
+    def shift(s, i):
+      s.theta_offset = 0.5
+    recs = run([("hold", 400, True, lambda i: 2., None), ("shift", 300, True, lambda i: 2., shift)], sim=sim, v=27.)
+    sh = phase(recs, "shift")
+    assert phase(recs, "hold")[-1]["mode"] == angle.MODE_DRIVE
+    assert all(r["mode"] == angle.MODE_DRIVE and r["ok"] for r in sh)
+    assert sh[-1]["meas_offset"] == pytest.approx(0.5, abs=0.05) and abs(sh[-1]["wheel"] - 2.) < 0.15
+    assert abs(sh[-1]["target"] / 10. - 2.5) < 0.15
+
   def test_every_reengage_resumes_from_the_wheel(self):
     # after a fault (closing frame), a call gap (closing frame, new run) and a disengage: the first DRIVE target
     # is the last STANDBY target, which was 0x082, and the steps after it stay inside the rate limits
