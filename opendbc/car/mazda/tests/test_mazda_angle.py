@@ -377,7 +377,7 @@ class TestDetection:
     # P2: no torque tune on the angle EPS, its own delay and timer, steering down to the named minimum, not at standstill
     CP = _get_params([ANGLE_FW])
     assert CP.lateralTuning.which() != "torque"
-    assert CP.steerActuatorDelay == pytest.approx(angle.STEER_ACTUATOR_DELAY) == pytest.approx(0.15)
+    assert CP.steerActuatorDelay == pytest.approx(angle.STEER_ACTUATOR_DELAY) == pytest.approx(0.33)
     assert CP.steerLimitTimer == pytest.approx(angle.STEER_LIMIT_TIMER)
     assert CP.minSteerSpeed == angle.MIN_STEER_SPEED == 0.
     assert not CP.steerAtStandstill

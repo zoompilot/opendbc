@@ -178,8 +178,12 @@ ANGLE_MODEL_PLATFORM = "MAZDA_CX5_2022"
 # eps_angle control/rev4 REPORT section 4]: about 24 ms carControl to 0x243 [read, stock], 178-309 ms 0x243 target to
 # column angle [simulated, angsim4 nominal at 22.5 / 37.5 m/s], about 75 ms column angle to curvature [read, stock:
 # desired curvature to curvature 208-248 ms minus desired curvature to angle 134-170 ms]: 0.28-0.41 s, middle 0.35. The
-# torque path's lagd learns 0.32-0.37 s on the owner's car [read]. lagd learns the real value from there.
-STEER_ACTUATOR_DELAY = 0.15
+# torque path's lagd learns 0.32-0.37 s on the owner's car [read].
+# Measured on cal_target_r5 [read, 2026-12-08 drive r157, lagd's own estimator replayed at 22-35 m/s]: 0.53 s in the
+# best-correlated windows (median 0.533, p10-p90 0.525-0.54); the EPS's slow-band stick-slip adds to the 0.2 s it takes at
+# 0.15-2 Hz. Their NCC peaks at 0.94, under lagd's 0.95, so lagd holds this start value rather than learning one. A
+# calibration that tracks better may let it learn again; a new calibration is a new measurement here.
+STEER_ACTUATOR_DELAY = 0.33
 # steerLimitTimer: how long latcontrol_angle's 2.5 deg desired-vs-measured error must last (above 5 m/s, not while
 # steeringPressed) before openpilot calls the steering saturated. Chosen from the tuned loop's simulated tracking error
 # on the held logged windows (rev24 track24.py / sat24.py, see the port report).
