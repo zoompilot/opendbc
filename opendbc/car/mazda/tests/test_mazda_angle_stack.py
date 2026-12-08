@@ -966,14 +966,44 @@ class TestStopAndGo:
   @pytest.mark.parametrize("seed_n", [25, 125, 750])
   def test_block_from_a_stop_is_quiet_however_long(self, seed_n):
     # the fault follows the bus, not a model of the gate: a block that began at a stop is the engage debounce, however
-    # long it lasts (here the camera's fields keep it closed for 8 s into road speed) and whatever seed_n is
+    # long it lasts below road speed (here the camera's fields keep it closed for 8 s of creeping at 5 m/s) and whatever
+    # seed_n is; then the pull-away to 12 m/s with stock's 3 s debounce, most of it above the alert speed
     def hold(s, i):
       s.stock_exit = i < 800
+      if i < 800:
+        s.state["v"] = min(s.state["v"], 5.)
     sim, recs = stop_and_go(seeded(seed_n), pull_setup=hold)
     pull = phase(recs, "pull")
     assert any(r["v_ego"] >= 12. * 0.44704 and not r["eps_drive"] for r in pull)
     assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
     assert any(r["mode"] == angle.MODE_DRIVE for r in pull[800:])
+
+  @pytest.mark.parametrize("accel", [2.5, 4.])
+  def test_pull_away_never_trips_the_road_bound(self, accel):
+    # stock's 3 s debounce from 1 km/h (no seed) under a hard pull-away to 25 m/s: the gate opens before the inhibit has
+    # lasted ANGLE_STOCK_GATE_T at road speed, so nothing counts
+    def pull(s, i):
+      s.state["v"] = min(s.state["v"] + accel * DT_CTRL, 25.)
+    sim = AngleEpsCar()
+    recs = run([("cruise", 400, True, lambda i: 2., None), ("brake", 500, True, lambda i: 0., lambda s, i: s.state.update(v=0.)),
+                ("pull", 1000, True, lambda i: 2., pull)], v=12., sim=sim, controlsd=True)
+    p = phase(recs, "pull")
+    assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
+    assert any(r["v_ego"] >= 12. * 0.44704 and not r["eps_drive"] for r in p)
+    assert p[-1]["mode"] == angle.MODE_DRIVE
+
+  def test_stuck_inhibit_from_a_stop_faults_at_road_speed(self):
+    # review finding 6: the EPS stays in its standby after a pull-away (the gate never reopens) while openpilot owns
+    # lateral: once the inhibit has lasted ANGLE_STOCK_GATE_T at the alert speed or above, it counts (+ the 1 s alert)
+    def hold(s, i):
+      s.stock_exit = True
+    sim, recs = stop_and_go(AngleEpsCar(), pull_setup=hold)
+    pull = phase(recs, "pull")
+    assert all(r["mode"] == angle.MODE_STANDBY for r in pull)
+    at_speed = next(r["i"] for r in pull if r["v_ego"] >= 12. * 0.44704)
+    first = next(r["i"] for r in pull if r["fault_temp"])
+    assert at_speed + 350 + 99 <= first <= at_speed + 350 + 112, (at_speed, first)
+    assert pull[first]["fault_cause"] == angle.Cause.NO_TELEMETRY and not pull[first]["self_clearing"]
 
 
 class TestLkaSetting:

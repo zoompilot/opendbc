@@ -100,9 +100,10 @@ class CarControllerParams:
   # Through it the EPS reports STOCK_INHIBIT, then nothing once stock's fade ends, as designed, so the no-DRIVE fault
   # waits it out, judged on the bus and not on a model of the timing: 0x241 LKAS_BLOCK (stock state not 6) or the
   # telemetry's STOCK_INHIBIT, as the torque path's old non-delivery alert judged a block: one that began below
-  # ANGLE_INHIBIT_ORIGIN_SPEED is the standby from a stop and never counts, whatever N is; one that began rolling counts
-  # after ANGLE_STOCK_GATE_T from its onset or from the last steeringPressed (stock's 3.0 s always applies there); and no
-  # steeringPressed for ANGLE_STOCK_OVERRIDE_T.
+  # ANGLE_INHIBIT_ORIGIN_SPEED is the standby from a stop and counts only after ANGLE_STOCK_GATE_T in a row at
+  # ANGLE_UNAVAILABLE_ALERT_MIN_SPEED or above without steeringPressed (the debounce, whatever N is, is over by then); one
+  # that began rolling counts after ANGLE_STOCK_GATE_T from its onset or from the last steeringPressed (stock's 3.0 s
+  # always applies there); and no steeringPressed for ANGLE_STOCK_OVERRIDE_T.
   ANGLE_STOCK_GATE_T = 3.5
   ANGLE_INHIBIT_ORIGIN_SPEED = 1.0  # m/s; the torque path's STEER_UNDELIVERED_ALERT_ORIGIN_SPEED until it moved to TRACK_STATE
   ANGLE_STOCK_OVERRIDE_T = 5.0

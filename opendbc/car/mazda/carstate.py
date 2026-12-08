@@ -130,6 +130,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.angle_unpressed_frames = ANGLE_STOCK_OVERRIDE_FRAMES  # frames since steeringPressed (none yet)
     self.angle_inhibit_origin_speed: float | None = None  # vEgoRaw where the stock inhibit (0x241 block / STOCK_INHIBIT) began
     self.angle_inhibit_frames = 0    # frames since it began, or since the last steeringPressed in it
+    self.angle_inhibit_road_frames = 0  # frames in a row of it at the alert speed or above, not pressed
     self.angle_pressed = False       # steeringPressed with the angle EPS's hysteresis
     self.angle_press_on_frames = 0
     self.angle_press_off_frames = 0
@@ -429,8 +430,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # the stock gate as the bus shows it (0x241 LKAS_BLOCK: stock state 6 or not, nothing more; the telemetry's
       # STOCK_INHIBIT), never a model of its timing: after a stop the debounce is the calibration's seed_n ticks (25 to 750,
       # revision 2.5) or stock's 750, and only the EPS knows which. As the torque path's old undelivered alert did, an inhibit
-      # that began below ANGLE_INHIBIT_ORIGIN_SPEED is the standby from a stop and never counts, however long it lasts; one
-      # that began rolling (a driver override, the camera's fields: always stock's 3 s) counts once it outlasts that debounce.
+      # that began below ANGLE_INHIBIT_ORIGIN_SPEED is the standby from a stop and counts only once it has lasted
+      # ANGLE_STOCK_GATE_T at road speed; one that began rolling (a driver override, the camera's fields: always stock's 3 s)
+      # counts once it outlasts that debounce.
       # LKAS_BLOCK is read with TRACK_STATE as the torque path reads it (update_lkas_state): both follow the stock state
       # machine unchanged in angle mode (protocol_m1.md 2.7), so a block with TRACK_STATE clear is states 4, 5 or the fault
       # state 7, the EPS engaged but refusing (or faulted), not its standby, and it opens the window. The M1 frame's byte 2
@@ -443,7 +445,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
         self.angle_inhibit_origin_speed, self.angle_inhibit_frames = ret.vEgoRaw, 0
       else:
         self.angle_inhibit_frames = 0 if ret.steeringPressed else min(self.angle_inhibit_frames + 1, ANGLE_STOCK_GATE_FRAMES)
-      stock_inhibit = inhibit and (self.angle_inhibit_origin_speed < CarControllerParams.ANGLE_INHIBIT_ORIGIN_SPEED or
+      # The upper bound on one from a stop: ANGLE_STOCK_GATE_T in a row at the alert speed or above, no steeringPressed. The
+      # gate's debounce runs at 1 km/h or more and restarts only below it or on an override, so it has been running at
+      # least that long by then and stock's 3.0 s (or the seed's less) is over: steering silently unavailable at speed.
+      road = inhibit and ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED and not ret.steeringPressed
+      self.angle_inhibit_road_frames = min(self.angle_inhibit_road_frames + 1, ANGLE_STOCK_GATE_FRAMES) if road else 0
+      from_stop = inhibit and self.angle_inhibit_origin_speed < CarControllerParams.ANGLE_INHIBIT_ORIGIN_SPEED
+      stock_inhibit = inhibit and (self.angle_inhibit_road_frames < ANGLE_STOCK_GATE_FRAMES if from_stop else
                                    self.angle_inhibit_frames < ANGLE_STOCK_GATE_FRAMES)
       owned = self.angle_own_age < ANGLE_OWN_FRAME_FRAMES
       stock_gate_open = not stock_inhibit and self.angle_unpressed_frames >= ANGLE_STOCK_OVERRIDE_FRAMES
