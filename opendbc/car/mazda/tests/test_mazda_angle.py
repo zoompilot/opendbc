@@ -533,6 +533,71 @@ class TestFeedback:
     _feed(fb, [(angle.FB_FAST_ADDR, fast(2))])
     assert not fb.eps_ready
 
+  def test_new_run_takes_the_estimate_back_once_its_pairs_agree(self):
+    # the pull-away after a stop: a new run, hands on the wheel (no quiet pair), THETA still 0.375 deg off the 0x082
+    fb = _ref_fb(0.375)
+    assert fb.ref.offset == pytest.approx(0.375) and fb.ready
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0, theta_deg=0.375))], torque=15, dt=1.5)
+    c = 0
+    n = 0
+    while fb.ref.offset is None:
+      assert not fb.ready and n < angle.REF_RUN_SAMPLES
+      c = angle.next_counter(c)
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(c, theta_deg=0.375))], torque=15)
+      n += 1
+    assert n >= angle.REF_RUN_SAMPLES - 2    # the pairs of the restart frame and of each frame after it
+    assert fb.ref.offset == pytest.approx(0.375) and fb.ready and fb.ref.carried == 1
+    # and it goes on following the quiet pairs
+    for _ in range(angle.REF_OFFSET_SAMPLES):
+      c = angle.next_counter(c)
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(c, theta_deg=0.25))])
+    assert fb.ref.offset == pytest.approx(0.25)
+
+  def test_new_run_after_a_call_gap_estimates_again(self):
+    fb = _ref_fb(0.)
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0, Reason.CALL_GAP, armed=False))])
+    assert fb.ref.carry is None
+    c = 0
+    for _ in range(2 * angle.REF_RUN_SAMPLES):
+      c = angle.next_counter(c)
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(c))], torque=15)
+    assert fb.ref.offset is None and not fb.ready
+
+  def test_new_run_with_another_reference_estimates_again(self):
+    # THETA now 1 deg from where the last run's estimate puts it: one such pair and the old estimate is gone
+    fb = _ref_fb(0.)
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0, theta_deg=1.))], dt=1.5)
+    c = 0
+    for i in range(angle.REF_OFFSET_SAMPLES - 3):
+      c = angle.next_counter(c)
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(c, theta_deg=1.))], torque=15 if i < 20 else 0)
+      assert fb.ref.offset is None and not fb.ready and fb.ref.carry is None
+    assert fb.ref.carried == 0
+
+  def test_new_run_does_not_carry_a_large_or_tripped_estimate(self):
+    r = angle.RefCheck()
+    for _ in range(angle.REF_OFFSET_SAMPLES):
+      r.add(angle.REF_RUN_OFFSET_MAX_DEG + 0.1, 0., 0., 0.)
+    assert r.ok
+    r.reset(keep_trip=True)
+    assert r.carry is None
+    r = angle.RefCheck()
+    for _ in range(angle.REF_OFFSET_SAMPLES):
+      r.add(0., 0., 0., 0.)
+    r.tripped, r.trip_offset = True, 0.
+    r.reset(keep_trip=True)
+    assert r.carry is None and r.tripped
+    # a new reference drops it too, and a second new run before the first is settled keeps carrying
+    r = angle.RefCheck()
+    for _ in range(angle.REF_OFFSET_SAMPLES):
+      r.add(0.3, 0., 0., 0.)
+    r.reset(keep_trip=True)
+    r.add(0.3, 0., 0., 9.)
+    r.reset(keep_trip=True)
+    assert r.carry == pytest.approx(0.3)
+    r.reset(keep_trip=False)
+    assert r.carry is None
+
   def test_restarted_is_seen_even_when_fresh_again(self):
     # counter 0 and 1 in one carState frame: fresh again at the end of it, but the restart is reported
     fb = _ready_fb()
@@ -1298,10 +1363,10 @@ class TestSender:
   def test_restart_drops_drive_and_the_hold(self):
     r = self._engaged()
     assert r.restart(reason=Reason.STEERING)[0] == angle.MODE_STANDBY
-    # fresh again on the next frame, but the offset is estimated again (one still pair per frame here, the
-    # restart frame's included) and the hold starts over once it is known
-    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES)]
-    assert modes == [angle.MODE_STANDBY] * (angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES - 2) + [angle.MODE_DRIVE] * 2
+    # fresh again on the next frame; the last run's offset is taken back once REF_RUN_SAMPLES pairs agree with it
+    # (one pair per frame here, the restart frame's included) and the hold starts over once it is known
+    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.REF_RUN_SAMPLES + angle.STANDBY_HOLD_FRAMES)]
+    assert modes == [angle.MODE_STANDBY] * (angle.REF_RUN_SAMPLES + angle.STANDBY_HOLD_FRAMES - 2) + [angle.MODE_DRIVE] * 2
 
   def test_restart_drops_drive_without_the_reference_check(self, monkeypatch):
     # the sender's own restart rule, with RefCheck's re-estimate out of the way: the two are independent

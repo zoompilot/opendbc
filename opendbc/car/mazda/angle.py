@@ -251,7 +251,17 @@ REF_STILL_RATE = 3.         # deg/s, |0x6B2 RATE|
 REF_STILL_TORQUE = 5        # 0x240 torque sensor counts (carState steeringTorque); twist 0.038 deg per count
 REF_STILL_ANGLE = 15.       # deg, |0x082|
 REF_OFFSET_SAMPLES = 50     # quiet pairs per estimate, about 0.75 s at the 0x082 rate; again after every new run
+# A new run of the same reference does not wait for REF_OFFSET_SAMPLES quiet pairs again: the estimate the last
+# run had is taken back once REF_RUN_SAMPLES pairs in a row, quiet or not, sit within REF_RUN_T0_DEG of it plus
+# the same rate and torque terms as the consistency check. A pair outside drops it and the full estimate runs
+# as before. Only an estimate within REF_RUN_OFFSET_MAX_DEG is carried, so what is accepted stays inside
+# REF_OFFSET_MAX_DEG, and the estimate goes on following the latest quiet pairs. Route 00000157: the EPS sends
+# nothing for about 1.5 s around the pull-away after a stop and starts a new run; with the driver's hands on
+# the wheel only 38 of 50 quiet pairs came in 5 s and steering showed as unavailable.
+REF_RUN_T0_DEG = 0.5
+REF_RUN_SAMPLES = 8
 REF_OFFSET_MAX_DEG = 1.5    # |offset| above this: no DRIVE (not latching: the estimate follows the latest pairs)
+REF_RUN_OFFSET_MAX_DEG = REF_OFFSET_MAX_DEG - REF_RUN_T0_DEG
 # (b) the consistency check, every pair (one per 0x6B2, 12 ms), on d minus the offset estimate, so that a
 # constant offset alone never trips it (the offset gate above handles that, and does not latch):
 # |d - offset| > T0 + KW |rate| + KT |torque| on REF_DYN_SAMPLES pairs in a row (96 ms) drops to STANDBY.
@@ -407,7 +417,8 @@ class RefCheck:
 
   - offset: the median of d over the last REF_OFFSET_SAMPLES quiet pairs, None until there are that
     many. DRIVE needs it known and within REF_OFFSET_MAX_DEG. Not latching: it follows the latest quiet
-    pairs. Started over on every new telemetry run and every new reference.
+    pairs. Started over on every new reference, and on a new telemetry run unless the run's first pairs
+    agree with the last estimate (REF_RUN_*).
   - tripped: |d - offset| stayed above the rate-dependent bound for REF_DYN_SAMPLES pairs. Not latching:
     it clears once THETA follows 0x082 over a span of wheel angle (see the constants), or with a new
     reference. Nothing here can make the EPS re-latch.
@@ -423,11 +434,17 @@ class RefCheck:
     self.trips = 0                    # for logs
     self.d: float | None = None       # the latest d, for logs
     self.samples = 0                  # pairs since the last reset, for logs
+    self.carry: float | None = None   # the last run's estimate, while the new run's first pairs are checked against it
+    self.carry_n = 0
+    self.carried = 0                  # for logs
 
   def reset(self, keep_trip: bool) -> None:
     """A new run (keep_trip): the offset is estimated again; a trip stays, still judged against the offset
     frozen at the trip (the reference is the same one, and a new estimate could be taken under the fault).
     A new reference: everything goes."""
+    off = self.offset if self.carry is None else self.carry
+    self.carry = off if keep_trip and not self.tripped and off is not None and abs(off) <= REF_RUN_OFFSET_MAX_DEG else None
+    self.carry_n = 0
     self.window.clear()
     self.over = 0
     self.tripped = self.tripped and keep_trip
@@ -440,6 +457,17 @@ class RefCheck:
     self.samples += 1
     if abs(rate) <= REF_STILL_RATE and abs(torque) <= REF_STILL_TORQUE and abs(sas) <= REF_STILL_ANGLE:
       self.window.append(d)
+    if self.carry is not None:
+      if abs(d - self.carry) <= REF_RUN_T0_DEG + REF_DYN_KW_S * abs(rate) + REF_DYN_KT_DEG * abs(torque):
+        self.carry_n += 1
+        if self.carry_n >= REF_RUN_SAMPLES:
+          # the same reference: the old estimate stands in for the quiet pairs this run has not had yet
+          quiet = list(self.window)
+          self.window.extend([self.carry] * (REF_OFFSET_SAMPLES - len(quiet)) + quiet)
+          self.carry = None
+          self.carried += 1
+      else:
+        self.carry = None
     off = self.offset
     if not self.tripped:
       if off is None:
@@ -561,8 +589,12 @@ class AngleFeedback:
         self.speed_mismatch = False
         self.tgt_clamp_frames = 0
         self.auth_clip_frames = 0
-        # a new run may carry a reference latched while no telemetry was sent: estimate it again
+        # a new run may carry a reference latched while no telemetry was sent: estimate it again, or take the
+        # last estimate back once the run's pairs agree with it (REF_RUN_*). Not after a call gap: the EPS's own
+        # state was not kept up through it
         self.ref.reset(keep_trip=True)
+        if fast["reason"] == Reason.CALL_GAP:
+          self.ref.carry = None
         self.pairs.clear()
         self.pending.clear()
       elif self.counter is not None and c == next_counter(self.counter):
