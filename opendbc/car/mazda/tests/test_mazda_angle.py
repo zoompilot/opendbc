@@ -1315,7 +1315,7 @@ class Run:
     return self.step(**kw)
 
   def step(self, lat_active=True, desired=0., wheel=0., v=20., rejected=False, reason=None, fresh=True, dt=0.01, pressed=False,
-           u=0., **kw):
+           u=0., torque=0., **kw):
     if reason is not None:
       self.reason = reason
     if fresh:
@@ -1323,7 +1323,7 @@ class Run:
       self.ctr = angle.next_counter(self.ctr)
     else:
       _feed(self.fb, [], wheel, dt=dt, speed=v * 3.6)
-    return self.s.update(lat_active, desired, wheel, v, self.fb, rejected, pressed, u)
+    return self.s.update(lat_active, desired, wheel, v, self.fb, rejected, pressed, u, torque)
 
 
 class TestSender:

@@ -921,6 +921,69 @@ def smoothstep(x: float) -> float:
   return x * x * (3. - 2. * x)
 
 
+# ---- the driver yield (DriverYield) ----
+# The EPS's own driver law is the safety backstop: it cuts its output as the driver's torque rises and latches out at
+# about 28 counts (AUTHORITY_ZERO), and the stock monitor under it leaves LKAS after 1.5 s at 30 counts (STOCK_INHIBIT).
+# Below that the cave keeps closing its loop on the plan, so a driver turning the wheel away from it is pushed back:
+# route 00000156 at 1196-1202 s (4 km/h, a deliberate parking turn), up to about 660 counts against 15-23 counts of hand.
+# The feel of an override is this side's, as on the torque path (values.py STEER_OVERRIDE_BP, which scales the torque
+# command the same way): as the driver's torque opposes the plan, the target is pulled toward the wheel, THETA, so the
+# EPS has less and less error to push on, and none once the torque reaches the top of the band.
+# - Opposing: the driver's torque (0x240 counts, carState steeringTorque, positive toward positive angles) against the
+#   direction the plan pulls the wheel, sign(plan - THETA), judged only once that error is YIELD_ERR_MIN_DEG or more (a
+#   smaller one has no direction worth yielding to: hands off at speed it is the loop's own tracking error).
+# - share = interp(opposing, YIELD_BP, [0, 1]), the same band as the torque path: the stock exit is at 30 counts, so all of
+#   it is given up below that, and 15 is where the angle path's steeringPressed starts counting (values.py ANGLE_PRESS_ON).
+# - Instant attack, then the share is held YIELD_HOLD_S after the opposing torque last asked for it, and falls to zero over
+#   YIELD_RELEASE_S (linear). The hold is what keeps it from chattering: the driver's torque falls as soon as the EPS stops
+#   pushing, which would otherwise hand the plan back and start the push again (eps_angle control/op_override_2026-12-08).
+#   It is dropped at once when the plan reaches or passes the wheel in the direction the driver was steering: there the
+#   blend already equals the plan, so nothing steps (a lane-change nudge, a turn the plan catches up with).
+# - target = plan + share x (THETA - plan), the plan in THETA's frame after the engage fade; then every limit as before.
+#   At share 1 this is the AUTHORITY_ZERO target (THETA), which needs nothing new from the EPS or the panda.
+YIELD_BP = (15., 27.)
+YIELD_ERR_MIN_DEG = 1.0
+YIELD_HOLD_S = 0.5
+YIELD_RELEASE_S = 0.5
+
+
+class DriverYield:
+  """The share of the plan given up to a driver steering against it (0..1); see the constants above."""
+
+  def __init__(self):
+    self.reset()
+    self.yields = 0                 # attacks from zero, for logs
+
+  def reset(self) -> None:
+    self.share = 0.
+    self.direction = 0              # sign(plan - THETA) when it attacked: the way the plan was pulling
+    self.held_ns = 0                # when the opposing torque last asked for the current share
+    self.last_ns: int | None = None
+
+  def update(self, now_ns: int, plan_err_deg: float, torque: float) -> float:
+    """plan_err_deg: the plan less THETA (deg, THETA's frame); torque: 0x240 counts. Returns the share."""
+    dt = 0. if self.last_ns is None else min(max((now_ns - self.last_ns) * 1e-9, 0.), 0.1)
+    self.last_ns = now_ns
+    if self.direction != 0 and plan_err_deg * self.direction <= 0.:
+      # the plan is at or past the wheel in the driver's direction: no conflict left, and the blend is the plan already
+      self.share, self.direction = 0., 0
+    opposing = -torque * float(np.sign(plan_err_deg)) if abs(plan_err_deg) >= YIELD_ERR_MIN_DEG else 0.
+    want = float(np.interp(opposing, YIELD_BP, [0., 1.]))
+    if want > 0. and want >= self.share:
+      if self.share == 0.:
+        self.yields += 1
+      self.share, self.held_ns = want, now_ns
+      self.direction = 1 if plan_err_deg > 0. else -1
+    elif now_ns - self.held_ns > YIELD_HOLD_S * 1e9:
+      self.share = max(want, self.share - dt / YIELD_RELEASE_S)
+    if self.share <= 0.:
+      self.share, self.direction = 0., 0
+    return self.share
+
+  def target(self, plan_deg: float, theta_deg: float) -> float:
+    return plan_deg + self.share * (theta_deg - plan_deg)
+
+
 TRACK_A = 5.0
 TRACK_B = 0.1
 TRACK_U = 50
@@ -983,15 +1046,18 @@ class AngleSender:
     # the last DRIVE frame: its time and the telemetry run and reference it was sent in (fb.restarts, fb.ref_losses)
     self.last_drive: tuple[int, int, int] | None = None
     self.resumes = 0                # quick resumes, for logs
+    self.driver_yield = DriverYield()
 
   def max_angle(self, v_ego_raw: float) -> float:
     return min(get_max_angle_vm(max(v_ego_raw, 1.), self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX)
 
   def update(self, lat_active: bool, desired_deg: float, wheel_deg: float, v_ego_raw: float, fb: AngleFeedback,
-             drive_rejected: bool, pressed: bool = False, lkas_effective: float = 0.) -> tuple[int, int]:
+             drive_rejected: bool, pressed: bool = False, lkas_effective: float = 0.,
+             driver_torque: float = 0.) -> tuple[int, int]:
     """(mode, target in 0.1 deg) for this frame. wheel_deg is 0x082 as the panda measures it, openpilot's measured angle;
-    desired_deg is in the same frame. The EPS closes its loop on THETA, so a DRIVE target is the plan plus the offset
-    estimate (fb.meas_offset, THETA - 0x082, slewed); a STANDBY target is 0x082 itself, as the panda requires."""
+    desired_deg is in the same frame; driver_torque is 0x240 (carState steeringTorque), for the driver yield. The EPS closes
+    its loop on THETA, so a DRIVE target is the plan plus the offset estimate (fb.meas_offset, THETA - 0x082, slewed); a
+    STANDBY target is 0x082 itself, as the panda requires."""
     if fb.restarted:
       # a new telemetry run (counter 0): the EPS came back from a call gap or a stock period and is not
       # steering. Whatever was held before it does not count, even if the run is already fresh again.
@@ -1042,6 +1108,7 @@ class AngleSender:
       self.drive_frames = 1
       self.drive_start_ns = fb.now_ns
       self.resyncing = False
+      self.driver_yield.reset()
       self.cause = Cause.NONE
       self.fade_s = ENGAGE_FADE_S
       if self.last_drive is not None:
@@ -1062,10 +1129,13 @@ class AngleSender:
       # takes over from there, under the same limits again.
       self.resyncing = fb.reason == Reason.AUTHORITY_ZERO
       # (the wire is THETA's frame: the plan plus the offset estimate)
-      want = fb.fast["theta_deg"] if self.resyncing else desired_deg + fb.meas_offset
-      if not self.resyncing:
-        start = self.standby_target / DEG_TO_CAN
-        want = start + smoothstep((fb.now_ns - self.drive_start_ns) / (self.fade_s * 1e9)) * (want - start)
+      theta = fb.fast["theta_deg"]
+      start = self.standby_target / DEG_TO_CAN
+      plan = start + smoothstep((fb.now_ns - self.drive_start_ns) / (self.fade_s * 1e9)) * (desired_deg + fb.meas_offset - start)
+      # the driver yield follows the driver's torque against the plan in every DRIVE frame, AUTHORITY_ZERO included, so a
+      # driver still on the wheel when the EPS's law lets go is handed the plan back through its release, not at once
+      self.driver_yield.update(fb.now_ns, plan - theta, driver_torque)
+      want = theta if self.resyncing else self.driver_yield.target(plan, theta)
       # The limits, in the panda's order of concern: the wanted angle inside the lateral-accel ceiling (and the EPS's
       # clamp at its own speed, TGT_CLAMP), THEN the jerk / rate step from the last target. The shared
       # apply_steer_angle_limits_vm clips to the ceiling after its rate limit, so a ceiling that falls faster than the
