@@ -377,6 +377,7 @@ typedef struct {
   uint32_t mazda_angle_speed_ts;      // last 0x202 ENGINE_DATA (angle mode)
   uint8_t mazda_angle_fb_counter;     // last good 0x6B2's counter
   uint8_t mazda_angle_fb_streak;      // unbroken 0x6B2 sequence up to it, counter 0 counting as one (max 2)
+  bool mazda_angle_fb_skipped;       // the last good 0x6B2 came after one missed frame
   bool mazda_angle_fb_counter_seen;
   bool mazda_angle_fb_ok;             // last good 0x6B2: far enough into a sequence, ARMED, REF_LATCHED, no FAULT
   bool mazda_angle_meas_seen;

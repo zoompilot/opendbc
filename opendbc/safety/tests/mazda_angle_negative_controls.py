@@ -57,6 +57,16 @@ MUTANTS = [
   ("restart_is_a_jump", M, "if (counter == MAZDA_ANGLE_CTR_RESTART) {", "if (counter == 16U) {"),
   ("jump_keeps_streak", M, "        safety.mazda_angle_fb_streak = 0U;",
    "        safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 0U);"),
+  # one missed 0x6B2 keeps an established sequence; a second straight after it, or one before two continuous, does not
+  ("skip_rule_removed", M, "!safety.mazda_angle_fb_skipped && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK) &&\n",
+   "false && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK) &&\n"),
+  ("skip_after_skip", M, "!safety.mazda_angle_fb_skipped && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK) &&\n",
+   "true && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK) &&\n"),
+  ("skip_before_established", M, "!safety.mazda_angle_fb_skipped && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK) &&\n",
+   "!safety.mazda_angle_fb_skipped && (safety.mazda_angle_fb_streak >= 1U) &&\n"),
+  ("skip_reopens_window", M, "mazda_angle_fb_window_open() &&\n", "safety.mazda_angle_fb_ok &&\n"),
+  ("skip_after_disarm", M, "mazda_angle_fb_window_open() &&\n",
+   "(safety_get_ts_elapsed(safety_ts, safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE) &&\n"),
   ("streak_one", M, "#define MAZDA_ANGLE_FB_STREAK    2U", "#define MAZDA_ANGLE_FB_STREAK    1U"),
   # revision 2.5: every reason-12 0x6B2 has counter 0 and ARMED 0, anything else is sticky
   ("gap_rule_removed", M, "|| armed)) {\n        safety.mazda_angle_build_bad = true;", "|| armed)) {\n        safety.mazda_angle_build_bad = false;"),

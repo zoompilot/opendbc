@@ -550,7 +550,7 @@ class TestFeedback:
     assert angle.next_counter(15) == 1 and angle.next_counter(0) == 1
 
   def test_jump_needs_two_continuous(self):
-    for jump in (4, 5, 9, 15):  # 2 -> jump: a missed frame or more
+    for jump in (5, 9, 15):  # 2 -> jump: two missed frames or more
       fb = _ready_fb()
       _feed(fb, [(angle.FB_FAST_ADDR, fast(jump))])
       assert not fb.ready, jump
@@ -558,6 +558,46 @@ class TestFeedback:
       assert not fb.ready, jump
       _feed(fb, [(angle.FB_FAST_ADDR, fast(angle.next_counter(angle.next_counter(jump))))])
       assert fb.ready, jump
+
+  def test_one_missed_frame_keeps_the_sequence(self):
+    # 2 -> 4, also across the wrap (14 -> 1, 15 -> 2): still ready, and the sequence goes on from there
+    for start in (2, 14, 15):
+      fb = _ready_fb()
+      c = 2
+      while c != start:
+        c = angle.next_counter(c)
+        _feed(fb, [(angle.FB_FAST_ADDR, fast(c))])
+      c = angle.next_counter(angle.next_counter(c))
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(c))])
+      assert fb.ready and fb.skips == 1, start
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(angle.next_counter(c)))])
+      assert fb.ready, start
+
+  def test_two_missed_frames_in_a_row_break_it(self):
+    # 2 -> 4 -> 6: the second miss comes straight after the first
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(4))])
+    assert fb.ready
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(6))])
+    assert not fb.ready
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(7))])
+    assert not fb.ready
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(8))])
+    assert fb.ready
+    # a continuous frame between them makes the second miss a single one again
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(4)), (angle.FB_FAST_ADDR, fast(5)), (angle.FB_FAST_ADDR, fast(7))])
+    assert fb.ready and fb.skips == 2
+
+  def test_missed_frame_at_the_start_of_a_run_breaks_it(self):
+    # 0 -> 2: the run's first counted frame is missing, nothing is established yet
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0)), (angle.FB_FAST_ADDR, fast(2))])
+    assert not fb.fresh
+    # 0, 1 -> 3: established (two continuous), so one miss is kept
+    fb = _ready_fb()
+    _feed(fb, [(angle.FB_FAST_ADDR, fast(0)), (angle.FB_FAST_ADDR, fast(1)), (angle.FB_FAST_ADDR, fast(3))])
+    assert fb.fresh
 
   def test_counter_must_move(self):
     fb = _ready_fb()
@@ -1072,17 +1112,19 @@ def contract_ready(stream, jump_drops=False):
   36 ms, and no good 0x6B2 since then had counter 0 or any flag wrong (the contract names ARMED 0; mazda.h ends it
   on any of the three). A row without a 0x6B2 (refused by can_transmit) changes nothing but the age.
   jump_drops: AngleFeedback's stricter reading, where any good 0x6B2 that is not fresh ends it too."""
-  out, prev, streak, ok, ok_tick = [], None, 0, False, None
+  out, prev, streak, ok, ok_tick, skipped = [], None, 0, False, None, False
   for tick, fh, *_ in stream:
     if fh is not None:
       f = angle.decode_fast(bytes.fromhex(fh))
       c = f["counter"]
       if c == 0:
-        streak = 1
+        streak, skipped = 1, False
       elif prev is not None and c == prev % 15 + 1:
-        streak += 1
+        streak, skipped = streak + 1, False
+      elif prev not in (None, 0) and not skipped and streak >= 2 and c == (prev % 15 + 1) % 15 + 1:
+        skipped = True      # one missed frame in an established sequence keeps it (first drive, route 00000156)
       else:
-        streak = 0
+        streak, skipped = 0, False
       prev = c
       flags = f["armed"] and f["ref_latched"] and not f["fault"]
       if c == 0 or not flags or (jump_drops and streak < 2):
@@ -1146,7 +1188,7 @@ class TestSpecStreams:
     # the two frames after it are not fresh. Under the contract (panda) the last fresh frame keeps its 36 ms
     # through them; AngleFeedback withholds at once (jump_drops).
     data, _ = _telemetry()
-    for jump_drops, n in ((False, 1), (True, 4)):
+    for jump_drops, n in ((False, 1), (True, 2)):
       steering = withheld = 0
       for name, stream in data["streams"].items():
         refused = [tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs]
@@ -1158,8 +1200,8 @@ class TestSpecStreams:
               withheld += 1
               assert any(0 < tick - t <= 3 * 3 for t in refused), (name, tick)
       assert steering > 500
-      # contract: 171, three periods after the two refused 162, 165; AngleFeedback: also 105, 108 after the
-      # refused 102 and 168
+      # contract: 171, three periods after the two refused 162, 165; AngleFeedback: also 168. The single refused
+      # 102 is one missed frame, which both keep
       assert withheld == n, jump_drops
 
 
@@ -1324,7 +1366,7 @@ class TestSender:
   def test_drops_at_once(self, block):
     r = self._engaged()
     if block == "jump":
-      r.ctr = angle.next_counter(r.ctr)  # a missed 0x6B2
+      r.ctr = angle.next_counter(angle.next_counter(r.ctr))  # two missed 0x6B2
     mode, _ = r.step(lat_active=block != "lat", ref_latched=block != "unlatched", fault=block == "fault", armed=block != "unarmed",
                      rejected=block == "rejected", reason=Reason.STEERING)
     if block == "stale":
@@ -1931,6 +1973,17 @@ class TestTrackingMonitor:
     r = self._drive()
     out = self._ramp(r, 600, lambda i, t: 0., lambda i, e: 0., **kw)
     assert r.s.track_trips == 0 and all(m == angle.MODE_DRIVE for m, _ in out)
+
+  @pytest.mark.parametrize("kw", [{"pressed": True}, {"reason": Reason.AUTHORITY_ZERO}])
+  def test_holdoff_again_after_the_driver_lets_go(self, kw):
+    # first drive (route 00000156): every trip came within 0.8 s of an override release, with the plan far from
+    # the wheel and the EPS's gain still coming back. The hold-off runs again from the return to hands-off STEERING
+    r = self._drive()
+    self._ramp(r, 300, lambda i, t: 0., lambda i, e: 0., **kw)
+    out = self._ramp(r, 400, lambda i, t: -t, lambda i, e: -300. if e > 0 else 300., start=10.)
+    drop = [m for m, _ in out].index(angle.MODE_STANDBY)
+    assert angle.TRACK_HOLDOFF_S * 100 + angle.TRACK_WRONG_S * 100 - 2 <= drop <= angle.TRACK_HOLDOFF_S * 100 + angle.TRACK_WRONG_S * 100 + 5
+    assert self.causes[drop] == angle.Cause.TRACKING
 
   def test_holdoff_after_drive_start(self):
     r = self._drive()

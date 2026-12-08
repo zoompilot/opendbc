@@ -69,6 +69,9 @@
 #define MAZDA_ANGLE_RATE_MAX     25      // 0.1 deg per frame: 250 deg/s at 100 Hz, on top of the vehicle model
 // Both counters: 0 on the first frame of a run, then 1..15 with next(c) = c % 15 + 1. A 0x6B2 counts
 // as fresh only as the second frame of an unbroken sequence or later; counter 0 counts as the first.
+// One missed frame in an established sequence (counter two ahead, not straight after another miss or a counter 0)
+// keeps it, if it arrives while the last fresh frame's window is still open: the EPS drops a telemetry pair now and
+// then. A window that has run out is only reopened by two continuous frames, as before.
 #define MAZDA_ANGLE_CTR_RESTART  0U
 #define MAZDA_ANGLE_FB_STREAK    2U
 // 0x6B2 REASON 12 CALL_GAP (revision 2.5): always counter 0, page IDENT and ARMED 0. Any other is a firmware this mode
@@ -139,6 +142,11 @@ static bool mazda_steer_checksum_valid(const CANPacket_t *msg) {
 }
 
 // 0x6B2 / 0x6B3 checksum: ~(bytes 0-6 + both address bytes)
+// the last fresh 0x6B2 is no older than MAZDA_ANGLE_FB_MAX_AGE
+static bool mazda_angle_fb_window_open(void) {
+  return safety.mazda_angle_fb_ok && (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE);
+}
+
 static bool mazda_angle_fb_checksum_valid(const CANPacket_t *msg) {
   uint32_t sum = (msg->addr >> 8) + (msg->addr & 0xFFU);
   for (int i = 0; i < 7; i++) {
@@ -191,13 +199,22 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       if (counter == MAZDA_ANGLE_CTR_RESTART) {
         // resumed after a call gap or a stock period: nothing before it counts, a new sequence starts here
         safety.mazda_angle_fb_streak = 1U;
+        safety.mazda_angle_fb_skipped = false;
       } else if (safety.mazda_angle_fb_counter_seen && (counter == ((safety.mazda_angle_fb_counter % 15U) + 1U))) {
         if (safety.mazda_angle_fb_streak < MAZDA_ANGLE_FB_STREAK) {
           safety.mazda_angle_fb_streak = (uint8_t)(safety.mazda_angle_fb_streak + 1U);
         }
+        safety.mazda_angle_fb_skipped = false;
+      } else if (safety.mazda_angle_fb_counter_seen && (safety.mazda_angle_fb_counter != MAZDA_ANGLE_CTR_RESTART) &&
+                 !safety.mazda_angle_fb_skipped && (safety.mazda_angle_fb_streak >= MAZDA_ANGLE_FB_STREAK) &&
+                 mazda_angle_fb_window_open() &&
+                 (counter == ((((safety.mazda_angle_fb_counter % 15U) + 1U) % 15U) + 1U))) {
+        // one missed frame: the streak neither grows nor resets
+        safety.mazda_angle_fb_skipped = true;
       } else {
         // a missed or repeated frame: not fresh until the sequence is long enough again
         safety.mazda_angle_fb_streak = 0U;
+        safety.mazda_angle_fb_skipped = false;
       }
       safety.mazda_angle_fb_counter = counter;
       safety.mazda_angle_fb_counter_seen = true;
@@ -239,7 +256,7 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
 
 // DRIVE may be sent: a fresh 0x6B2 with ARMED, REF_LATCHED and no FAULT from a build this mode speaks, a fresh angle and a fresh speed
 static bool mazda_angle_drive_ready(void) {
-  const bool fb_fresh = safety.mazda_angle_fb_ok && (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_fb_ts) <= MAZDA_ANGLE_FB_MAX_AGE);
+  const bool fb_fresh = mazda_angle_fb_window_open();
   const bool meas_fresh = safety.mazda_angle_meas_seen &&
                           (safety_get_ts_elapsed(safety_ts, safety.mazda_angle_meas_ts) <= MAZDA_ANGLE_MEAS_MAX_AGE);
   const bool speed_fresh = safety.mazda_angle_speed_seen &&

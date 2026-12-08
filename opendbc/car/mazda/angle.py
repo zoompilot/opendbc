@@ -486,7 +486,10 @@ class AngleFeedback:
     one or more counter-0 frames (revision 2.5): each one restarts again, and their number is never counted;
   - every reason-12 (CALL_GAP) 0x6B2 has counter 0 and ARMED 0 (and its 0x6B3, counter 0 too, is IDENT): any other
     is sticky (protocol_bad), like a build this code does not speak;
-  - a counter that is neither 0 nor next(previous) is a missed or repeated frame;
+  - a counter that is neither 0 nor next(previous) is a missed or repeated frame. One missed frame inside a run
+    (next(next(previous)), not straight after another miss or a counter 0, and while the last frame is still
+    fresh) keeps the sequence: the EPS drops a telemetry pair now and then (0.3 % on the first drive, route
+    00000156). Anything else breaks it;
   - a 0x6B2 is fresh only as the FB_STREAK-th frame of an unbroken sequence or later (counter 0 counts
     as the first), and only its own flags count: ARMED, REF_LATCHED, FAULT.
   The interface also feeds 0x082 in arrival order, for RefCheck's pairing, and the host time of each CAN
@@ -497,6 +500,8 @@ class AngleFeedback:
   def __init__(self):
     self.counter: int | None = None   # last good 0x6B2's counter
     self.streak = 0                   # continuous 0x6B2 up to the last good one, counter 0 counting as one
+    self.skipped = False              # the last good 0x6B2 came after one missed frame
+    self.skips = 0                    # missed frames the sequence survived, for logs
     self.fast: dict | None = None     # last good 0x6B2
     self.slow: dict | None = None     # last good 0x6B3
     self.pages: dict[int, dict] = {}  # last good 0x6B3 of each page, for logs
@@ -548,6 +553,7 @@ class AngleFeedback:
         # run starts on two counter-0 frames and each restarts again (protocol_m1.md 3), so one lost or refused
         # frame cannot make the new run's 1 look continuous; the first fresh frame is the counter-1 one.
         self.streak = 1
+        self.skipped = False
         self.restart_this_frame = True
         self.restarts += self.counter != CTR_RESTART   # runs, for logs: the second zero is the same run
         self.mismatch_frames = 0
@@ -561,8 +567,15 @@ class AngleFeedback:
         self.pending.clear()
       elif self.counter is not None and c == next_counter(self.counter):
         self.streak = min(self.streak + 1, FB_STREAK)
+        self.skipped = False
+      elif (self.counter is not None and self.counter != CTR_RESTART and not self.skipped and self.fresh
+            and c == next_counter(next_counter(self.counter))):
+        # one missed frame in an established sequence: the streak neither grows nor resets
+        self.skipped = True
+        self.skips += 1
       else:
         self.streak = 0
+        self.skipped = False
       self.counter = c
       self.seen = True
       self.fast = fast
@@ -885,6 +898,7 @@ class AngleSender:
     self.track = TrackingMonitor()
     self.track_block_ns: int | None = None   # a tracking trip: no DRIVE until TRACK_BLOCK_S after it
     self.track_trips = 0
+    self.steering_since_ns: int | None = None  # the EPS has reported STEERING, hands off, since then
 
   def max_angle(self, v_ego_raw: float) -> float:
     return min(get_max_angle_vm(max(v_ego_raw, 1.), self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX)
@@ -903,11 +917,20 @@ class AngleSender:
     track_hold = self.track_block_ns is not None and fb.now_ns - self.track_block_ns < TRACK_BLOCK_S * 1e9
     tripped = False
     if self.drive:
-      counting = (fb.fast is not None and fb.fast["reason"] == Reason.STEERING and not pressed and
-                  fb.now_ns - self.drive_start_ns >= TRACK_HOLDOFF_S * 1e9)
+      # The hold-off runs from the start of DRIVE and again from every return to hands-off STEERING: after the
+      # override law lets go the plan is far from the wheel and the EPS's gain is still coming back, which is not
+      # a stuck output (first drive, route 00000156: all 8 trips came within 0.8 s of an override release).
+      steering = fb.fast is not None and fb.fast["reason"] == Reason.STEERING and not pressed
+      if not steering:
+        self.steering_since_ns = None
+      elif self.steering_since_ns is None:
+        self.steering_since_ns = fb.now_ns
+      counting = (steering and fb.now_ns - self.drive_start_ns >= TRACK_HOLDOFF_S * 1e9 and
+                  fb.now_ns - self.steering_since_ns >= TRACK_HOLDOFF_S * 1e9)
       tripped = self.track.update(counting, self.apply_angle_last, fb.fast["theta_deg"] if fb.fast else 0., lkas_effective)
     else:
       self.track.reset()
+      self.steering_since_ns = None
     if self.drive:
       # a CALL_GAP or STATE_FAULT frame ends DRIVE at once, inside the engage grace too (the EPS has disarmed)
       keep = lat_active and fb.ready and not drive_rejected and not clamped and fb.eps_event is None and not tripped

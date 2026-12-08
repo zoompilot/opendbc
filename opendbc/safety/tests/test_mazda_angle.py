@@ -493,7 +493,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   def test_gate_counter_jump(self):
     # [F9] the receiver contract: a jumped frame (flags right) counts for nothing, either way. The last fresh
     # frame keeps its 36 ms; two continuous frames after the jump are needed before one is fresh again.
-    for skipped in (1, 2, 7, 13):
+    for skipped in (2, 7, 13):
       def jumped(skipped=skipped, extra=0, gap=12000):
         self._arm()
         c = self.fb_ctr
@@ -506,7 +506,6 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
             self._fast_ctr(c)
           else:
             self._fast()
-      # one lost frame (skipped 1): jumped at +24 ms, then +36 and +48 ms
       self.assertTrue(self._gate_case(lambda skipped=skipped: jumped(skipped, 0, 12000)), skipped)
       self.assertTrue(self._gate_case(lambda skipped=skipped: jumped(skipped, 0, 36000)), skipped)
       self.assertFalse(self._gate_case(lambda skipped=skipped: jumped(skipped, 0, 36001)), skipped)
@@ -518,24 +517,104 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       # the second is fresh again, whatever the gaps
       self.assertTrue(self._gate_case(lambda skipped=skipped: jumped(skipped, 2, 18500)), skipped)
 
-  def test_gate_one_lost_frame_lapses(self):
-    # [F9] what the contract costs: at the EPS's 12 ms period one lost 0x6B2 leaves no fresh frame from 36 ms after
-    # the last fresh one until the second continuous frame after the jump, 48 ms after it
-    def lost(check_at_ms):
+  def test_gate_one_lost_frame_is_kept(self):
+    # first drive (route 00000156): the EPS drops a telemetry pair about every 4 s. One missed 0x6B2 in an
+    # established sequence keeps it: the frame after the gap is fresh and renews the 36 ms window
+    def lost(check_at_ms, frames=((24, 2), (36, 1), (48, 1))):
       self._arm()                                     # last fresh frame at t = 0
-      c = angle.next_counter(angle.next_counter(self.fb_ctr))
+      c = self.fb_ctr
       t = 0
-      for at, ctr in ((24, c), (36, angle.next_counter(c)), (48, angle.next_counter(angle.next_counter(c)))):
+      for at, step in frames:
         if at > check_at_ms:
           break
+        for _ in range(step):
+          c = angle.next_counter(c)
         self._advance((at - t) * 1000)
         t = at
         self._rx(self._angle_meas_msg(0))
-        self._fast_ctr(ctr)
+        self._fast_ctr(c)
       self._advance(round((check_at_ms - t) * 1000))
       self._rx(self._angle_meas_msg(0))
-    for at, ok in ((24, True), (36, True), (36.001, False), (40, False), (47.9, False), (48, True)):
+    for at, ok in ((24, True), (36, True), (40, True), (47.9, True), (48, True)):
       self.assertEqual(ok, self._gate_case(lambda at=at: lost(at)), at)
+    # the frame after the gap carries its own 36 ms: nothing after it, gone at 24 + 36 ms
+    only = ((24, 2),)
+    self.assertTrue(self._gate_case(lambda: lost(60, only)))
+    self.assertFalse(self._gate_case(lambda: lost(60.001, only)))
+    # the last fresh frame's window still ends on time when the frame after the gap is late
+    self.assertFalse(self._gate_case(lambda: lost(36.001, ((37, 2),))))
+    # and a frame after the gap that comes too late does not reopen it: two continuous frames do
+    self.assertFalse(self._gate_case(lambda: lost(37, ((37, 2),))))
+    self.assertFalse(self._gate_case(lambda: lost(49, ((37, 2), (49, 1)))))
+    self.assertTrue(self._gate_case(lambda: lost(61, ((37, 2), (49, 1), (61, 1)))))
+
+  def test_gate_two_lost_frames_in_a_row_lapse(self):
+    # a second miss straight after the first is a jump: no freshness from it, the first one's window runs out
+    def lost2(check_at_ms, frames):
+      self._arm()
+      c = self.fb_ctr
+      t = 0
+      for at, step in frames:
+        if at > check_at_ms:
+          break
+        for _ in range(step):
+          c = angle.next_counter(c)
+        self._advance((at - t) * 1000)
+        t = at
+        self._rx(self._angle_meas_msg(0))
+        self._fast_ctr(c)
+      self._advance(round((check_at_ms - t) * 1000))
+      self._rx(self._angle_meas_msg(0))
+    twice = ((24, 2), (48, 2), (60, 1), (72, 1))
+    for at, ok in ((48, True), (60, True), (60.001, False), (71.9, False), (72, True)):
+      self.assertEqual(ok, self._gate_case(lambda at=at: lost2(at, twice)), at)
+    # a continuous frame in between: both misses are single ones
+    apart = ((24, 2), (36, 1), (60, 2), (72, 1))
+    for at in (60, 72, 96):
+      self.assertTrue(self._gate_case(lambda at=at: lost2(at, apart)), at)
+
+  def test_gate_lost_frame_needs_an_established_armed_sequence(self):
+    # a miss straight after a jump's first continuous frame is not kept: the frame after it would otherwise be fresh
+    def after_jump():
+      self._arm()                                     # last fresh frame at t = 0
+      c = self.fb_ctr
+      for step in (3, 1, 2, 1):
+        for _ in range(step):
+          c = angle.next_counter(c)
+        self._advance(4000)
+        self._rx(self._angle_meas_msg(0))
+        self._fast_ctr(c)
+      self._advance(24000)                            # 40 ms after the last fresh frame, 24 ms after the last one
+      self._rx(self._angle_meas_msg(0))
+    self.assertFalse(self._gate_case(after_jump))
+
+    # nor a miss after a frame that took the permission away (ARMED 0), inside the old window or not
+    def after_disarm():
+      self._arm()
+      self._advance(12000)
+      self._rx(self._angle_meas_msg(0))
+      self._fast(armed=False)
+      self._advance(12000)
+      self._rx(self._angle_meas_msg(0))
+      self._fast_ctr(angle.next_counter(angle.next_counter(self.fb_ctr)))
+    self.assertFalse(self._gate_case(after_disarm))
+
+    # an unarmed frame ends the permission at once wherever it falls: two missed frames on, a jump
+    def unarmed_jump():
+      self._arm()
+      self._advance(12000)
+      self._rx(self._angle_meas_msg(0))
+      c = self.fb_ctr
+      for _ in range(3):
+        c = angle.next_counter(c)
+      self._fast_ctr(c, armed=False)
+    self.assertFalse(self._gate_case(unarmed_jump))
+
+  def test_gate_lost_frame_at_the_start_of_a_run_lapses(self):
+    # 0 then 2: nothing is established, so the miss is a jump; 0, 1, 3 is established and kept
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._restart(), self._fast_ctr(2))))
+    self.assertFalse(self._gate_case(lambda: (self._arm(), self._restart(), self._fast_ctr(2), self._fast_ctr(3))))
+    self.assertTrue(self._gate_case(lambda: (self._arm(), self._restart(), self._fast_ctr(1), self._fast_ctr(3))))
 
   def test_gate_counter_repeated(self):
     # a repeated counter is a jump: no freshness, none taken away; aged past 36 ms it is gone
@@ -854,8 +933,9 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
         self._advance(age)
         self._rx(self._angle_meas_msg(0))
       self.assertEqual(ok, self._gate_case(refused), age)
-    # the next frame that does arrive is a counter jump: not fresh, so the last armed frame's 36 ms still
-    # decide if it is armed (the contract), and it ends DRIVE at once if it is not
+    # the next frame that does arrive is one missed frame on: armed and inside the last armed frame's 36 ms it
+    # is fresh (the EPS cannot have re-armed without a STANDBY), past them it reopens nothing, and it ends DRIVE
+    # at once if it is not armed
 
     def after(armed, age):
       self._arm()
