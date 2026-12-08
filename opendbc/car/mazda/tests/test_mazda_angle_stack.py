@@ -554,10 +554,10 @@ class TestAngleStack:
     assert all(r["mode"] == angle.MODE_STANDBY for r in phase(recs, "held"))
     assert any(r["mode"] == angle.MODE_DRIVE for r in phase(recs, "free"))
 
-  def test_measured_angle_is_thetas_frame(self):
-    # a latched offset of 1 deg: openpilot's measured angle is 0x082 + the estimate, reached by a slew and never
-    # by a step, and a held plan of 3 deg ends with THETA, and openpilot's measured angle, at 3 deg (with 0x082
-    # as the measured angle the wheel would settle at 2 deg while openpilot saw 2: a standing error)
+  def test_measured_angle_is_0x082_and_the_wire_thetas_frame(self):
+    # a latched offset of 1 deg: openpilot's measured angle is 0x082 itself, and the sender adds the estimate (reached
+    # by a slew, never a step) to the plan, so a held plan of 3 deg ends with the wheel (0x082) at 3 deg and THETA at 4
+    # (a plan sent as it is would settle the wheel at 2 deg while openpilot asked for 3: a standing error)
     sim = AngleEpsCar()
     sim.theta_offset = 1.
     recs = run([("hold", 400, True, lambda i: 3., None),
@@ -566,23 +566,42 @@ class TestAngleStack:
     hold, silent, back = phase(recs, "hold"), phase(recs, "silent"), phase(recs, "back")
     for a, b in zip(recs, recs[1:], strict=False):
       assert abs(b["meas_offset"] - a["meas_offset"]) <= angle.REF_MEAS_SLEW_DEG_S * DT_CTRL + 1e-9
-    assert all(r["wheel"] == pytest.approx(r["sas"] + r["meas_offset"], abs=1e-4) for r in recs)   # float32 in carState
+    assert all(r["wheel"] == pytest.approx(r["sas"], abs=1e-4) for r in recs)   # float32 in carState
     assert hold[-1]["meas_offset"] == pytest.approx(1., abs=0.07)
-    assert abs(hold[-1]["wheel"] - 3.) < 0.15 and abs(sim.wheel + sim.theta_offset - 3.) < 0.15
+    assert abs(hold[-1]["wheel"] - 3.) < 0.15 and abs(sim.wheel - 3.) < 0.15 and abs(hold[-1]["target"] / 10. - 4.) < 0.15
     # no step when the telemetry goes: the offset is held
     assert all(r["meas_offset"] == hold[-1]["meas_offset"] for r in silent)
     # nor when it comes back as a new run without an estimate yet: held until the new estimate, then DRIVE again
     assert back[0]["eps_runs"] > hold[-1]["eps_runs"] and back[0]["meas_offset"] == hold[-1]["meas_offset"]
     assert any(r["mode"] == angle.MODE_DRIVE for r in back)
+    assert abs(back[-1]["wheel"] - 3.) < 0.15
     # the panda passed every frame: STANDBY at 0x082, DRIVE from there
     assert all(r["ok"] for r in recs if r["mode"] == angle.MODE_DRIVE or r["panda_lat"])
     first = next(i for i, r in enumerate(hold) if r["mode"] == angle.MODE_DRIVE)
     assert hold[first]["target"] == hold[first - 1]["target"] == round(hold[first - 1]["sas"] * 10)
-    # actuatorsOutput.steeringAngleDeg is in THETA's frame, the plan's (rev 2.5 item 5): in STANDBY openpilot's measured
-    # angle (carState steeringAngleDeg, so a plan that matches it is never "limited by safety"), in DRIVE the wire target
+    # actuatorsOutput.steeringAngleDeg is in openpilot's frame, the plan's (rev 2.5 item 5): in STANDBY the measured angle
+    # (so a plan that matches it is never "limited by safety"), in DRIVE the wire target less the offset it carries
     assert all(r["angle_out"] == pytest.approx(r["wheel"], abs=1e-4) for r in recs if r["mode"] == angle.MODE_STANDBY)
-    assert all(r["angle_out"] == pytest.approx(r["target"] / 10., abs=1e-4) for r in recs if r["mode"] == angle.MODE_DRIVE)
-    assert any(abs(r["angle_out"] - r["sas"]) > 0.9 for r in recs if r["mode"] == angle.MODE_STANDBY)
+    assert all(r["angle_out"] == pytest.approx(r["target"] / 10. - r["meas_offset"], abs=1e-4)
+               for r in recs if r["mode"] == angle.MODE_DRIVE)
+
+  def test_measured_angle_does_not_step_with_a_new_run(self):
+    # review 2026-12-08 (openpilot finding 4): the EPS latches a different reference on a new run (0 -> 0.3 deg here, the
+    # size seen between runs on route 00000156). openpilot's measured angle is 0x082 throughout: it never moves while
+    # the wheel holds still, and the wheel holds the plan once the sender's offset has followed the new estimate
+    sim = AngleEpsCar()
+
+    def gap(s, i):
+      s.silent = i < 20
+      if i == 10:
+        s.theta_offset = 0.3
+    recs = run([("hold", 400, True, lambda i: 2., None), ("gap", 400, True, lambda i: 2., gap)], sim=sim)
+    hold, after = phase(recs, "hold"), phase(recs, "gap")
+    assert sim.runs == 2 and hold[-1]["meas_offset"] == pytest.approx(0., abs=0.05)
+    assert after[-1]["meas_offset"] == pytest.approx(0.3, abs=0.05)
+    assert all(r["wheel"] == pytest.approx(r["sas"], abs=1e-4) for r in recs)
+    assert abs(hold[-1]["wheel"] - 2.) < 0.15 and abs(after[-1]["wheel"] - 2.) < 0.15
+    assert after[-1]["mode"] == angle.MODE_DRIVE and all(r["ok"] for r in after if r["mode"] == angle.MODE_DRIVE)
 
   def test_every_reengage_resumes_from_the_wheel(self):
     # after a fault (closing frame), a call gap (closing frame, new run) and a disengage: the first DRIVE target

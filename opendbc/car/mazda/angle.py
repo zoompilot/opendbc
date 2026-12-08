@@ -24,14 +24,15 @@ The contract with the EPS:
 - openpilot's own check of the EPS's latched reference (RefCheck): THETA (0x6B2) against 0x082. No DRIVE
   until a still-wheel estimate of the latched offset exists and is small, and none while |THETA - 0x082 -
   offset| stays above a rate-dependent bound; both clear by themselves.
-- openpilot's measured angle (carState steeringAngleDeg) is 0x082 plus that offset: THETA's frame, the one
-  the EPS closes its loop in, so a latched offset is not a standing target error. The panda still gets
-  0x082 in STANDBY, and the first DRIVE target is the last STANDBY target.
+- openpilot's measured angle (carState steeringAngleDeg) is 0x082, as on the torque path; a DRIVE target is the
+  plan plus that offset, THETA's frame, the one the EPS closes its loop in, so a latched offset is not a standing
+  target error and openpilot's frame does not move with each run's reference. The panda gets 0x082 in STANDBY,
+  and the first DRIVE target is the last STANDBY target.
 - DRIVE (mode 2) with the planned angle while that holds. Back to STANDBY as soon as it stops holding,
   when the EPS has not reported STEERING within ENGAGE_GRACE_FRAMES of DRIVE, or when the panda refused
   a DRIVE frame. Never a torque frame: an angle EPS gets zero torque from this side, whatever happens.
 
-Every angle on the wire is in the sign and zero of 0x082 STEER_ANGLE (openpilot steeringAngleDeg).
+Every angle on the wire has the sign of 0x082 STEER_ANGLE (openpilot steeringAngleDeg); a DRIVE target's zero is THETA's.
 """
 from collections import deque
 from enum import IntEnum
@@ -281,9 +282,11 @@ REF_RECOVER_BAND_DEG = 1.
 REF_RECOVER_RATE = 20.      # deg/s
 REF_RECOVER_SPAN_DEG = 3.
 REF_RECOVER_SAMPLES = 25
-# (a') openpilot's measured angle is THETA's frame: 0x082 plus the offset estimate (clipped to the gate), moved
-# toward a new estimate at most REF_MEAS_SLEW_DEG_S and held when there is none (no telemetry, a new run),
-# so steeringAngleDeg never steps. DRIVE waits until it is within REF_MEAS_SETTLED_DEG of the estimate.
+# (a') the offset the sender adds to the plan for THETA's frame (meas_offset): the estimate (clipped to the gate),
+# moved toward a new estimate at most REF_MEAS_SLEW_DEG_S and held when there is none (no telemetry, a new run),
+# so a DRIVE target never steps with it. DRIVE waits until it is within REF_MEAS_SETTLED_DEG of the estimate.
+# openpilot's measured angle is plain 0x082 (review 2026-12-08, openpilot finding 4: with the offset added there the
+# frame paramsd learns on stepped with every EPS run).
 REF_MEAS_SLEW_DEG_S = 2.
 REF_MEAS_SETTLED_DEG = 0.2
 
@@ -538,7 +541,7 @@ class AngleFeedback:
     self.now_ns = 0                   # newest CAN batch time seen
     self.fast_ns: int | None = None   # batch time of the latest good 0x6B2
     self.last_update_ns: int | None = None
-    self.meas_offset = 0.             # deg added to 0x082 for openpilot's measured angle (THETA's frame)
+    self.meas_offset = 0.             # deg the sender adds to the plan for THETA's frame (THETA - 0x082, slewed)
     self.seen = False                 # any good 0x6B2 this ignition
     self.restarts = 0                 # runs started (counter 0), for logs and the sender's quick resume
     self.ref_losses = 0               # 0x6B2 frames with REF_LATCHED 0: the reference the EPS steers in was dropped
@@ -686,7 +689,7 @@ class AngleFeedback:
     for d, rate, sas in self.pairs:
       self.ref.add(d, rate, sas, torque)
     self.pairs.clear()
-    # openpilot's measured angle follows THETA's frame: 0x082 + the offset estimate, slewed, held without one
+    # the sender's offset to THETA's frame: the estimate, slewed, held without one
     dt = 0. if self.last_update_ns is None else min(max((self.now_ns - self.last_update_ns) * 1e-9, 0.), 0.1)
     self.last_update_ns = self.now_ns
     target = self.meas_target
@@ -757,8 +760,8 @@ class AngleFeedback:
 
   @property
   def ready(self) -> bool:
-    """DRIVE may be sent: eps_ready, openpilot's reference check passed, openpilot's measured angle is in THETA's
-    frame (meas_offset settled on the estimate), and the EPS's speed is known, trusted and agrees with ours."""
+    """DRIVE may be sent: eps_ready, openpilot's reference check passed, the sender's offset to THETA's frame is
+    settled on the estimate (meas_offset), and the EPS's speed is known, trusted and agrees with ours."""
     return self.eps_ready and self.ref.ok and self.meas_settled and self.speed_ok
 
   @property
@@ -929,9 +932,8 @@ class AngleSender:
     self.standby_frames = 0
     self.drive_frames = 0
     self.apply_angle_last = 0.
-    # the angle openpilot reports as sent (actuatorsOutput.steeringAngleDeg), in THETA's frame as the plan and openpilot's
-    # measured angle are: the DRIVE target as on the wire; in STANDBY the wheel plus the offset estimate (carstate's
-    # steeringAngleDeg), not the 0x082 value the STANDBY frame carries
+    # the angle openpilot reports as sent (actuatorsOutput.steeringAngleDeg), in 0x082's frame as the plan and openpilot's
+    # measured angle are: the DRIVE target on the wire less the offset estimate it carries; in STANDBY the wheel
     self.output_deg = 0.
     self.standby_target = 0         # 0.1 deg: the last STANDBY target sent, the EPS's and the panda's last angle
     self.drive_start_ns = 0
@@ -953,8 +955,9 @@ class AngleSender:
 
   def update(self, lat_active: bool, desired_deg: float, wheel_deg: float, v_ego_raw: float, fb: AngleFeedback,
              drive_rejected: bool, pressed: bool = False, lkas_effective: float = 0.) -> tuple[int, int]:
-    """(mode, target in 0.1 deg) for this frame. wheel_deg is 0x082 as the panda measures it (not openpilot's
-    measured angle, which is in THETA's frame); desired_deg is in openpilot's frame, as THETA is."""
+    """(mode, target in 0.1 deg) for this frame. wheel_deg is 0x082 as the panda measures it, openpilot's measured angle;
+    desired_deg is in the same frame. The EPS closes its loop on THETA, so a DRIVE target is the plan plus the offset
+    estimate (fb.meas_offset, THETA - 0x082, slewed); a STANDBY target is 0x082 itself, as the panda requires."""
     if fb.restarted:
       # a new telemetry run (counter 0): the EPS came back from a call gap or a stock period and is not
       # steering. Whatever was held before it does not count, even if the run is already fresh again.
@@ -1013,7 +1016,8 @@ class AngleSender:
         if 0. < gap_s <= RESUME_WINDOW_S and (run, ref) == (fb.restarts, fb.ref_losses):
           self.fade_s = ENGAGE_FADE_S * gap_s / RESUME_WINDOW_S
           self.resumes += 1
-      self.apply_angle_last = self.output_deg = self.standby_target / DEG_TO_CAN
+      self.apply_angle_last = self.standby_target / DEG_TO_CAN
+      self.output_deg = self.apply_angle_last - fb.meas_offset
       self.last_drive = (fb.now_ns, fb.restarts, fb.ref_losses)
       return MODE_DRIVE, self.standby_target
 
@@ -1023,7 +1027,8 @@ class AngleSender:
       # So the target follows the EPS's own angle, THETA, under the same limits, and on the release the plan
       # takes over from there, under the same limits again.
       self.resyncing = fb.reason == Reason.AUTHORITY_ZERO
-      want = fb.fast["theta_deg"] if self.resyncing else desired_deg
+      # (the wire is THETA's frame: the plan plus the offset estimate)
+      want = fb.fast["theta_deg"] if self.resyncing else desired_deg + fb.meas_offset
       if not self.resyncing:
         start = self.standby_target / DEG_TO_CAN
         want = start + smoothstep((fb.now_ns - self.drive_start_ns) / (self.fade_s * 1e9)) * (want - start)
@@ -1035,7 +1040,8 @@ class AngleSender:
       # on the 0.1 deg grid the panda sees, so the next step is measured from what went out (the panda's 2.5 deg
       # cap is exact: a float step of 2.5 must never round to 26 counts)
       target = int(np.clip(round(angle * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
-      self.apply_angle_last = self.output_deg = target / DEG_TO_CAN
+      self.apply_angle_last = target / DEG_TO_CAN
+      self.output_deg = self.apply_angle_last - fb.meas_offset
       self.drive_frames += 1
       self.last_drive = (fb.now_ns, fb.restarts, fb.ref_losses)
       return MODE_DRIVE, target
@@ -1056,8 +1062,7 @@ class AngleSender:
       self.cause = Cause.TRACKING
     elif fb.cause != Cause.NONE:
       self.cause = fb.cause
-    self.apply_angle_last = wheel_deg
-    self.output_deg = wheel_deg + fb.meas_offset
+    self.apply_angle_last = self.output_deg = wheel_deg
     self.standby_target = int(np.clip(round(wheel_deg * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
     return MODE_STANDBY, self.standby_target
 

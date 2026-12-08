@@ -268,13 +268,12 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       lkas = can_parsers[Bus.loopback].vl_all["CAM_LKAS"]
       self.angle_drive_rejected = sum(1 for marker, mode in zip(lkas["ANG_MARKER"], lkas["ANG_MODE"], strict=True)
                                       if marker == MARKER and mode == MODE_DRIVE)
-      # 0x082 as parsed: the panda's measurement, the sender's STANDBY target and the reference check's input
+      # 0x082 as parsed: openpilot's measured angle (carState steeringAngleDeg, as on the torque path), the panda's
+      # measurement, the sender's STANDBY target and the reference check's input. The EPS closes its loop in THETA's
+      # frame, which moves with each latched reference; the sender adds the offset estimate to the plan (angle.py
+      # REF_MEAS_*), so paramsd learns its angle offset on a frame that does not step at every EPS run
       self.sas_deg = ret.steeringAngleDeg
       self.angle_fb.update(self.sas_deg, ret.steeringTorque, speed_kph=self.eps_speed * CV.MS_TO_KPH)
-      # openpilot's measured angle in THETA's frame, the one the EPS closes its loop in (angle.py
-      # REF_MEAS_*): 0x082 plus the slewed offset estimate, so a latched offset is absorbed by the
-      # lateral stack (paramsd's angle offset) instead of standing as a target error
-      ret.steeringAngleDeg = self.sas_deg + self.angle_fb.meas_offset
       self.angle_auth_clipped = self.angle_fb.auth_clipped
 
     if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
