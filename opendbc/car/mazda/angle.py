@@ -67,12 +67,16 @@ CTR_RESTART = 0           # both counters: the first frame of a run, never insid
 # never gets DRIVE (steerFaultPermanent, Cause.CAL_UNKNOWN), and neither does the panda (mazda.h MAZDA_ANGLE_CAL_IDS,
 # the same list, checked by test). A new calibration is a new entry here and there, in the same change.
 # Revision 2.5 (spec25 cal_sources.py, calibration v6; test_mazda_angle.py recomputes them from the spec when it is
-# beside this repo). Exactly the two the spec's serialise_cal(for_car=True) accepts, owner-confirmed (confirmed_cals.py,
-# DECISIONS.md 2026-12-07), both with seed_n 125. Every CAL_ID changed with layout v6, so no 2.4 block is on the list.
+# beside this repo). Exactly the calibrations the spec's serialise_cal(for_car=True) accepts, all with seed_n 125:
+# cal_fd_r5 and cal_target_r5, owner-confirmed (confirmed_cals.py, DECISIONS.md 2026-12-07), and cal_target_fb0 (FB0:
+# cal_target_r5 with only the override law and w_ref_max 300 deg/s changed, eps_angle/control/fb0; the same block on
+# BUILD 0x0A and 0x0B), listed ahead of the spec: this entry assumes the owner confirms FB0 there, and the for-car test
+# fails until that is recorded. Every CAL_ID changed with layout v6, so no 2.4 block is on the list.
 # The list says which blocks this code accepts, not that any image is ready (the builder's proof stamp is still needed).
 CAL_IDS = {
   0x5F86: "cal_fd_r5",
   0xF272: "cal_target_r5",
+  0x5636: "cal_target_fb0",
 }
 
 

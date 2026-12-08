@@ -732,9 +732,9 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   def test_gate_unknown_cal_id(self):
     # any other CAL_ID is refused like a wrong build, and sticky the same way: the revision 2.4 list (0xBC7B, 0x7010,
     # 0x083A), the spec's other v6 blocks it refuses for the car (0xC8A5, 0x5FA9, 0x0E69), a revision 2.3 build (0x4586),
-    # one bit off a listed id, 0 and 0xFFFF
+    # FB0 with w_ref_max 1205 (0xEB42) and as a v7 block (0xDD5E), one bit off a listed id, 0 and 0xFFFF
     for cal_id in (0x0000, 0x150D, 0x4586, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69, 0x5F87, 0x5F06, 0xDF86, 0xF273,
-                   0xF262, 0xFFFF):
+                   0xF262, 0x5637, 0xD636, 0xEB42, 0xDD5E, 0xFFFF):
       payload = [angle.BUILD_ID, *cal_id.to_bytes(2, "big")]
       self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])), hex(cal_id))
       self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), self._slow(), [self._fast() for _ in range(3)])),

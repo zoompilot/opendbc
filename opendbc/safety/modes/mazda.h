@@ -163,6 +163,7 @@ static bool mazda_angle_cal_known(uint16_t cal_id) {
   static const uint16_t MAZDA_ANGLE_CAL_IDS[] = {
     0x5F86U,  // cal_fd_r5
     0xF272U,  // cal_target_r5
+    0x5636U,  // cal_target_fb0 (FB0, owner-pending in the spec)
   };
   bool known = false;
   for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_CAL_IDS) / sizeof(MAZDA_ANGLE_CAL_IDS[0])); i++) {

@@ -1870,9 +1870,10 @@ class TestRevision24:
 
   @pytest.mark.skipif(not os.path.isfile(os.path.join(SPEC, "cal_sources.py")), reason="the eps_angle spec is not beside this repo")
   def test_cal_ids_are_what_the_spec_accepts_for_the_car(self):
-    # revision 2.5: the list is exactly the calibrations the spec's serialise_cal(for_car=True) accepts, no more
+    # revision 2.5: the list is exactly the calibrations the spec's serialise_cal(for_car=True) accepts, no more. FB0
+    # (cal_target_fb0) is on it ahead of the spec: this fails until the owner's confirmation of FB0 is in the spec
     assert _spec_cal_ids(for_car=True) == {name: cid for cid, name in angle.CAL_IDS.items()} == \
-      {"cal_fd_r5": 0x5F86, "cal_target_r5": 0xF272}
+      {"cal_fd_r5": 0x5F86, "cal_target_r5": 0xF272, "cal_target_fb0": 0x5636}
 
   def test_cal_ids_match_the_panda(self):
     # mazda.h MAZDA_ANGLE_CAL_IDS is the same list, in the same order
@@ -1882,10 +1883,12 @@ class TestRevision24:
     body = re.search(r"MAZDA_ANGLE_CAL_IDS\[\] = \{(.*?)\};", src, re.S).group(1)
     assert [int(x, 16) for x in re.findall(r"0x([0-9A-F]{4})U", body)] == list(angle.CAL_IDS)
 
-  @pytest.mark.parametrize("cal_id", [0x0000, 0x150D, 0x5F87, 0xF273, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69, 0x4586, 0xFFFF])
+  @pytest.mark.parametrize("cal_id", [0x0000, 0x150D, 0x5F87, 0xF273, 0x5637, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69,
+                                      0x4586, 0xEB42, 0xDD5E, 0xFFFF])
   def test_unknown_cal_refuses_drive(self, cal_id):
     # 0xBC7B / 0x7010 / 0x083A: the revision 2.4 list (CAL_VERSION 5); 0xC8A5 / 0x5FA9 / 0x0E69: cal_first_drive, cal_fd_v3
-    # and cal_target_v3 in layout v6, which the spec still refuses for the car; 0x4586: a revision 2.3 build
+    # and cal_target_v3 in layout v6, which the spec still refuses for the car; 0x4586: a revision 2.3 build; 0xEB42:
+    # FB0 with w_ref_max 1205 instead of 2410; 0xDD5E: FB0 as a calibration v7 block (the 2.6 trial)
     fb = _ready_fb()
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[angle.BUILD_ID, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
     assert not fb.ready and not fb.eps_ready and fb.permanent_fault and fb.cause == angle.Cause.CAL_UNKNOWN
