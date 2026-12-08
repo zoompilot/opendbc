@@ -5,7 +5,7 @@ This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
 In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 4
-(zoompilot-research eps_angle/spec25/protocol_m1.md, revision 2.5).
+(zoompilot-research eps_angle/spec25/protocol_m1.md, revision 2.5; eps_angle/spec26, revision 2.6.1, the same wire).
 
 openpilot sends a target steering angle in the existing LKAS frame 0x243 and a position loop inside the
 modified EPS turns it into torque. The EPS answers with 0x6B2 and 0x6B3, both every 3rd EPS tick (12 ms),
@@ -59,12 +59,18 @@ FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
 # The EPS builds this code speaks to, 0x6B3 page IDENT, oldest first and without gaps (mazda.h MAZDA_ANGLE_BUILDS, the
-# same list, checked by test): 0x0A revision 2.5.3 and 0x0B revision 2.5.4. 2.5.4 changed one thing, a busy 0x6B2 hands
-# its counter back (spec25 ERRATA J1): no wire, layout, calibration format or CAL_ID change. Its counters are only ever
-# more continuous than 0x0A's, which this side already reads (one missed frame keeps a sequence), and freshness stays
-# judged by arrival age, so both builds run under the same rules. Any other build is refused for good (Cause.BUILD_OLD
-# below the first, BUILD_NEW above the last). A new build is a new entry here and there, in the same change.
-BUILD_IDS = (0x0A, 0x0B)
+# same list, checked by test): 0x0A revision 2.5.3, 0x0B revision 2.5.4 and 0x0C revision 2.6.1. 2.5.4 changed one
+# thing, a busy 0x6B2 hands its counter back (spec25 ERRATA J1): no wire, layout, calibration format or CAL_ID change.
+# Its counters are only ever more continuous than 0x0A's, which this side already reads (one missed frame keeps a
+# sequence), and freshness stays judged by arrival age, so both builds run under the same rules. 0x0C changes the EPS's
+# loop law (spec26 ERRATA K1, the R8 law, and L1, the kv target-rate feed-forward) and its calibration format (v8): no
+# wire or layout change, the same reasons, counters and pages, and every telemetry field keeps its meaning (I_TERM and
+# D_PRE now come from the R8 law, D_PRE with the kv term in it; this side only logs them). BUILD 0x0C was first given to
+# revision 2.6.0 (calibration v7), which never left the bench; a 2.6.1 EPS refuses a v7 block and a 2.5.x EPS a v8
+# block (REASON 10 CAL_INVALID, its own check), so a listed CAL_ID only arrives from the build its block was made for.
+# Any other build is refused for good (Cause.BUILD_OLD below the first, BUILD_NEW above the last). A new build is a new
+# entry here and there, in the same change.
+BUILD_IDS = (0x0A, 0x0B, 0x0C)
 LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
 # The calibrations DRIVE is allowed with, by CAL_ID (0x6B3 page IDENT: the CRC-16/CCITT-FALSE of the calibration block,
@@ -72,17 +78,20 @@ CTR_RESTART = 0           # both counters: the first frame of a run, never insid
 # section 5), so this list is what pins the tune openpilot steers with (review F12). An EPS reporting any other CAL_ID
 # never gets DRIVE (steerFaultPermanent, Cause.CAL_UNKNOWN), and neither does the panda (mazda.h MAZDA_ANGLE_CAL_IDS,
 # the same list, checked by test). A new calibration is a new entry here and there, in the same change.
-# Revision 2.5 (spec25 cal_sources.py, calibration v6; test_mazda_angle.py recomputes them from the spec when it is
-# beside this repo). Exactly the calibrations the spec's serialise_cal(for_car=True) accepts, all with seed_n 125:
-# cal_fd_r5 and cal_target_r5, owner-confirmed (confirmed_cals.py, DECISIONS.md 2026-12-07), and cal_target_fb0 (FB0:
-# cal_target_r5 with only the override law and w_ref_max 300 deg/s changed, eps_angle/control/fb0; the same block on
-# BUILD 0x0A and 0x0B), listed ahead of the spec: this entry assumes the owner confirms FB0 there, and the for-car test
-# fails until that is recorded. Every CAL_ID changed with layout v6, so no 2.4 block is on the list.
+# Revision 2.5 (spec25 cal_sources.py, calibration v6, BUILD 0x0A and 0x0B; test_mazda_angle.py recomputes them from
+# the spec when it is beside this repo): cal_fd_r5 and cal_target_r5, owner-confirmed (confirmed_cals.py, DECISIONS.md
+# 2026-12-07), both seed_n 125. Every CAL_ID changed with layout v6, so no 2.4 block is on the list. FB0 (0x5636) was
+# dropped by the owner on 2026-12-08 and is refused again.
+# Revision 2.6.1 (spec26 cal_sources.py, calibration v8, BUILD 0x0C only): cal_target_r8k (r8g + kv 12 sat 300,
+# w_ref_max 300 deg/s, eps_angle/control/kv_merge), listed ahead of the spec: it is owner-pending there, so the for-car
+# test fails until the owner's confirmation is recorded. Only the one calibration that may be flashed is listed; r8g
+# (0xFC18), r8kx (0x5DEF) and R8f in either format (0xF697 v7, 0xCCB1 v8) stay refused. Adding one is three entries in
+# the same change: here, in mazda.h MAZDA_ANGLE_CAL_IDS, and its steering delay in FIRMWARE_STEER_DELAYS below.
 # The list says which blocks this code accepts, not that any image is ready (the builder's proof stamp is still needed).
 CAL_IDS = {
   0x5F86: "cal_fd_r5",
   0xF272: "cal_target_r5",
-  0x5636: "cal_target_fb0",
+  0xA07B: "cal_target_r8k",
 }
 
 
@@ -191,9 +200,32 @@ ANGLE_MODEL_PLATFORM = "MAZDA_CX5_2022"
 # torque path's lagd learns 0.32-0.37 s on the owner's car [read].
 # Measured on cal_target_r5 [read, 2026-12-08 drive r157, lagd's own estimator replayed at 22-35 m/s]: 0.53 s in the
 # best-correlated windows (median 0.533, p10-p90 0.525-0.54); the EPS's slow-band stick-slip adds to the 0.2 s it takes at
-# 0.15-2 Hz. Their NCC peaks at 0.94, under lagd's 0.95, so lagd holds this start value rather than learning one. A
-# calibration that tracks better may let it learn again; a new calibration is a new measurement here.
+# 0.15-2 Hz. Their NCC peaks at 0.94, under lagd's 0.95, so lagd holds this start value rather than learning one.
+# The delay is the firmware's, not the car's: F188 is the same for every build, so CarParams (built before any telemetry)
+# cannot tell r5 from r8k. FIRMWARE_STEER_DELAYS holds each firmware's number by the (BUILD, CAL_ID) its IDENT page
+# reports, AngleFeedback.steer_actuator_delay reads it once an IDENT page both lists accept has arrived (before DRIVE
+# can start), carStateSP carries it, and lagd starts from it in place of CarParams' (openpilot sunnypilot/livedelay). The
+# CarParams value is the longest of them, so until the firmware is known, and on any openpilot side that does not read
+# the field, the delay is the long one: the plan is taken further ahead than a faster firmware needs, which steers a
+# little early, never later than the plan [inferred: a delay assumed short of the real one is the phase lag that makes
+# the model's closed loop weave].
+# - r5 (BUILD 0x0A / 0x0B): 0.33, measured as above.
+# - r8k (BUILD 0x0C, spec 2.6.1) [simulated, eps_angle control/receiver_261 delay_r8k.py: target to THETA, lagd's NCC
+#   form]: 0.075-0.12 s at 90-130 km/h (r8_merge's 0.10 for R8f holds there: kv is 0 from 60 km/h), 0.27 s at 70 km/h,
+#   0.30-0.36 s at 35-50 km/h on the logged 70 km/h target, 0.18 s on town lane keeping and 0.08 s on town curves (the
+#   measured large-angle plant). The same harness puts r5 at 0.48-0.50 s at 90-108 km/h against 0.33 measured, so it
+#   reads long by about a third. lagd measures only above 80 km/h (its MIN_VEGO), where its NCC may clear 0.95 on r8k
+#   (0.997 simulated); below, the fixed number is all there is. 0.20 is the middle of 0.12-0.27, the range below 80 km/h
+#   with and without that correction, kept on the long side; uncertainty about +-0.08 s there, and about 0.1 s too long
+#   on the highway until lagd learns. An on-car measurement replaces it.
 STEER_ACTUATOR_DELAY = 0.33
+FIRMWARE_STEER_DELAYS = {
+  (0x0A, 0x5F86): 0.33,   # cal_fd_r5
+  (0x0A, 0xF272): 0.33,   # cal_target_r5
+  (0x0B, 0x5F86): 0.33,
+  (0x0B, 0xF272): 0.33,
+  (0x0C, 0xA07B): 0.20,   # cal_target_r8k
+}
 # steerLimitTimer: how long latcontrol_angle's 2.5 deg desired-vs-measured error must last (above 5 m/s, not while
 # steeringPressed) before openpilot calls the steering saturated. Chosen from the tuned loop's simulated tracking error
 # on the held logged windows (rev24 track24.py / sat24.py, see the port report).
@@ -575,6 +607,7 @@ class AngleFeedback:
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
     self.bad_build: int | None = None # the BUILD of the first IDENT page with another BUILD (same LAYOUT)
     self.cal_bad = False              # an IDENT page with a CAL_ID not in CAL_IDS: sticky
+    self.firmware: tuple[int, int] | None = None  # (BUILD, CAL_ID) of the latest IDENT page both lists accept
     self.cal_invalid = False          # any 0x6B2 with reason CAL_INVALID (R3): sticky (the EPS never clears it)
     self.protocol_bad = False         # a reason-12 0x6B2 with counter not 0 or ARMED 1: sticky
     self.call_gaps = 0                # 0x6B2 with reason CALL_GAP / STATE_FAULT this ignition, for logs
@@ -680,6 +713,13 @@ class AngleFeedback:
         self.build_ok = True
         if slow["cal_id"] not in CAL_IDS:
           self.cal_bad = True
+        elif (slow["build"], slow["cal_id"]) != self.firmware:
+          # the firmware the steering delay is chosen for (steer_actuator_delay), logged once per change
+          self.firmware = (slow["build"], slow["cal_id"])
+          delay = FIRMWARE_STEER_DELAYS.get(self.firmware)
+          (carlog.info if delay is not None else carlog.warning)(
+            {"event": "mazdaAngleEpsFirmware", "build": slow["build"], "cal_id": slow["cal_id"], "cal": CAL_IDS[slow["cal_id"]],
+             "steer_actuator_delay": delay, "car_params_delay": STEER_ACTUATOR_DELAY})
       elif slow["page"] == Page.SPEED:
         self.speed, self.speed_ns, self.speed_new = slow, t, True
       elif slow["page"] == Page.TBAR:
@@ -761,6 +801,15 @@ class AngleFeedback:
   def cal_id(self) -> int | None:
     ident = self.pages.get(Page.IDENT)
     return ident["cal_id"] if ident is not None else None
+
+  @property
+  def steer_actuator_delay(self) -> float | None:
+    """The steering delay of the firmware the EPS reports (FIRMWARE_STEER_DELAYS by its IDENT page's BUILD and CAL_ID), or
+    None: before an IDENT page both lists accept, after anything that refuses DRIVE for good, or for a listed pair the
+    table has no number for. None leaves CarParams' STEER_ACTUATOR_DELAY, the longest, in force."""
+    if self.firmware is None or self.permanent_fault:
+      return None
+    return FIRMWARE_STEER_DELAYS.get(self.firmware)
 
   @property
   def mismatch(self) -> bool:

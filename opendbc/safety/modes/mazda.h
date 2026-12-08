@@ -61,8 +61,8 @@
 // forwarded, openpilot's STANDBY at the wheel (the inactive frame other brands may always send) still reaches the
 // EPS: it steers nothing and ends the angle loop at once. DRIVE stays refused, and 0x440 stays the camera's.
 #define MAZDA_ANGLE_RELEASE_MAX 100000U  // us
-// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (spec revisions 2.5.3 and 2.5.4,
-// mazda_angle_build_known)
+// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (spec revisions 2.5.3, 2.5.4 and
+// 2.6.1, mazda_angle_build_known)
 #define MAZDA_ANGLE_LAYOUT       0x4U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
 #define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 4
@@ -159,11 +159,13 @@ static bool mazda_openpilot_controlling(void);
 
 // The EPS builds DRIVE is allowed with (car/mazda/angle.py BUILD_IDS, the same list, checked by test): 0x0A is revision
 // 2.5.3 and 0x0B revision 2.5.4, whose one change is that a busy 0x6B2 hands its counter back (no wire, layout or
-// calibration change), so both run under the rules below
+// calibration change); 0x0C is revision 2.6.1, which changes only the EPS's loop law and its calibration format (v8,
+// refused by 0x0A / 0x0B, and v6 refused by 0x0C, on the EPS). All three run under the rules below
 static bool mazda_angle_build_known(uint8_t build) {
   static const uint8_t MAZDA_ANGLE_BUILDS[] = {
     0x0AU,  // revision 2.5.3
     0x0BU,  // revision 2.5.4
+    0x0CU,  // revision 2.6.1
   };
   bool known = false;
   for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_BUILDS) / sizeof(MAZDA_ANGLE_BUILDS[0])); i++) {
@@ -178,7 +180,7 @@ static bool mazda_angle_cal_known(uint16_t cal_id) {
   static const uint16_t MAZDA_ANGLE_CAL_IDS[] = {
     0x5F86U,  // cal_fd_r5
     0xF272U,  // cal_target_r5
-    0x5636U,  // cal_target_fb0 (FB0, owner-pending in the spec)
+    0xA07BU,  // cal_target_r8k (calibration v8, BUILD 0x0C only; owner-pending in the spec)
   };
   bool known = false;
   for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_CAL_IDS) / sizeof(MAZDA_ANGLE_CAL_IDS[0])); i++) {

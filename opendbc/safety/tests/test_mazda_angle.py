@@ -11,8 +11,9 @@ mazda.h with MAZDA_PARAM_ANGLE: the angle EPS (wire protocol M1, opendbc car/maz
 CX-5 2022 vehicle model at speed - 1 m/s (3.6 m/s^2, 3.6 m/s^3), 250 deg/s, the EPS's 470 deg cap, and is
 gated on telemetry layout 4: the latest fresh 0x6B2 (the second of an unbroken counter sequence or later;
 counter 0 starts one, next(c) = c % 15 + 1) at most 36 ms old, showing ARMED, REF_LATCHED and no FAULT, and
-no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with a listed BUILD (0x0A, 0x0B) and a
-listed CAL_ID (spec revisions 2.5.3 and 2.5.4), and no 0x6B3 this mode does not speak (sticky); and a fresh 0x082.
+no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with a listed BUILD (0x0A, 0x0B, 0x0C)
+and a listed CAL_ID (spec revisions 2.5.3, 2.5.4 and 2.6.1), and no 0x6B3 this mode does not speak (sticky); and a fresh
+0x082.
 No 0x243 repeats the counter of the last one on the bus.
 0x6B2 / 0x6B3 are not rx checks: their absence keeps DRIVE out and nothing else.
 """
@@ -718,15 +719,16 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._gate_case(lambda p=page: (self._fast(), self._slow(page=p), self._fast(), self._fast())), page)
 
   def test_gate_wrong_build_on_ident(self):
-    # 0x07: revision 2.5, 0x08: 2.5.1, 0x09: 2.5.2; 0x0C: the 2.6 trial and anything after the list
-    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0C, 0x0D, 0x1A, 0x8A, 0xFF):
+    # 0x07: revision 2.5, 0x08: 2.5.1, 0x09: 2.5.2; 0x0D and anything else after the list
+    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0D, 0x0E, 0x1A, 0x1C, 0x8A, 0xFF):
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), build)
       # sticky: a right build after a wrong one does not clear it, nor a wrong one after a right one
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), self._slow(), [self._fast() for _ in range(3)])), build)
       self.assertFalse(self._gate_case(lambda b=build: (self._arm(), self._slow(build=b), self._fast())), build)
 
   def test_gate_listed_builds(self):
-    # the IDENT page's BUILD must be on the list (angle.BUILD_IDS: 0x0A revision 2.5.3, 0x0B revision 2.5.4), each passes
+    # the IDENT page's BUILD must be on the list (angle.BUILD_IDS: 0x0A revision 2.5.3, 0x0B revision 2.5.4, 0x0C revision
+    # 2.6.1), each passes
     for build in angle.BUILD_IDS:
       self.assertTrue(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), hex(build))
       self.assertTrue(self._gate_case(lambda b=build: (self._arm(), self._slow(build=b), self._fast())), hex(build))
@@ -742,14 +744,20 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   def test_gate_unknown_cal_id(self):
     # any other CAL_ID is refused like a wrong build, and sticky the same way: the revision 2.4 list (0xBC7B, 0x7010,
     # 0x083A), the spec's other v6 blocks it refuses for the car (0xC8A5, 0x5FA9, 0x0E69), a revision 2.3 build (0x4586),
-    # FB0 with w_ref_max 1205 (0xEB42) and as a v7 block (0xDD5E), one bit off a listed id, 0 and 0xFFFF
-    for cal_id in (0x0000, 0x150D, 0x4586, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69, 0x5F87, 0x5F06, 0xDF86, 0xF273,
-                   0xF262, 0x5637, 0xD636, 0xEB42, 0xDD5E, 0xFFFF):
-      payload = [angle.BUILD_IDS[0], *cal_id.to_bytes(2, "big")]
-      self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])), hex(cal_id))
-      self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), self._slow(), [self._fast() for _ in range(3)])),
-                       hex(cal_id))
-      self.assertFalse(self._gate_case(lambda p=payload: (self._arm(), self._slow(payload=p), self._fast())), hex(cal_id))
+    # FB0 itself (0x5636, dropped by the owner), with w_ref_max 1205 (0xEB42) and as a v7 block (0xDD5E); revision 2.6.x
+    # blocks never to be flashed: R8f as v7 and v8 (0xF697, 0xCCB1), r8g (0xFC18), r8kx (0x5DEF), r5 / fd_r5 as v8 (0x862B,
+    # 0x2A2D) and v7 (0xD4EE, 0x791A); one bit off a listed id, 0 and 0xFFFF. On a 2.5 build and on 0x0C alike
+    for build in (0x0A, 0x0C):
+      for cal_id in (0x0000, 0x150D, 0x4586, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69, 0x5F87, 0x5F06, 0xDF86, 0xF273,
+                     0xF262, 0x5637, 0xD636, 0x5636, 0xEB42, 0xDD5E, 0xF697, 0xCCB1, 0xFC18, 0x5DEF, 0x862B, 0x2A2D, 0xD4EE,
+                     0x791A, 0xA07A, 0xA07F, 0xA0FB, 0x207B, 0xFFFF):
+        payload = [build, *cal_id.to_bytes(2, "big")]
+        self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
+                         (hex(build), hex(cal_id)))
+        self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), self._slow(), [self._fast() for _ in range(3)])),
+                         (hex(build), hex(cal_id)))
+        self.assertFalse(self._gate_case(lambda p=payload: (self._arm(), self._slow(payload=p), self._fast())),
+                         (hex(build), hex(cal_id)))
 
   def test_gate_cal_id_only_on_ident(self):
     # bytes 5-6 are the CAL_ID on IDENT only: any value on another page is payload

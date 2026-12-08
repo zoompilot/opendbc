@@ -865,7 +865,7 @@ CM_ SG_ 1715 LAYOUT "telemetry layout, 4";
 CM_ SG_ 1715 COUNTER "same value as the 1714 of the same EPS tick";
 CM_ SG_ 1715 PAGE "0 IDENT, 1 LAW, 2 LOOP, 3 MOTOR, 4 TBAR, 5 SPEED";
 CM_ SG_ 1715 SLOT "torque slot written this tick, native EPS sign (opposite of 0x082), for logging only";
-CM_ SG_ 1715 BUILD "EPS angle firmware build, 0x0B = revision 2.5.4, 0x0A = revision 2.5.3, 0x09 = revision 2.5.2, 0x08 = revision 2.5.1, 0x07 = revision 2.5 (0x06 = revision 2.4, 0x05 = revision 2.3, 0x04 = revision 2.2, 0x03 = revision 2.1, 0x02 = revision 2)";
+CM_ SG_ 1715 BUILD "EPS angle firmware build, 0x0C = revision 2.6.1, 0x0B = revision 2.5.4, 0x0A = revision 2.5.3, 0x09 = revision 2.5.2, 0x08 = revision 2.5.1, 0x07 = revision 2.5 (0x06 = revision 2.4, 0x05 = revision 2.3, 0x04 = revision 2.2, 0x03 = revision 2.1, 0x02 = revision 2)";
 CM_ SG_ 1715 AUTH_CLIP "layout 4: the loop output saturated on the authority table A(v), which was below both d_max and the stock limit (layout 3 had SHAPER_CLAMP here)";
 CM_ SG_ 1715 CAL_ID "CRC-16/CCITT-FALSE of the EPS calibration block";
 CM_ SG_ 1715 DRIVER "driver torque, 0x240 counts, sign of 0x082";
