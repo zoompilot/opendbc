@@ -201,6 +201,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     new_actuators.torque = settled * fade / self.params.STEER_MAX
     new_actuators.torqueOutputCan = apply_torque
     if self.angle_sender is not None:
+      # the angle EPS closes its own loop: what it delivers (0x241), on the same scale, while it steers, so the
+      # torque bar's rail (EPS_CEILING_LOOKUP / STEER_MAX) shows the share of its ceiling in use
+      new_actuators.torque = CS.lkas_effective / self.params.STEER_MAX if self.angle_sender.drive else 0.
       # the angle on the wire, in THETA's frame (the plan's): the plan, limited, in DRIVE; openpilot's measured angle in
       # STANDBY (the wheel plus the offset estimate, while the frame itself carries 0x082)
       new_actuators.steeringAngleDeg = self.angle_sender.output_deg

@@ -20,16 +20,19 @@ tables, only the contract the controller and the panda depend on.
 import math
 from typing import cast
 
+import numpy as np
 import pytest
 
 from opendbc.car import DT_CTRL, structs
-from opendbc.car.mazda import angle
+from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.mazda import angle, eps_model
 from opendbc.car.mazda.angle import Reason
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.tests.conftest import car_control_sp, eps_fw
 from opendbc.car.mazda.tests.test_mazda_golden_tx import D, SimCar, stack_interface
 from opendbc.car.mazda.values import CAR, MazdaFlags
 from opendbc.safety.tests.libsafety import libsafety_py
+from opendbc.sunnypilot.car.lateral_tune import get_steer_rail_schedule
 
 ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
 
@@ -331,7 +334,7 @@ def run(phases, v=20., sim=None, controlsd=False, pause=None):
       assert len(lkas) == 1
       f = angle.decode_m1(lkas[0][0])
       records.append({"phase": name, "i": i, "mode": f["mode"], "target": f["target"], "ok": lkas[0][1], "frame": f, "dat": lkas[0][0],
-                      "torque_can": actuators.torqueOutputCan, "angle_out": actuators.steeringAngleDeg,
+                      "torque_can": actuators.torqueOutputCan, "angle_out": actuators.steeringAngleDeg, "torque": actuators.torque,
                       "fault_temp": cs.steerFaultTemporary, "fault_perm": cs.steerFaultPermanent, "wheel": cs.steeringAngleDeg,
                       "panda_lat": safety.get_controls_allowed(), "eps_runs": sim.runs, "eps_armed": sim.armed,
                       "sim_frame": sim.frame, "sas": cast(CarState, ci.CS).sas_deg,
@@ -594,6 +597,23 @@ class TestAngleStack:
       steps = [abs(recs[j + 1]["target"] - recs[j]["target"]) for j in range(i, i + 20) if recs[j + 1]["mode"] == angle.MODE_DRIVE]
       assert max(steps) <= round(angle.MAX_ANGLE_RATE_DEG_S * DT_CTRL * 10) + 1
     assert all(r["ok"] for r in recs if r["mode"] == angle.MODE_DRIVE)
+
+  @pytest.mark.parametrize("v", [8., 12., 25.])
+  @pytest.mark.parametrize("share", [0.5, -0.25])
+  def test_reported_torque_is_the_eps_output(self, v, share):
+    # actuatorsOutput.torque is 0x241 LKAS_EFFECTIVE on the torque path's scale while DRIVE: over the rail (the torque
+    # bar's scale) it is the share of the ceiling the EPS delivers, signed; zero while not steering
+    ceiling = eps_model.ceiling(v * CV.MS_TO_KPH)
+    effective = 4 * round(share * ceiling / 4)   # LKAS_EFFECTIVE's resolution
+
+    def eps(sim, i):
+      sim.eps_effective = effective
+    recs = run([("idle", 100, False, lambda i: 0., eps), ("engaged", 300, True, lambda i: 0., eps)], v=v)
+    rail = float(np.interp(v, *get_steer_rail_schedule(stack_interface(CAR.MAZDA_CX5_2022, car_fw=eps_fw(ANGLE_FW)).CP)))
+    drive = [r for r in recs if r["mode"] == angle.MODE_DRIVE]
+    assert len(drive) > 100
+    assert all(r["torque"] / rail == pytest.approx(effective / ceiling, abs=0.01) for r in drive)
+    assert all(r["torque"] == 0. for r in recs if r["mode"] == angle.MODE_STANDBY)
 
 
 def test_auth_clip_is_reported_not_acted_on():
