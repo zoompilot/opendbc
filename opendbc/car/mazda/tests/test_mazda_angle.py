@@ -58,7 +58,7 @@ def fast(counter, reason=Reason.NO_REQUEST, ref_latched=True, fault=False, theta
   return _fb_frame(angle.FB_FAST_ADDR, [theta >> 8, theta & 0xFF, 0, 0, 0, flags, (int(reason) << 4) | (counter & 0xF)])
 
 
-def slow(counter=0, page=Page.IDENT, build=angle.BUILD_ID, layout=angle.LAYOUT_VERSION, payload=None, tgt_clamp=False,
+def slow(counter=0, page=Page.IDENT, build=angle.BUILD_IDS[0], layout=angle.LAYOUT_VERSION, payload=None, tgt_clamp=False,
          auth_clip=False):
   """A layout 4 0x6B3. payload: bytes 4-6, default the IDENT page's BUILD and a CAL_ID (zeros on other pages)."""
   if payload is None:
@@ -175,7 +175,8 @@ SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 class TestTelemetry:
   def test_golden_is_layout_4(self):
     data, frames = _telemetry()
-    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_ID) == (4, 0x0A)
+    # the goldens are revision 2.5.3's (BUILD 0x0A), the first build on this side's list
+    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_IDS[0]) == (4, 0x0A)
     assert len(frames) > 1000
     assert len(data["streams"]) == len(data["sources_sha256"]) == 56   # 2.5.2: 13 cross_<rule> goldens; 2.5.3: 4 bounds_ goldens
 
@@ -321,7 +322,7 @@ class TestTelemetry:
         closing += is_closing
         if f["counter"] == angle.CTR_RESTART:
           restarts += 1
-          assert sl is not None and sl["page"] == Page.IDENT and sl["build"] == angle.BUILD_ID, (name, tick)
+          assert sl is not None and sl["page"] == Page.IDENT and sl["build"] in angle.BUILD_IDS, (name, tick)
         else:
           assert prev is not None, (name, tick)
           gap = tick - prev[0]
@@ -482,11 +483,11 @@ def _feed(fb, frames, sas=0., torque=0., with_sas=True, dt=0.01, speed=0., eps_s
 READY_CTRS = (1, 2) + (angle.REF_OFFSET_SAMPLES // 15 + 1) * (tuple(range(3, 16)) + (1, 2))  # enough quiet pairs, ending on 2
 
 
-def _ready_fb(reason=Reason.NO_REQUEST):
-  """A run from its start: IDENT and counter 0, then continuous frames with the wheel still and THETA = 0x082
-  until the reference check has its offset, ending on counter 2."""
+def _ready_fb(reason=Reason.NO_REQUEST, build=angle.BUILD_IDS[0]):
+  """A run from its start: IDENT (BUILD build) and counter 0, then continuous frames with the wheel still and THETA =
+  0x082 until the reference check has its offset, ending on counter 2."""
   fb = AngleFeedback()
-  _feed(fb, [(angle.FB_SLOW_ADDR, slow(0)), (angle.FB_FAST_ADDR, fast(0, reason))])
+  _feed(fb, [(angle.FB_SLOW_ADDR, slow(0, build=build)), (angle.FB_FAST_ADDR, fast(0, reason))])
   for c in READY_CTRS:
     _feed(fb, [(angle.FB_FAST_ADDR, fast(c, reason))])
   assert fb.ref.offset == 0. and fb.ready
@@ -1890,16 +1891,18 @@ class TestRevision24:
     # and cal_target_v3 in layout v6, which the spec still refuses for the car; 0x4586: a revision 2.3 build; 0xEB42:
     # FB0 with w_ref_max 1205 instead of 2410; 0xDD5E: FB0 as a calibration v7 block (the 2.6 trial)
     fb = _ready_fb()
-    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[angle.BUILD_ID, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[angle.BUILD_IDS[0], *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
     assert not fb.ready and not fb.eps_ready and fb.permanent_fault and fb.cause == angle.Cause.CAL_UNKNOWN
     # sticky: a listed CAL_ID afterwards does not clear it
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(4)), (angle.FB_FAST_ADDR, fast(4))])
     assert not fb.ready and fb.permanent_fault
 
+  @pytest.mark.parametrize("build", angle.BUILD_IDS)
   @pytest.mark.parametrize("cal_id", list(angle.CAL_IDS))
-  def test_listed_cal_is_accepted(self, cal_id):
-    fb = _ready_fb()
-    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[angle.BUILD_ID, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
+  def test_listed_cal_is_accepted(self, cal_id, build):
+    # every listed calibration on every listed build (FB0 is the same block on 0x0A and 0x0B)
+    fb = _ready_fb(build=build)
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
     assert fb.ready and not fb.permanent_fault and fb.cal_id == cal_id
 
   def test_spec_streams_by_their_own_cal_id(self):
@@ -2109,8 +2112,8 @@ class TestTrackingMonitor:
 class TestBuildCause:
   """Rev 2.4 item 7e: an older and a newer EPS build name different causes (which side needs updating)."""
 
-  @pytest.mark.parametrize("build,cause", [(angle.BUILD_ID - 1, angle.Cause.BUILD_OLD), (0x01, angle.Cause.BUILD_OLD),
-                                           (angle.BUILD_ID + 1, angle.Cause.BUILD_NEW), (0xFF, angle.Cause.BUILD_NEW)])
+  @pytest.mark.parametrize("build,cause", [(angle.BUILD_IDS[0] - 1, angle.Cause.BUILD_OLD), (0x01, angle.Cause.BUILD_OLD),
+                                           (angle.BUILD_IDS[-1] + 1, angle.Cause.BUILD_NEW), (0xFF, angle.Cause.BUILD_NEW)])
   def test_build_cause(self, build, cause):
     fb = AngleFeedback()
     fb.add_frame(angle.FB_SLOW_ADDR, slow(0, build=build))
@@ -2122,8 +2125,30 @@ class TestBuildCause:
   def test_no_ident_and_bad_layout_stay_build(self):
     assert AngleFeedback().cause == angle.Cause.BUILD
     fb = AngleFeedback()
-    fb.add_frame(angle.FB_SLOW_ADDR, slow(0, layout=angle.LAYOUT_VERSION + 1, build=angle.BUILD_ID + 1))
+    fb.add_frame(angle.FB_SLOW_ADDR, slow(0, layout=angle.LAYOUT_VERSION + 1, build=angle.BUILD_IDS[-1] + 1))
     assert fb.cause == angle.Cause.BUILD
+
+  def test_build_list(self):
+    # 0x0A revision 2.5.3 and 0x0B revision 2.5.4 (same wire, layout and calibration; a busy 0x6B2 hands its counter
+    # back), oldest first and without gaps, so BUILD_OLD / BUILD_NEW say which side is behind
+    assert angle.BUILD_IDS == (0x0A, 0x0B)
+    assert list(angle.BUILD_IDS) == list(range(angle.BUILD_IDS[0], angle.BUILD_IDS[-1] + 1))
+
+  def test_builds_match_the_panda(self):
+    # mazda.h MAZDA_ANGLE_BUILDS is the same list, in the same order
+    import re
+    with open(os.path.join(os.path.dirname(angle.__file__), "../../safety/modes/mazda.h")) as f:
+      src = f.read()
+    body = re.search(r"MAZDA_ANGLE_BUILDS\[\] = \{(.*?)\};", src, re.S).group(1)
+    assert [int(x, 16) for x in re.findall(r"0x([0-9A-F]{2})U", body)] == list(angle.BUILD_IDS)
+
+  @pytest.mark.parametrize("build", angle.BUILD_IDS)
+  def test_listed_build_is_accepted(self, build):
+    # a run whose every IDENT page shows this build is ready, with no build cause
+    fb = _ready_fb(build=build)
+    assert not fb.build_bad and fb.build_ok and fb.bad_build is None and fb.cause == angle.Cause.NONE
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, build=build)), (angle.FB_FAST_ADDR, fast(3))])
+    assert fb.ready and not fb.permanent_fault and fb.slow["build"] == build
 
 
 class TestEngageFade:

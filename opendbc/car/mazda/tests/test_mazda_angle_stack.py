@@ -91,6 +91,7 @@ class AngleEpsCar(SimCar):
     self.held_kph = None            # the EPS's speed from the last 0x202, while it is lost
     self.lost_frames = 0
     self.cal_id = 0x5F86            # the IDENT page's CAL_ID: cal_fd_r5, on the allow-list
+    self.build = angle.BUILD_IDS[0]  # the IDENT page's BUILD
     # the stock LKAS gate around the angle loop (the EPS's state 6): left below 0.5 km/h of its 0x202 speed, entered again
     # after 750 ticks (3.0 s) in a row at 1.0 km/h or more [read in the KSD5 listing, 0x4AD14 / 0x4AC54, by the eps_angle
     # authors]. On the exit stock fades its own term out (fade state 3, about 4 s to zero at a stop [executed,
@@ -156,7 +157,7 @@ class AngleEpsCar(SimCar):
     fast = b + bytes([angle.fb_checksum(angle.FB_FAST_ADDR, b)])
     msgs.append((angle.FB_FAST_ADDR, fast, 0))
     if page == angle.Page.IDENT:
-      payload = [angle.BUILD_ID, *self.cal_id.to_bytes(2, "big")]
+      payload = [self.build, *self.cal_id.to_bytes(2, "big")]
     elif page == angle.Page.TBAR:
       payload = [0, 0, self.seeds & 0xFF]
     elif page == angle.Page.SPEED:

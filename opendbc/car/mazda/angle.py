@@ -19,7 +19,7 @@ The contract with the EPS:
   frame of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again
   (the second 0 of a run is the same restart).
 - STANDBY (mode 1), target = the wheel angle (0x082), until a fresh 0x6B2 shows ARMED, REF_LATCHED and no FAULT,
-  and a 0x6B3 IDENT page shows BUILD 0x0A and a CAL_ID on this side's list (every 0x6B3: LAYOUT 4).
+  and a 0x6B3 IDENT page shows a BUILD and a CAL_ID on this side's lists (every 0x6B3: LAYOUT 4).
   STANDBY_HOLD_FRAMES of that, answered with NO_REQUEST, are kept as an extra on top of ARMED.
 - openpilot's own check of the EPS's latched reference (RefCheck): THETA (0x6B2) against 0x082. No DRIVE
   until a still-wheel estimate of the latched offset exists and is small, and none while |THETA - 0x082 -
@@ -58,11 +58,17 @@ DEG_TO_CAN = 10
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-BUILD_ID = 0x0A           # the only EPS build this code speaks to (revision 2.5.3), 0x6B3 page IDENT
+# The EPS builds this code speaks to, 0x6B3 page IDENT, oldest first and without gaps (mazda.h MAZDA_ANGLE_BUILDS, the
+# same list, checked by test): 0x0A revision 2.5.3 and 0x0B revision 2.5.4. 2.5.4 changed one thing, a busy 0x6B2 hands
+# its counter back (spec25 ERRATA J1): no wire, layout, calibration format or CAL_ID change. Its counters are only ever
+# more continuous than 0x0A's, which this side already reads (one missed frame keeps a sequence), and freshness stays
+# judged by arrival age, so both builds run under the same rules. Any other build is refused for good (Cause.BUILD_OLD
+# below the first, BUILD_NEW above the last). A new build is a new entry here and there, in the same change.
+BUILD_IDS = (0x0A, 0x0B)
 LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
 # The calibrations DRIVE is allowed with, by CAL_ID (0x6B3 page IDENT: the CRC-16/CCITT-FALSE of the calibration block,
-# spec consts.cal_id_of). Two images with the same BUILD_ID and CAL_ID have the same code and calibration (protocol_m1.md
+# spec consts.cal_id_of). Two images with the same BUILD and CAL_ID have the same code and calibration (protocol_m1.md
 # section 5), so this list is what pins the tune openpilot steers with (review F12). An EPS reporting any other CAL_ID
 # never gets DRIVE (steerFaultPermanent, Cause.CAL_UNKNOWN), and neither does the panda (mazda.h MAZDA_ANGLE_CAL_IDS,
 # the same list, checked by test). A new calibration is a new entry here and there, in the same change.
@@ -82,7 +88,7 @@ CAL_IDS = {
 
 class Page(IntEnum):
   """0x6B3 byte 1 [7:5]: which payload bytes 4-6 carry. A run starts with IDENT."""
-  IDENT = 0               # BUILD_ID, CAL_ID
+  IDENT = 0               # BUILD, CAL_ID
   LAW = 1                 # AUTH, LAW_LATCHED / LAW_GL, DRIVER
   LOOP = 2                # I_TERM, D_PRE
   MOTOR = 3               # MOTOR (0xFFF850DE), SHAPER_CLAMP (layout 4)
@@ -140,8 +146,8 @@ class Cause(IntEnum):
   STATE_FAULT = 14        # reason 13: the EPS found its own state corrupt and re-initialises (logged; STANDBY re-arms)
   CAL_UNKNOWN = 15        # an IDENT page with a CAL_ID not in CAL_IDS: never DRIVE (permanent)
   TRACKING = 16           # this side's tracking monitor tripped: STANDBY, no DRIVE for TRACK_BLOCK_S (temporary)
-  BUILD_OLD = 17          # an IDENT page with a BUILD older than BUILD_ID: the EPS needs this side's firmware
-  BUILD_NEW = 18          # an IDENT page with a BUILD newer than BUILD_ID: this side needs the EPS's software
+  BUILD_OLD = 17          # an IDENT page with a BUILD older than BUILD_IDS: the EPS needs this side's firmware
+  BUILD_NEW = 18          # an IDENT page with a BUILD newer than BUILD_IDS: this side needs the EPS's software
   CAL_INVALID = 19        # any reason-10 frame (R3): the EPS refuses its own calibration block, never clears (permanent)
   PROTOCOL = 20           # a reason-12 0x6B2 with a counter other than 0 or ARMED 1: not revision 2.5's EPS (permanent)
 
@@ -412,11 +418,11 @@ def decode_slow(dat: bytes | bytearray) -> dict:
 
 def slow_frame_ok(slow: dict) -> bool:
   """A 0x6B3 this code speaks (mazda.h mazda_angle_rx_unchecked): LAYOUT 4 on every frame, a page layout 4
-  has, BUILD_ID on IDENT pages, and a run (counter 0) that starts on IDENT. Anything else is sticky."""
+  has, a BUILD in BUILD_IDS on IDENT pages, and a run (counter 0) that starts on IDENT. Anything else is sticky."""
   if slow["layout"] != LAYOUT_VERSION or slow["page"] > max(Page):
     return False
   if slow["page"] == Page.IDENT:
-    return slow["build"] == BUILD_ID
+    return slow["build"] in BUILD_IDS
   return slow["counter"] != CTR_RESTART
 
 
@@ -565,7 +571,7 @@ class AngleFeedback:
     self.seen = False                 # any good 0x6B2 this ignition
     self.restarts = 0                 # runs started (counter 0), for logs and the sender's quick resume
     self.ref_losses = 0               # 0x6B2 frames with REF_LATCHED 0: the reference the EPS steers in was dropped
-    self.build_ok = False             # an IDENT page with BUILD_ID
+    self.build_ok = False             # an IDENT page with a BUILD in BUILD_IDS
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
     self.bad_build: int | None = None # the BUILD of the first IDENT page with another BUILD (same LAYOUT)
     self.cal_bad = False              # an IDENT page with a CAL_ID not in CAL_IDS: sticky
@@ -823,7 +829,7 @@ class AngleFeedback:
     """The first reason, in this order, that DRIVE is not available on the feedback's side; NONE if it is."""
     if self.bad_build is not None:
       # the EPS's software and this side's are from different revisions: which one to update
-      return Cause.BUILD_OLD if self.bad_build < BUILD_ID else Cause.BUILD_NEW
+      return Cause.BUILD_OLD if self.bad_build < BUILD_IDS[0] else Cause.BUILD_NEW
     if self.protocol_bad:
       return Cause.PROTOCOL
     if self.build_bad or not self.build_ok:

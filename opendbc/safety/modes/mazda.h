@@ -61,8 +61,8 @@
 // forwarded, openpilot's STANDBY at the wheel (the inactive frame other brands may always send) still reaches the
 // EPS: it steers nothing and ends the angle loop at once. DRIVE stays refused, and 0x440 stays the camera's.
 #define MAZDA_ANGLE_RELEASE_MAX 100000U  // us
-// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (spec revision 2.5.3)
-#define MAZDA_ANGLE_BUILD        0x0AU
+// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (spec revisions 2.5.3 and 2.5.4,
+// mazda_angle_build_known)
 #define MAZDA_ANGLE_LAYOUT       0x4U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
 #define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 4
@@ -157,6 +157,21 @@ static bool mazda_angle_fb_checksum_valid(const CANPacket_t *msg) {
 
 static bool mazda_openpilot_controlling(void);
 
+// The EPS builds DRIVE is allowed with (car/mazda/angle.py BUILD_IDS, the same list, checked by test): 0x0A is revision
+// 2.5.3 and 0x0B revision 2.5.4, whose one change is that a busy 0x6B2 hands its counter back (no wire, layout or
+// calibration change), so both run under the rules below
+static bool mazda_angle_build_known(uint8_t build) {
+  static const uint8_t MAZDA_ANGLE_BUILDS[] = {
+    0x0AU,  // revision 2.5.3
+    0x0BU,  // revision 2.5.4
+  };
+  bool known = false;
+  for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_BUILDS) / sizeof(MAZDA_ANGLE_BUILDS[0])); i++) {
+    known = known || (MAZDA_ANGLE_BUILDS[i] == build);
+  }
+  return known;
+}
+
 // The calibrations DRIVE is allowed with (car/mazda/angle.py CAL_IDS, the same list, checked by test): the IDENT page's
 // CAL_ID is the calibration block's CRC, so any other block (another tune, a test calibration) is refused like a wrong build
 static bool mazda_angle_cal_known(uint16_t cal_id) {
@@ -241,7 +256,7 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);
       if (ident) {
         const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 5, 2);
-        status_ok = status_ok && (msg->data[4] == MAZDA_ANGLE_BUILD) && mazda_angle_cal_known(cal_id);
+        status_ok = status_ok && mazda_angle_build_known(msg->data[4]) && mazda_angle_cal_known(cal_id);
       } else {
         status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);
       }
