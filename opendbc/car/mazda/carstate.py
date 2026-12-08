@@ -447,7 +447,11 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
                                    self.angle_inhibit_frames < ANGLE_STOCK_GATE_FRAMES)
       owned = self.angle_own_age < ANGLE_OWN_FRAME_FRAMES
       stock_gate_open = not stock_inhibit and self.angle_unpressed_frames >= ANGLE_STOCK_OVERRIDE_FRAMES
-      counting = owned and stock_gate_open and not self.angle_fb.ready
+      # The car's own lane keep switched off, or re-arming after it came back, is the driver's setting, not a fault: the
+      # EPS stays in stock standby by design and stockLkasOff / the re-arm says so. Not counted, as the torque path never
+      # raises its refusal for it (update_lkas_state); the re-arm only for the torque path's LKAS_REARM_FAULT_T.
+      lkas_setting_off = ret.invalidLkasSetting or (self.lkas_arming and self.lkas_arming_frames < LKAS_REARM_FAULT_FRAMES)
+      counting = owned and stock_gate_open and not self.angle_fb.ready and not lkas_setting_off
       self.angle_unavailable_frames = min(self.angle_unavailable_frames + 1, 10000) if counting else 0
       # (the reference check's estimate and the measured angle's slew take about 1.5 s after each new run: the alert
       # waits longer while that is all that is missing)

@@ -869,7 +869,7 @@ class TestStopAndGo:
     # with nothing on the bus to explain it is the fault 3.5 s from its onset + the 1 s alert (test_road_speed_stock_exit);
     # a block with TRACK_STATE clear (states 4, 5, 7: the EPS engaged but refusing, or faulted) is no stock gate, so an
     # EPS silent through it raises the fault after the 1 s alert alone. With the car's own lane keep off the block is the
-    # EPS's by design, as on the torque path: back to the standby rule
+    # EPS's by design, as on the torque path: no fault at all, through the setting's return and the re-arm
     sim = seeded(125)
 
     def exit_(s, i):
@@ -878,10 +878,13 @@ class TestStopAndGo:
       s.state["lane_keep"] = lane_keep or i >= 800
     recs = run([("engage", 400, True, lambda i: 2., None), ("exit", 1600, True, lambda i: 2., exit_)], sim=sim, controlsd=True)
     ex = phase(recs, "exit")
-    first = next(r["i"] for r in ex if r["fault_temp"])
-    lo, hi = (99, 112) if track_clear and lane_keep else (350 + 99, 350 + 112)
-    assert lo <= first <= hi, first
     assert ex[-1]["mode"] == angle.MODE_DRIVE and not ex[-1]["fault_temp"]
+    if not lane_keep:
+      assert not any(r["fault_temp"] for r in ex)
+      return
+    first = next(r["i"] for r in ex if r["fault_temp"])
+    lo, hi = (99, 112) if track_clear else (350 + 99, 350 + 112)
+    assert lo <= first <= hi, first
 
   @pytest.mark.parametrize("seed_n,lo,hi", [(750, 3.0, 4.0), (125, 0.5, 1.5), (25, 0.1, 1.0)])
   def test_stop_and_go(self, seed_n, lo, hi):
@@ -971,6 +974,44 @@ class TestStopAndGo:
     assert any(r["v_ego"] >= 12. * 0.44704 and not r["eps_drive"] for r in pull)
     assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
     assert any(r["mode"] == angle.MODE_DRIVE for r in pull[800:])
+
+
+class TestLkaSetting:
+  """The car's own lane keep (CAM_SETTINGS) switched off while angle steering at road speed: the EPS goes to stock standby
+  by design and stockLkasOff is the message. As on the torque path (update_lkas_state), no steerFaultTemporary for it."""
+
+  @staticmethod
+  def _off(back_at=None):
+    def setup(s, i):
+      off = back_at is None or i < back_at
+      s.state["lane_keep"] = not off   # CAM_SETTINGS intervention bits clear: invalidLkasSetting
+      s.stock_exit = off               # the EPS leaves state 6 (standby, TRACK_STATE): no telemetry
+    return setup
+
+  def test_lka_off_is_no_fault(self):
+    recs = run([("engage", 400, True, lambda i: 2., None), ("lka_off", 800, True, lambda i: 2., self._off())], v=20.)
+    off = phase(recs, "lka_off")
+    assert all(r["mode"] == angle.MODE_STANDBY for r in off[10:])
+    assert not any(r["fault_temp"] for r in off)
+
+  def test_lka_back_on_rearms_without_fault(self):
+    # the setting returns after 8 s: the EPS's 3 s re-arm (stock's debounce), a new run, DRIVE again, no fault throughout
+    sim = AngleEpsCar()
+    recs = run([("engage", 400, True, lambda i: 2., None), ("lka", 2000, True, lambda i: 2., self._off(back_at=800))],
+               v=20., sim=sim, controlsd=True)
+    lka = phase(recs, "lka")
+    assert not any(r["fault_temp"] or r["fault_perm"] for r in lka)
+    assert lka[-1]["mode"] == angle.MODE_DRIVE and sim.runs == 2 and sim.drive_unarmed == 0
+
+  def test_no_telemetry_with_lka_on_still_faults(self):
+    # the same stock exit and silence with the setting on: the fault 3.5 s from its onset + the 1 s alert, as before
+    def setup(s, i):
+      s.stock_exit = True
+    recs = run([("engage", 400, True, lambda i: 2., None), ("exit", 800, True, lambda i: 2., setup)], v=20.)
+    ex = phase(recs, "exit")
+    first = next(r["i"] for r in ex if r["fault_temp"])
+    assert 350 + 99 <= first <= 350 + 112
+    assert ex[first]["fault_cause"] == angle.Cause.NO_TELEMETRY and not ex[first]["self_clearing"]
 
 
 class TestSteeringPressed:
