@@ -213,6 +213,16 @@ typedef struct {
   const CanMsgCheck msg[MAX_ADDR_CHECK_MSGS];  // check either messages (e.g. honda steer)
 } RxCheck;
 
+// A stock frame the panda replaces by beating its sender to the next counter value. A safety mode
+// offers one through its race_slot hook, and its race_build hook turns the sender's frame and openpilot's last approved frame into the one
+// sent delay_us after the sender's, while openpilot's is younger than max_age_us.
+typedef struct {
+  uint32_t addr;
+  uint8_t bus;
+  uint32_t delay_us;
+  uint32_t max_age_us;
+} RaceSlot;
+
 typedef struct {
   const RxCheck *rx_checks;
   int rx_checks_len;
@@ -230,6 +240,10 @@ typedef safety_config (*safety_hook_init)(uint16_t param);
 typedef void (*rx_hook)(const CANPacket_t *msg);
 typedef bool (*tx_hook)(const CANPacket_t *msg);  // returns true if the message is allowed
 typedef bool (*fwd_hook)(int bus_num, int addr);      // returns true if the message should be blocked from forwarding
+// the mode's race slot under its current param, or NULL
+typedef const RaceSlot *(*race_slot_hook)(void);
+// builds the race frame from the stock sender's frame and openpilot's approved one; true to send it
+typedef bool (*race_build_hook)(const CANPacket_t *stock, const CANPacket_t *op, CANPacket_t *out);
 
 typedef struct {
   safety_hook_init init;
@@ -240,10 +254,14 @@ typedef struct {
   compute_checksum_t compute_checksum;
   get_counter_t get_counter;
   get_quality_flag_valid_t get_quality_flag_valid;
+  race_slot_hook race_slot;
+  race_build_hook race_build;
 } safety_hooks;
 
 bool safety_rx_hook(const CANPacket_t *msg);
 bool safety_tx_hook(CANPacket_t *msg);
+const RaceSlot *safety_race_slot(void);
+bool safety_race_build(const CANPacket_t *stock, const CANPacket_t *op, CANPacket_t *out);
 bool get_longitudinal_allowed(void);
 
 // provided by the platform (firmware timer driver, or the test harness)
@@ -365,9 +383,7 @@ typedef struct {
   uint32_t heartbeat_engaged_mads_mismatches;  // count of mismatches between heartbeat_engaged_mads and controls_allowed_lateral
 
   // zoompilot
-  bool mazda_acc_armed;               // live cruise arming from PEDALS, both longitudinal modes (carstate mrcc_armed_raw)
-  uint32_t mazda_engage_btn_frames;   // CRZ_BTNS frames since the last SET/RES press
-  uint32_t mazda_main_off_samples;    // PEDALS samples with both cruise bits low
+  bool mazda_acc_armed;               // live cruise arming from PEDALS (carstate mrcc_armed_raw)
 } SafetyState;
 
 typedef struct {
@@ -437,7 +453,7 @@ typedef struct {
   uint8_t tesla_mads_screen_button_fingers;  // touch points for a MADS button press, 0 = disabled
 
   // zoompilot
-  bool mazda_longitudinal;
+  bool mazda_radar_race;
   bool mazda_tja_button;  // declared by the driver: the TJA button owns lateral and MRCC no longer drives the main edge
   bool mazda_eps_hw;
 } SafetySetup;

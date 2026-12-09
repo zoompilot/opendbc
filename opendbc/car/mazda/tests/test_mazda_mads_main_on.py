@@ -142,11 +142,11 @@ def test_requires_real_standby(alpha_long, available, cruise):
   assert lkas_events(rig.step(raw=ON, available=available, cruise=cruise)) == []
 
 
-def test_raw_cruise_engagement_blocks_during_alpha_radar_guard():
+def test_raw_cruise_engagement_blocks_under_the_radar_race():
+  # stock MRCC owns engagement under the race too: an engaged cruise is never a standby press
   rig = StandbyRig(alpha_long=True)
   cs = rig.settle(cruise=True)
-  assert not cs.cruiseState.enabled  # The radar guard masks the public engaged state.
-  assert rig.ci.CS.cruise_enabled
+  assert cs.cruiseState.enabled
   assert lkas_events(rig.step(raw=ON, cruise=True)) == []
 
 

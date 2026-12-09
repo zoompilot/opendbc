@@ -80,9 +80,11 @@ class TestMazdaEps:
     assert CP.minSteerSpeed == (0 if steer_to_zero else pytest.approx(MIN_STEER_SPEED_STOCK_EPS, abs=5e-8))
     assert CP.alphaLongitudinalAvailable == alpha_offered
     assert CP.openpilotLongitudinalControl == (alpha_long and alpha_offered)
-    assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.LONG.value) == CP.openpilotLongitudinalControl
-    # stock long reads the radar's tracks wherever the platform has them
-    assert CP.radarUnavailable == (Bus.radar not in DBC[candidate] or CP.openpilotLongitudinalControl)
+    assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE.value) == CP.openpilotLongitudinalControl
+    # the radar race keeps the radar alive, so both modes read its tracks wherever the platform has them
+    assert CP.radarUnavailable == (Bus.radar not in DBC[candidate])
+    # stock MRCC owns engagement in both modes
+    assert CP.pcmCruise
 
   @pytest.mark.parametrize("candidate", list(CAR))
   @pytest.mark.parametrize("swapped", [False, True], ids=["stock", "swapped_eps"])
@@ -96,7 +98,7 @@ class TestMazdaEps:
     assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.EPS_HW.value
     expected = (candidate in STEER_TO_ZERO_PLATFORMS or swapped) and Bus.radar in DBC[candidate]
     assert CP.alphaLongitudinalAvailable == expected
-    assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.LONG.value) == expected
+    assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE.value) == expected
 
   def test_swapped_eps_keeps_the_real_vehicle_specs(self):
     # EPS detection must not replace the chassis-specific physical parameters. steerRatio
@@ -129,7 +131,7 @@ class TestForeignRadar:
   A carried-forward platform bundle can claim a radar bus the physical car cannot fill;
   parsing that bus would starve radarTracks behind a parser that never goes valid. The
   G46L gets the vision-only path, and alpha-long keys on the radar's dialect, not its
-  tracks (mazdacan.py replays the G46L's own). Every other radar keeps the platform's
+  tracks (the race copies its CRZ_INFO like any other). Every other radar keeps the platform's
   word, so an unlisted newer revision of a working radar loses nothing.
   """
 
@@ -144,14 +146,14 @@ class TestForeignRadar:
 
   def test_g46l_unlocks_alpha_long_on_a_platform_without_a_radar_bus(self):
     # the same car on its own platform: no radar bus claimed, but the G46L is reachable
-    # and its dialect can be replayed, so the port is offered with the swapped EPS
+    # and its CRZ_INFO can be raced, so the port is offered with the swapped EPS
     fw = eps_fw(SWAPPED_EPS_FW) + [radar_fw(G46L_FW)]
     CP = car_params(CAR.MAZDA_CX5_KE, car_fw=fw, alpha_long=True)
     assert CP.radarUnavailable
     assert not CP.dashcamOnly
     assert CP.alphaLongitudinalAvailable
     assert CP.openpilotLongitudinalControl
-    assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.LONG.value)
+    assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE.value)
 
     # a stock EPS keeps the offer off even with the G46L present
     stock = car_params(CAR.MAZDA_CX5_KE, car_fw=[radar_fw(G46L_FW)], alpha_long=True)

@@ -16,7 +16,7 @@ import pytest
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.mazda.carcontroller import CarController
-from opendbc.car.mazda.carstate import CarState, CAM_LANEINFO_FRESH_FRAMES, FSC_SETTLE_FRAMES, STOCK_RADAR_ALIVE_FRAMES, STOCK_RADAR_GUARD_FRAMES
+from opendbc.car.mazda.carstate import CarState, CAM_LANEINFO_FRESH_FRAMES
 from opendbc.car.mazda.interface import CarInterface
 from opendbc.car.mazda.values import CAR, CarControllerParams
 
@@ -34,8 +34,6 @@ CRZ_INFO = 0x21b
 CRZ_CTRL = 0x21c
 CAM_LKAS = 0x243
 CAM_LANEINFO = 0x440
-RADAR_STATIC = 0x499
-RADAR_UDS = 0x764
 
 MSG_NAMES = {
   CRZ_BTNS: "CRZ_BTNS",
@@ -45,11 +43,6 @@ MSG_NAMES = {
   CAM_LANEINFO: "CAM_LANEINFO",
   0x21f: "CRZ_EVENTS",
 }
-
-SESSION_PROG_DAT = bytes([0x02, 0x10, 0x02, 0, 0, 0, 0, 0])
-SESSION_DFLT_DAT = bytes([0x02, 0x10, 0x01, 0, 0, 0, 0, 0])
-TESTER_PRESENT_DAT = bytes([0x02, 0x3e, 0x80, 0, 0, 0, 0, 0])
-
 
 # CarParams and port objects
 
@@ -156,11 +149,10 @@ def car_control_sp(handback=False, lead_d_rel=12.0, lead_v_rel=0.0, send_button=
 
 # CarState seeded without a bus
 
-def set_car_state(cs: CarState, out=None, *, body_hold=False, friction_braking=False, stock_radar_alive=False, stock_radar_gone=None,
-                  fsc_settled=True, radar_was_silenced=False, radar_session_refused=False,
-                  radar_bus_healthy=True,
+def set_car_state(cs: CarState, out=None, *, friction_braking=False,
+                  radar_acc_active=True, radar_accel=0., radar_hold=False,
                   lkas_blocked=False, lkas_effective=0, steer_startup_hold=False, lkas_allowed_speed=True, hud_fitted=True, lkas_rejected=0,
-                  crz_btns_counter=0, hbc_request=False,
+                  crz_btns_counter=0,
                   cancel_button=0, accel_button=0, decel_button=0,
                   tja_button=0, mrcc_button=0,
                   mrcc_armed_raw=False, cruise_available=None, cruise_enabled=None,
@@ -169,31 +161,19 @@ def set_car_state(cs: CarState, out=None, *, body_hold=False, friction_braking=F
   """Put the controller-facing state of a real CarState where a test wants it.
 
   Every keyword is reset to its default on each call, so a test that drives frame by frame
-  gets the same semantics as a fresh state each frame. The stock-radar and FSC properties are
-  derived from their frame counters, so those are what get seeded: a silent radar reads as
-  gone (guard-long silence) unless a test is about the gap between the two windows.
+  gets the same semantics as a fresh state each frame. The radar fields are the live radar's
+  CRZ_INFO under the radar race: controlling, at 0 m/s2, not holding by default.
   The filtered cruise fields mirror cruiseState unless a test overrides them explicitly,
   which is how a brake-dropout (raw low, filtered held) is staged.
   """
   cs.out = out if out is not None else car_state(**out_kwargs)
   cs.eps_speed = cs.out.vEgoRaw
-  cs.body_hold = body_hold
   cs.friction_braking = friction_braking
   cs.cruise_enabled = cs.out.cruiseState.enabled if cruise_enabled is None else cruise_enabled
   cs.cruise_available = cs.out.cruiseState.available if cruise_available is None else cruise_available
-  cs.stock_radar_seen = True
-  cs.radar_bus_healthy = radar_bus_healthy
-  if stock_radar_gone is None:
-    stock_radar_gone = not stock_radar_alive
-  if stock_radar_alive:
-    cs.stock_radar_silent_frames = 0
-  elif stock_radar_gone:
-    cs.stock_radar_silent_frames = STOCK_RADAR_GUARD_FRAMES
-  else:
-    cs.stock_radar_silent_frames = STOCK_RADAR_ALIVE_FRAMES
-  cs.fsc_settled_frames = FSC_SETTLE_FRAMES if fsc_settled else 0
-  cs.radar_was_silenced = radar_was_silenced
-  cs.radar_session_refused = radar_session_refused
+  cs.radar_acc_active = radar_acc_active
+  cs.radar_accel = radar_accel
+  cs.radar_hold = radar_hold
   cs.lkas_blocked = lkas_blocked
   cs.lkas_effective = lkas_effective
   cs.steer_startup_hold = steer_startup_hold
@@ -201,7 +181,6 @@ def set_car_state(cs: CarState, out=None, *, body_hold=False, friction_braking=F
   cs.hud_fitted = hud_fitted
   cs.lkas_rejected = lkas_rejected
   cs.crz_btns_counter = crz_btns_counter
-  cs.hbc_request = hbc_request
   cs.cancel_button = cancel_button
   cs.accel_button = accel_button
   cs.decel_button = decel_button
@@ -254,7 +233,7 @@ def step_long(cc: CarController, cs: CarState, **kwargs):
   """One update_longitudinal() frame, advancing the controller's frame counter."""
   cc_kw, cc_sp_kw, cs_kw = split_inputs(kwargs)
   set_car_state(cs, **cs_kw)
-  sends = cc.update_longitudinal(car_control(**cc_kw), car_control_sp(**cc_sp_kw), cs)
+  sends = cc.update_longitudinal(car_control(**cc_kw), cs)
   cc.frame += 1
   return sends
 
@@ -291,27 +270,10 @@ def hands_code(dat) -> tuple[int, int, int]:
   return int(v["HANDS_WARN_3_BITS"]), int(v["HANDS_ON_STEER_WARN"]), int(v["HANDS_ON_STEER_WARN_2"])
 
 
-def crz_info(dat) -> tuple[int, bool, bool]:
-  """(ACCEL_CMD raw, STOPPING, RESUME_UNLATCHING) from a CRZ_INFO frame."""
-  v = parse_frame(CRZ_INFO, dat)
-  return round(v["ACCEL_CMD"] * 1024), bool(v["STOPPING"]), bool(v["RESUME_UNLATCHING"])
-
-
 def accel_cmd_raw(sends, bus=0) -> int | None:
+  """ACCEL_CMD of the race request on the bus, in raw 1/1024 m/s2 counts."""
   dat = frame(sends, CRZ_INFO, bus)
-  return None if dat is None else crz_info(dat)[0]
-
-
-def crz_ctrl_lead(dat) -> tuple[int, int]:
-  """(RADAR_HAS_LEAD, RADAR_LEAD_RELATIVE_DISTANCE) from a CRZ_CTRL frame."""
-  v = parse_frame(CRZ_CTRL, dat)
-  return int(v["RADAR_HAS_LEAD"]), int(v["RADAR_LEAD_RELATIVE_DISTANCE"])
-
-
-def crz_ctrl_hands_off(dat) -> tuple[int, int]:
-  """(HANDS_OFF_STEERING, HANDS_ON_STEER_WARN) from a CRZ_CTRL frame."""
-  v = parse_frame(CRZ_CTRL, dat)
-  return int(v["HANDS_OFF_STEERING"]), int(v["HANDS_ON_STEER_WARN"])
+  return None if dat is None else round(parse_frame(CRZ_INFO, dat)["ACCEL_CMD"] * 1024)
 
 
 # fixtures

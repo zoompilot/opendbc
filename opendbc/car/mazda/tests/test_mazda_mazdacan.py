@@ -4,8 +4,8 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-The message builders in mazdacan. The synthetic CRZ_INFO / CRZ_CTRL / radar frames must
-reproduce stock captures byte for byte; the hex values below come from real radar traffic.
+The message builders in mazdacan, and the CRZ_INFO checksum the packer, the parser and the panda's
+race share. The stock hex values below come from real radar traffic.
 """
 import pytest
 
@@ -57,119 +57,54 @@ def test_buttons_never_carry_the_tja_bit(packer):
     assert bus == 0 and not dat[1] & 0x08
 
 
-@pytest.mark.parametrize("counter", range(16))
-def test_crz_info_standby_matches_stock(packer, counter):
-  checksum = (0x5d - counter) & 0xff
-  expected = f"01ffe3ffc000{counter:02x}{checksum:02x}"
-  dat = mazdacan.create_acc_command(packer, 0, counter, 0.0, long_active=False, acc_available=False)[1]
-  assert dat.hex() == expected
+# stock radar CRZ_INFO captures: standby, and armed idle with and without the brake
+STOCK_CRZ_INFO = ([f"01ffe3ffc000{c:02x}{(0x5d - c) & 0xff:02x}" for c in range(16)] +
+                  [f"01ffe3ffc480{c:02x}{(0xd9 - c) & 0xff:02x}" for c in range(16)] +
+                  [f"01ffe3ffc080{c:02x}{(0xdd - c) & 0xff:02x}" for c in range(16)] +
+                  ["01ffe18006841503", "01ffe1ffe68040b9", "01ffe20006804b8c"])
 
 
-@pytest.mark.parametrize("brake_pressed, byte4, base", [(False, 0xc4, 0xd9), (True, 0xc0, 0xdd)])
-@pytest.mark.parametrize("counter", range(16))
-def test_crz_info_armed_idle_matches_stock(packer, brake_pressed, byte4, base, counter):
-  # Armed idle uses stock's raw 8190 sentinel and gates ACC_SET_ALLOWED with the brake.
-  checksum = (base - counter) & 0xff
-  expected = f"01ffe3ff{byte4:02x}80{counter:02x}{checksum:02x}"
-  dat = mazdacan.create_acc_command(packer, 0, counter, 0.0, long_active=False, acc_available=True,
-                                    brake_pressed=brake_pressed)[1]
-  assert dat.hex() == expected
+@pytest.mark.parametrize("hexdat", STOCK_CRZ_INFO)
+def test_checksum_matches_stock(hexdat):
+  dat = bytes.fromhex(hexdat)
+  assert mazdacan.crz_info_checksum(dat) == crz_info_reference_checksum(dat) == dat[7]
 
 
-@pytest.mark.parametrize("accel, stopping, unlatching, counter, expected", [
-  (0.0, False, False, 0, "01ffe20006800097"),     # engaged, zero command
-  (2.0, False, False, 3, "01ffe30006800393"),     # ISO max accel, raw 2048
-  (-3.5, False, False, 7, "01ffe04006800752"),    # ISO max brake, raw -3584
-  (-1.0, True, False, 5, "01ffe18006841503"),     # standstill hold, raw -1024 + stop bits
-  (-1 / 1024, False, False, 9, "01ffe1ffe68009b0"),  # latched hold, raw -1
-  (0.0, False, True, 11, "01ffe20006804b8c"),     # resume unlatch pulse
-  # The unlatch bit is excluded, so this checksum matches the counter-zero hold frame.
-  (-1 / 1024, False, True, 0, "01ffe1ffe68040b9"),
+@pytest.mark.parametrize("hexdat", STOCK_CRZ_INFO)
+@pytest.mark.parametrize("bit", [40, 41, 42, 43, 54, 55])
+def test_checksum_skips_the_bits_the_pcm_skips(hexdat, bit):
+  # the PCM sums neither bits 40-43 nor 54-55 (PW8G FUN_08ff774c); stock radars set only 42 and 54
+  dat = bytearray.fromhex(hexdat)
+  before = mazdacan.crz_info_checksum(dat)
+  dat[bit // 8] ^= 1 << (bit % 8)
+  assert mazdacan.crz_info_checksum(dat) == before
+
+
+@pytest.mark.parametrize("hexdat", STOCK_CRZ_INFO)
+def test_packer_and_parser_check_stock_frames(packer, hexdat):
+  """The DBC layer knows the radar's checksum and counter (mazdacan.MAZDA_CHECKSUM_FIELDS), so the
+  parser takes stock frames and the packer reproduces them."""
+  dat = bytes.fromhex(hexdat)
+  v = parse_frame(0x21b, dat)
+  assert v["CHKSUM"] == dat[7]
+  repacked = packer.make_can_msg("CRZ_INFO", 0, {k: v[k] for k in v if k != "CHKSUM"})[1]
+  assert repacked == dat
+
+
+@pytest.mark.parametrize("accel, counter, expected", [
+  (0.0, 0, "01ffe20006800097"),     # engaged, zero command
+  (2.0, 3, "01ffe30006800393"),     # max accel, raw 2048
+  (-3.5, 7, "01ffe04006800752"),    # max brake, raw -3584
 ])
-def test_crz_info_engaged_golden_bytes(packer, accel, stopping, unlatching, counter, expected):
-  dat = mazdacan.create_acc_command(packer, 0, counter, accel, long_active=True, acc_available=False,
-                                    stopping=stopping, resume_unlatching=unlatching)[1]
-  assert dat.hex() == expected
+def test_accel_request_golden_bytes(packer, accel, counter, expected):
+  assert mazdacan.create_accel_request(packer, counter, accel)[1].hex() == expected
 
 
-@pytest.mark.parametrize("stopping, unlatching", [(False, False), (True, False), (False, True)])
-def test_crz_info_accel_encoding_and_checksum(packer, stopping, unlatching):
-  # the packed command must round-trip at the 1/1024 factor and carry a valid masked-bit
-  # checksum over the whole command window, stop bits set or not
+def test_accel_request_encoding_and_checksum(packer):
   for raw in range(-3584, 2049, 137):
-    dat = mazdacan.create_acc_command(packer, 0, raw % 16, raw / 1024.0, long_active=True, acc_available=False,
-                                      stopping=stopping, resume_unlatching=unlatching)[1]
+    dat = mazdacan.create_accel_request(packer, raw % 16, raw / 1024.0)[1]
     assert decode_accel_cmd_raw(dat) == raw
+    assert mazdacan.crz_info_accel(dat) == pytest.approx(raw / 1024.0)
     assert dat[7] == crz_info_reference_checksum(dat)
-    assert bool(dat[5] & 0x04) == stopping
-    assert bool(dat[6] & 0x10) == stopping
-    assert bool(dat[6] & 0x40) == unlatching
-    # the excluded event bits must not move the checksum: stripping them yields the
-    # same byte a bare frame carries (stock 0b: 8040b9 vs 8000b9, both chk b9)
-    bare = bytearray(dat)
-    bare[5] &= ~0x04
-    bare[6] &= ~0x40
-    assert dat[7] == crz_info_reference_checksum(bytes(bare))
-
-
-@pytest.mark.parametrize("long_active, acc_available, gap, lead_distance, acc_active_2, expected", [
-  (False, False, 0, 0, False, "0201010000000000"),  # standby
-  (False, True, 2, 0, False, "02010b0000000000"),   # MRCC armed, SET allowed
-  (False, True, 2, 2, False, "02018b4000000000"),   # MRCC armed, lead ahead
-  (True, True, 2, 0, True, "0a010b0000001000"),     # engaged, no lead
-  (True, True, 2, 2, True, "0a018b4000001000"),     # engaged, following a lead
-  (True, True, 2, 3, True, "0a018b6000001000"),     # stopped behind a lead
-  (True, True, 2, 3, False, "0a018b6000000000"),    # relaxed hold, ACC_ACTIVE_2 drops
-  (True, True, 1, 2, True, "0a01874000001000"),     # wire gap 1 (4 bars on the cluster)
-])
-def test_crz_ctrl_golden_bytes(packer, long_active, acc_available, gap, lead_distance, acc_active_2, expected):
-  dat = mazdacan.create_crz_ctrl(packer, 0, long_active, acc_available, gap, acc_active_2,
-                                 lead_distance=lead_distance)[1]
-  assert dat.hex() == expected
-
-
-@pytest.mark.parametrize("long_active, acc_available, gap, acc_active_2, expected", [
-  (False, False, 0, False, "0221010000000000"),  # standby: the stock radar's frame
-  (False, True, 2, False, "02210b0000000000"),   # MRCC armed
-  (True, True, 2, True, "0a210b0000001000"),     # engaged
-])
-def test_crz_ctrl_relays_hbc_arming(packer, long_active, acc_available, gap, acc_active_2, expected):
-  dat = mazdacan.create_crz_ctrl(packer, 0, long_active, acc_available, gap, acc_active_2, hbc_request=True)[1]
-  assert dat.hex() == expected
-  bare = mazdacan.create_crz_ctrl(packer, 0, long_active, acc_available, gap, acc_active_2)[1]
-  assert bytes(a ^ b for a, b in zip(dat, bare, strict=True)) == bytes([0, 0x20, 0, 0, 0, 0, 0, 0])
-
-
-def test_crz_ctrl_mirrors_the_hands_off_frame(packer):
-  dat = mazdacan.create_crz_ctrl(packer, 0, True, True, 2, True, hands_off=True)[1]
-  bare = mazdacan.create_crz_ctrl(packer, 0, True, True, 2, True)[1]
-  assert bytes(a ^ b for a, b in zip(dat, bare, strict=True)) == bytes([0, 0, 0, 0, 0, 0, 0x01, 0x09])
-
-
-def test_radar_frames_match_stock():
-  expected = [
-    (0x499, "0008c00000000000"),
-    (0x361, "fff7fefe1fc00080"),
-    (0x362, "fff7fefe1fc78c80"),
-    (0x363, "fff7fefe1fc00000"),
-    (0x364, "fff7fefe1fc00000"),
-    (0x365, "fff7fe7ffbff3fc0"),
-    (0x366, "fff7fe7ffbff3fc0"),
-  ]
-  for bus in (0, 2):
-    frames = mazdacan.create_radar_frames(bus, 0)
-    assert [(f.address, f.dat.hex(), f.src) for f in frames] == [(a, d, bus) for a, d in expected]
-
-
-def test_radar_frames_stamp_only_the_counter():
-  frames = mazdacan.create_radar_frames(2, 15)
-  base = mazdacan.create_radar_frames(2, 0)
-  assert frames[0] == base[0], "the static frame carries no counter"
-  for f, b in zip(frames[1:], base[1:], strict=True):
-    assert f.dat[7] & 0x0f == 15
-    assert f.dat[:7] + bytes([f.dat[7] & 0xf0]) == b.dat
-
-
-def test_g46l_radar_frames_are_the_static_capture_alone():
-  frames = mazdacan.create_radar_frames(0, 15, g46l=True)
-  assert [(f.address, f.dat.hex(), f.src) for f in frames] == [(0x499, "0098400000000000", 0)]
+    assert dat[6] & 0x0f == raw % 16
+    assert dat[4] & 0x02, "ACC_ACTIVE"

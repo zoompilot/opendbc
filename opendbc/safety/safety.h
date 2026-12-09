@@ -444,6 +444,48 @@ bool safety_tx_hook(CANPacket_t *msg) {
   return allowed;
 }
 
+static const RaceSlot *race_slot_copy(void) {
+  const RaceSlot *slot = NULL;
+  if (safety_setup.current_hooks->race_slot != NULL) {
+    slot = safety_setup.current_hooks->race_slot();
+  }
+  return slot;
+}
+
+// The current mode's race slot, or NULL; both copies must offer the same one.
+const RaceSlot *safety_race_slot(void) {
+  current_copy = &safety_b;
+  const RaceSlot *slot_b = race_slot_copy();
+  current_copy = &safety_a;
+  const RaceSlot *slot = race_slot_copy();
+  const bool same = (slot == slot_b);
+  (void)safety_redundancy_check(same);
+  return same ? slot : NULL;
+}
+
+// A mode that offers a slot provides race_build.
+static bool race_build_copy(const CANPacket_t *stock, const CANPacket_t *op, CANPacket_t *out) {
+  bool built = false;
+  if ((race_slot_copy() != NULL) && !safety.relay_malfunction) {
+    built = safety_setup.current_hooks->race_build(stock, op, out);
+  }
+  return built;
+}
+
+// Both copies decide; the frame is sent only when they agree. The bytes are a function of the two
+// frames alone, so copy A's are the ones sent.
+bool safety_race_build(const CANPacket_t *stock, const CANPacket_t *op, CANPacket_t *out) {
+  safety_ts = microsecond_timer_get();
+  CANPacket_t out_b = *out;
+  current_copy = &safety_b;
+  bool built_b = race_build_copy(stock, op, &out_b);
+  current_copy = &safety_a;
+  bool built = race_build_copy(stock, op, out);
+  bool same = (built == built_b);
+  (void)safety_redundancy_check(same);
+  return built && same;
+}
+
 int safety_fwd_hook(int bus_num, int addr) {
   current_copy = &safety_b;
   int destination_bus_b = fwd_hook_copy(bus_num, addr);

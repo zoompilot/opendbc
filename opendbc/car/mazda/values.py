@@ -73,14 +73,20 @@ class CarControllerParams:
   # CRZ_INFO.ACCEL_CMD resolution: stock's holds sit at raw -1024 and -410, i.e. -1.0 and -0.4 m/s2.
   ACCEL_CMD_LSB = 1 / 1024  # m/s2 per count
 
-  # Longitudinal message periods in 100 Hz control frames.
-  LONG_STEP = 2        # CRZ_INFO/CRZ_CTRL at 50 Hz, matching stock
-  RADAR_STEP = 10      # radar static + track frames at 10 Hz
+  # The accel request to the panda's race slot, at the radar's own 50 Hz (100 Hz control frames).
+  LONG_STEP = 2
 
-  FSC_SETTLE_T = 1.0           # two CAM_LANEINFO frames past the camera's boot marker before the teardown may start
-  STOCK_RADAR_ALIVE_T = 0.05   # a normal CRZ_INFO gap; it does not establish ownership
-  STOCK_RADAR_GUARD_T = 1.27   # silence before ownership is trusted, ~12x the longest stock gap
-  STOCK_RADAR_ACK_GUARD_T = 0.25  # the same once the radar acknowledged our programming request
+  # The race is lost when the PCM's 0x21F echo of the accel it accepted matches none of the race
+  # frames the panda sent in the last RACE_ECHO_WINDOW_T on RACE_LOST_SHARE of the racing frames
+  # in the last RACE_LOST_WINDOW_T, once RACE_LOST_MIN_T of them are in. A share, not a run: a
+  # late race frame loses only some cycles to the radar, and the odd won cycle would reset a run.
+  # The echo's LSB is 0.0315.
+  RACE_ECHO_TOL = 0.1          # m/s2
+  RACE_ECHO_WINDOW_T = 0.1     # s: the PCM samples the echo every 50 ms, 40-60 ms behind
+  RACE_LOST_WINDOW_T = 1.0     # s
+  RACE_LOST_MIN_T = 0.5        # s
+  RACE_LOST_SHARE = 0.3
+
   CAM_LANEINFO_FRESH_T = 1.5   # longer than one ~2 Hz CAM_LANEINFO period
 
   # The steer-to-zero EPS engaged but refusing torque (LKAS_BLOCK without TRACK_STATE) this long at
@@ -93,24 +99,7 @@ class CarControllerParams:
   LKAS_REARM_T = 3.0           # no lift of the block counts before this
   LKAS_REARM_FAULT_T = 4.0     # the block it raises is not a fault for this long
 
-  # Both PEDALS cruise bits low this many samples (100 Hz) is a main-off; mazda.h's MAZDA_MAIN_OFF_DEBOUNCE.
-  MAIN_OFF_DEBOUNCE_SAMPLES = 10
   CANCEL_SETTLE_T = 0.2       # s a cancel request must hold before the first press; the car answers its own inside it
-
-  # Relax the command after the body ECU takes ownership of the brake hold.
-  ACCEL_HOLD_LATCHED = -ACCEL_CMD_LSB  # m/s2, raw -1
-
-  # Match stock's ACCEL_CMD ceiling during a latched release pulse.
-  ACCEL_RESUME_PULSE_MAX = 250 * ACCEL_CMD_LSB  # m/s2, raw 250, latched releases only
-
-  # Match stock's one-frame relaxation and subsequent release ramp.
-  ACCEL_RELEASE_BAND = -260 * ACCEL_CMD_LSB  # m/s2, raw -260, the one-frame relax target at a never-latched release
-  ACCEL_RELEASE_RAMP = 25 * ACCEL_CMD_LSB * 50  # m/s3, stock's release ramp (+25 raw per 50 Hz frame)
-
-  # Permit a bounded breakaway ramp because Mazda longitudinal control has no integrator.
-  ACCEL_BREAKAWAY_MAX = 1.45  # m/s2, ceiling for the still-stopped release ramp
-  ACCEL_BREAKAWAY_OVERSHOOT = 0.75  # m/s2 above the plan the still-stopped ramp may climb
-  ACCEL_BREAKAWAY_RAMP = 2.5  # m/s3, the still-stopped climb once past stock's release frames
 
   # Positive command ceiling and build rate by speed. In town the plan already limits jerk, so the
   # build matches the 3-4 m/s3 other ports send and the ceiling only binds from 11 m/s. At highway
@@ -205,11 +194,13 @@ class MazdaFlags(IntFlag):
 
 
 class MazdaSafetyFlags(IntFlag):
-  LONG = 1
+  # 1 was radar-teardown longitudinal until the radar race replaced it: do not reuse it.
   # Selects the measured EPS envelope in panda safety; the interface sets it on every gen1 EPS.
   # 4 was the legacy-firmware copy of this bit until 2026-10: do not reuse it, an older car side
   # may still send it.
   EPS_HW = 2
+  # Longitudinal by racing the live radar's CRZ_INFO (mazda.h, mazda_race_build).
+  RADAR_RACE = 8
 
 
 class WMI(StrEnum):

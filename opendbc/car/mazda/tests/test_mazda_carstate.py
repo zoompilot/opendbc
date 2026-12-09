@@ -4,9 +4,9 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-carstate through the real CarInterface and its parsers: the FSC settle gate, stockFcw, the
-radar session response, the body hold, the two-master guard, the speed sign unit, cancel
-under braking, cruiseState.standstill, the start-up hold and the refusal alert.
+carstate through the real CarInterface and its parsers: stockFcw, the body hold, the radar
+race monitor, the speed sign unit, cancel under braking, cruiseState.standstill, the start-up
+hold and the refusal alert.
 """
 import pytest
 
@@ -17,8 +17,6 @@ from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carstate import ButtonType, LKAS_REARM_FRAMES, LKAS_REARM_FAULT_FRAMES, STEER_REFUSED_ALERT_FRAMES
 from opendbc.car.mazda.tests.conftest import car_interface, car_params, car_params_sp, packer, parse_frame
 from opendbc.car.mazda.values import CAR, CarControllerParams
-
-MAIN_OFF_DEBOUNCE_SAMPLES = CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
 CAM_LANEINFO = 0x440
@@ -28,11 +26,9 @@ CAM_PEDESTRIAN = 0x25d
 CAM_TRAFFIC_SIGNS = 0x35f
 NAV_SPEED_LIMIT = 0x3d1
 CLUSTER_DISPLAY = 0x4f3
-GEAR = 0x228
-EPB = 0x79
 CRZ_EVENTS = 0x21f
 DSC_CRUISE_BRAKE = 0x21e
-RADAR_UDS_RESP = 0x76c
+CRZ_INFO = 0x21b
 
 # Real CAM_LANEINFO prefixes, captured on two CX-5 2022s running the same FSC firmware
 # (GSH7-67XK2-U). Only byte 1 differs: bit 5 is BIT2, bit 6 is NO_ERR_BIT.
@@ -44,23 +40,8 @@ FAULTED = bytes([0x42, 0b00000001, 0, 0, 0, 0x01, 0, 0])    # ERR_BIT (bit 40) s
 # Exercise CAM_LANEINFO at its longest measured period, 0.563 s, so freshness tests match the bus cadence.
 CAM_LANEINFO_PERIOD_FRAMES = int(0.563 / DT_CTRL)
 
-SETTLE_T = CarControllerParams.FSC_SETTLE_T
-GUARD_T = CarControllerParams.STOCK_RADAR_GUARD_T
-ACK_GUARD_T = CarControllerParams.STOCK_RADAR_ACK_GUARD_T
-PROGRAMMING_ACK = bytes.fromhex("065002001901f400")  # route 00000025 t+10.538
-
-
 def t_ns(i):
   return int(i * DT_CTRL * 1e9)
-
-
-def feed_laneinfo(CI, payload, secs):
-  # payload None = a camera dropout, nothing on the bus at all
-  n = int(secs / DT_CTRL)
-  for i in range(n):
-    msgs = [(CAM_LANEINFO, payload, 2)] if payload is not None and i % CAM_LANEINFO_PERIOD_FRAMES == 0 else []
-    CI.update([(t_ns(i), msgs)])
-  return CI.CS.fsc_settled
 
 
 def feed(CI, i, *msgs):
@@ -75,62 +56,6 @@ def test_carstate_runs_with_real_parsers(alpha_long):
   assert CI.CP.openpilotLongitudinalControl == alpha_long
   for _ in range(10):
     CI.update([])
-
-
-class TestFscSettleGate:
-  """The gate that holds the radar teardown until the camera (FSC) has booted.
-
-  It must hold while the camera is booting or faulted, and must not be vetoed indefinitely
-  by a bit that carries no boot information.
-  """
-
-  def test_never_settles_while_boot_marker_is_set(self):
-    assert not feed_laneinfo(car_interface(), BOOTING, SETTLE_T * 2)
-
-  def test_never_settles_while_err_bit_is_set(self):
-    # a latched i-ACTIVSENSE fault shows the boot markers clear, so ERR_BIT must veto on its own
-    assert not feed_laneinfo(car_interface(), FAULTED, SETTLE_T * 2)
-
-  def test_settles_once_the_boot_marker_clears(self):
-    CI = car_interface()
-    assert not feed_laneinfo(CI, BOOTING, 3.0)
-    assert not feed_laneinfo(CI, SETTLED, SETTLE_T - 1.0)
-    assert feed_laneinfo(CI, SETTLED, 1.5)
-
-  def test_a_latched_bit2_does_not_block_the_teardown_forever(self):
-    # BIT2 may remain high for an entire ignition cycle without indicating an incomplete boot.
-    assert feed_laneinfo(car_interface(), BIT2_LATCHED, SETTLE_T * 1.5)
-
-  def test_settles_at_the_longest_observed_camera_period(self):
-    # The freshness window must span the longest measured CAM_LANEINFO period.
-    assert feed_laneinfo(car_interface(), SETTLED, SETTLE_T * 1.5)
-
-  def test_camera_dropout_resets_the_settle_timer(self):
-    # A genuine camera dropout restarts the settle timer.
-    CI = car_interface()
-    feed_laneinfo(CI, SETTLED, SETTLE_T * 0.8)
-    feed_laneinfo(CI, None, CarControllerParams.CAM_LANEINFO_FRESH_T + 0.5)
-    assert not feed_laneinfo(CI, SETTLED, SETTLE_T * 0.5)
-    assert feed_laneinfo(CI, SETTLED, SETTLE_T * 0.6)
-
-  def test_hbc_arming_follows_bit2_while_fresh(self):
-    # BIT2 is the camera's auto high-beam arming, relayed to the cluster through CRZ_CTRL
-    CI = car_interface(alpha_long=True)
-    feed_laneinfo(CI, BIT2_LATCHED, 1.0)
-    assert CI.CS.hbc_request
-    feed_laneinfo(CI, SETTLED, 1.0)
-    assert not CI.CS.hbc_request
-    # a silent camera relays nothing
-    feed_laneinfo(CI, BIT2_LATCHED, 1.0)
-    feed_laneinfo(CI, None, CarControllerParams.CAM_LANEINFO_FRESH_T + 0.5)
-    assert not CI.CS.hbc_request
-
-  def test_gate_starts_closed_before_any_camera_frame(self):
-    # the parser reads all-zero before the first frame, which would otherwise look settled
-    CI = car_interface()
-    for i in range(int(SETTLE_T * 2 / DT_CTRL)):
-      CI.update([(t_ns(i), [])])
-    assert not CI.CS.fsc_settled
 
 
 class TestStockFcw:
@@ -164,65 +89,6 @@ class TestStockFcw:
     assert ret.stockFcw is True
 
 
-class TestRadarSessionResponse:
-  """The radar answers session requests within ~10 ms (route 000000fe t+15.0), and the
-  session manager consumes the flag on the same control frame it is set."""
-
-  def test_negative_response_sets_refused(self):
-    CI = car_interface()
-    assert not CI.CS.radar_session_refused
-    # 03 7F 10 22: conditionsNotCorrect to a session-control request
-    feed(CI, 0, (RADAR_UDS_RESP, bytes.fromhex("037f102200000000"), 0))
-    assert CI.CS.radar_session_refused
-    feed(CI, 1)
-    assert not CI.CS.radar_session_refused, "the flag is same-frame, not latched"
-
-  def test_positive_response_is_not_a_refusal(self):
-    CI = car_interface()
-    # the real capture: 06 50 02 with the session parameter record (P2*=5.0 s)
-    feed(CI, 0, (RADAR_UDS_RESP, bytes.fromhex("065002001901f400"), 0))
-    assert not CI.CS.radar_session_refused
-
-  def test_response_pending_is_not_a_refusal(self):
-    CI = car_interface()
-    # 03 7F 10 78: requestCorrectlyReceived-ResponsePending; UDS clients wait through it
-    feed(CI, 0, (RADAR_UDS_RESP, bytes.fromhex("037f107800000000"), 0))
-    assert not CI.CS.radar_session_refused
-
-
-class TestBodyHold:
-  """The body ECU reporting that it owns the standstill hold. EPB.HOLD_STATE is the handshake stock
-  MRCC relaxes on, with or without Auto Hold; GEAR.BRAKE_HOLD joins it only with Auto Hold armed.
-  Payloads are real: device_data 0000012b seg 5 (stock MRCC holding at t+311.3 with GEAR still at
-  0x07), route 118 seg 9 (alpha long, both set at t+560.0) and the 2016.5 CX-5 KE, whose body has
-  no standstill hold."""
-
-  @pytest.mark.parametrize("epb, gear, expected", [
-    ("df5c3206005f4d4f", "142007ff02f00000", False),  # idle: keep braking
-    ("df463306011f4c58", "142007ff02f00000", True),   # body holds, Auto Hold not in it
-    ("df5c3306009f4952", "142017ff02f00000", True),   # body holds, Auto Hold armed
-    ("df523506005f445d", "142007ff02f00000", False),  # releasing at the resume
-    ("df5a350600df4655", "14200fff02f00000", False),  # releasing, Auto Hold dropping out
-    ("df5c3206005f4d4f", "142017ff02f00000", True),   # Auto Hold alone still holds the car
-    ("dddc0001bd9e0e21", "242807ff04f00000", False),  # KE: no hold to hand over, keep braking
-  ])
-  def test_decodes_the_hold(self, epb, gear, expected):
-    CI = car_interface()
-    # CANParser registers GEAR lazily on first access, so the first frame only arms it
-    for i in range(2):
-      feed(CI, i, (EPB, bytes.fromhex(epb), 0), (GEAR, bytes.fromhex(gear), 0))
-    assert CI.CS.body_hold is expected
-
-  def test_defaults_to_not_held(self):
-    # nothing parsed yet must read as "the car is not holding", the direction that keeps braking
-    assert not car_interface().CS.body_hold
-
-  @pytest.mark.parametrize("alpha_long", [False, True])
-  def test_a_body_without_the_frame_keeps_can_valid(self, alpha_long):
-    pt = car_interface(alpha_long=alpha_long).can_parsers[Bus.pt]
-    assert pt.message_states[EPB].ignore_alive
-
-
 class TestFrictionBraking:
   """The PCM asks the DSC to brake in CRZ_EVENTS (0x21F) and the DSC answers in 0x21E while it
   does. Frames from route 0000016d, with the command openpilot was sending."""
@@ -252,155 +118,6 @@ class TestFrictionBraking:
   def test_a_car_without_the_dsc_frame_keeps_can_valid(self):
     pt = car_interface(alpha_long=True).can_parsers[Bus.pt]
     assert pt.message_states[DSC_CRUISE_BRAKE].ignore_alive
-
-
-def feed_guard(CI, secs, radar_alive, start_frame=0, acc_active=False):
-  pk = packer()
-  ret = None
-  n = int(secs / DT_CTRL)
-  CI.CC.radar_session.control_active = not radar_alive  # the controller's claim, from its session in production
-  for i in range(start_frame, start_frame + n):
-    msgs = [pk.make_can_msg("PEDALS", 0, {"ACC_OFF": 0 if acc_active else 1, "ACC_ACTIVE": 1 if acc_active else 0})]
-    msgs.append(pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}))
-    if radar_alive:
-      msgs.append(mazdacan.create_acc_command(pk, 0, i, 0., long_active=False, acc_available=True))
-    ret, _ = feed(CI, i, *msgs)
-  return ret, start_frame + n
-
-
-class TestTwoMasterGuard:
-  """Availability is the main switch from the first frame (lateral needs only that, and the
-  panda reads the same PEDALS sample). The radar guard gates cruise: before the first teardown
-  it is the expected boot phase and must only hold enabled low (no fault alert); once the radar
-  has been silenced, hearing it again is a genuine two-master conflict and must raise accFaulted."""
-
-  def test_boot_phase_is_not_a_fault(self):
-    # radar broadcasting, teardown not started: main on shows (MADS may arm), cruise is not
-    # owned, no Cruise Fault
-    CI = car_interface()
-    ret, _ = feed_guard(CI, 5.0, radar_alive=True)
-    assert not ret.accFaulted
-    assert ret.cruiseState.available
-    assert not ret.cruiseState.enabled
-    assert not CI.CS.radar_owned
-
-  def test_ownership_arrives_with_radar_silence(self):
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True)
-    ret, n = feed_guard(CI, GUARD_T + 0.5, radar_alive=False, start_frame=n)
-    assert not ret.accFaulted
-    assert CI.CS.radar_owned
-    assert ret.cruiseState.available
-
-  def test_ownership_needs_the_whole_guard(self):
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True)
-    ret, n = feed_guard(CI, GUARD_T - 0.1, radar_alive=False, start_frame=n)
-    assert not CI.CS.radar_owned
-    assert not CI.CS.stock_radar_gone
-    assert ret.cruiseState.available  # the main switch never waited
-    ret, n = feed_guard(CI, 0.2, radar_alive=False, start_frame=n)
-    assert CI.CS.radar_owned
-    assert CI.CS.stock_radar_gone
-
-  def ack(self, CI, n, requested=True):
-    # the radar's positive reply to our programming request, on a healthy bus
-    CI.CC.radar_session.programming_sent = requested
-    pk = packer()
-    feed(CI, n, pk.make_can_msg("PEDALS", 0, {"ACC_OFF": 1}), pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}),
-         (RADAR_UDS_RESP, PROGRAMMING_ACK, 0))
-    return n + 1
-
-  def test_an_acknowledged_request_shortens_the_guard(self):
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True)
-    n = self.ack(CI, n)
-    ret, n = feed_guard(CI, ACK_GUARD_T - 0.05, radar_alive=False, start_frame=n)
-    assert not CI.CS.radar_owned
-    ret, n = feed_guard(CI, 0.1, radar_alive=False, start_frame=n)
-    assert CI.CS.radar_owned
-
-  def test_stock_traffic_after_the_ack_needs_the_whole_guard(self):
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True)
-    n = self.ack(CI, n)
-    ret, n = feed_guard(CI, 0.1, radar_alive=True, start_frame=n)
-    ret, n = feed_guard(CI, ACK_GUARD_T + 0.1, radar_alive=False, start_frame=n)
-    assert not CI.CS.radar_owned
-    ret, n = feed_guard(CI, GUARD_T, radar_alive=False, start_frame=n)
-    assert CI.CS.radar_owned
-
-  def test_an_ack_without_our_request_counts_for_nothing(self):
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True)
-    n = self.ack(CI, n, requested=False)
-    ret, n = feed_guard(CI, ACK_GUARD_T + 0.1, radar_alive=False, start_frame=n)
-    assert not CI.CS.radar_owned
-
-  def test_radar_return_after_teardown_is_a_fault(self):
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True)
-    ret, n = feed_guard(CI, GUARD_T + 0.5, radar_alive=False, start_frame=n)
-    ret, n = feed_guard(CI, 0.5, radar_alive=True, start_frame=n)
-    assert ret.accFaulted
-    # A returned radar revokes ownership (cruise), not the main switch: lateral stays.
-    assert not CI.CS.radar_owned
-    assert ret.cruiseState.available
-    ret, n = feed_guard(CI, GUARD_T + 0.5, radar_alive=False, start_frame=n)
-    assert not ret.accFaulted
-    assert CI.CS.radar_owned
-
-  def test_a_bus_blip_does_not_rerun_the_guard(self):
-    # the radar is in its diagnostic session whatever the vehicle bus does: a witness gap the
-    # CANParser would also see as invalid (canValid blocks engagement on its own) neither
-    # revokes ownership nor re-runs the 1.27 s guard once the bus is back
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True)
-    ret, n = feed_guard(CI, GUARD_T + 0.5, radar_alive=False, start_frame=n)
-    assert ret.cruiseState.available
-    for i in range(n, n + 30):  # 0.3 s of nothing at all, past both witness windows
-      ret, _ = feed(CI, i)
-    n += 30
-    assert not CI.CS.radar_bus_healthy
-    assert not CI.CS.stock_radar_gone  # the silence is the bus, not evidence
-    assert ret.cruiseState.available
-    assert not ret.accFaulted
-    ret, n = feed_guard(CI, 0.05, radar_alive=False, start_frame=n)
-    assert CI.CS.radar_bus_healthy
-    assert ret.cruiseState.available
-
-  def test_a_dead_bus_is_not_adopted_as_a_silenced_radar(self):
-    # boot with no vehicle traffic at all: the silence is the bus, not a teardown
-    CI = car_interface()
-    ret = None
-    for i in range(int((GUARD_T + 1.0) / DT_CTRL)):
-      ret, _ = feed(CI, i)
-    assert not CI.CS.stock_radar_gone
-    assert not ret.cruiseState.available
-
-  def test_stock_engagement_inside_the_guard_is_not_reported(self):
-    # A stock MRCC engagement before the takeover is the body's: main shows, enabled does not.
-    ret, _ = feed_guard(car_interface(), 5.0, radar_alive=True, acc_active=True)
-    assert ret.cruiseState.available
-    assert not ret.cruiseState.enabled
-
-  def test_engagement_still_live_when_the_guard_lifts_is_not_adopted(self):
-    # Silence alone must not turn a pre-existing stock engagement into an openpilot engage:
-    # that edge would arrive with no driver input behind it.
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True, acc_active=True)
-    ret, n = feed_guard(CI, GUARD_T + 0.5, radar_alive=False, acc_active=True, start_frame=n)
-    assert ret.cruiseState.available
-    assert not ret.cruiseState.enabled
-
-  def test_engagement_after_an_idle_sample_is_adopted(self):
-    CI = car_interface()
-    ret, n = feed_guard(CI, 5.0, radar_alive=True, acc_active=True)
-    ret, n = feed_guard(CI, GUARD_T + 0.5, radar_alive=False, acc_active=True, start_frame=n)
-    ret, n = feed_guard(CI, 0.2, radar_alive=False, acc_active=False, start_frame=n)
-    assert not ret.cruiseState.enabled
-    ret, n = feed_guard(CI, 0.2, radar_alive=False, acc_active=True, start_frame=n)
-    assert ret.cruiseState.enabled
 
 
 def speed_limit(*msgs):
@@ -486,105 +203,111 @@ class TestHudFitted:
     assert CI.CS.hud_fitted == expected
 
 
-class TestMainOffDebounce:
-  """Under alpha long, main is PEDALS arming, debounced off: both bits low for
-  MAIN_OFF_DEBOUNCE_SAMPLES samples is a main-off, brake or no brake. It replaces a brake-hold that
-  let a both-low run under braking land only inside a button's context, which missed a cancel
-  mashed under braking (route 7f9e3ff336 t+484-488), the KE's MODE_X main-off at a stop
-  (route_ke_0b seg 3), and a main-off with no visible button (000001f0--b507914e9e seg 0 t+10.69).
-  No both-low run that came back on its own appears in 4026 segments."""
-
-  @staticmethod
-  def armed_and_silent(CI):
-    # get past the two-master guard with the main armed so availability starts True
-    pk = packer()
-    CI.CC.radar_session.control_active = True
-    n = int((GUARD_T + 0.5) / DT_CTRL)
-    for i in range(n):
-      ret, _ = feed(CI, i, pk.make_can_msg("PEDALS", 0, {"ACC_OFF": 1}), pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}))
-    assert ret.cruiseState.available
-    return pk, n
-
-  @staticmethod
-  def feed_pedals(CI, pk, n0, samples, brake, armed=False):
-    # one PEDALS sample per feed
-    ret = None
-    for i in range(n0, n0 + samples):
-      ret, _ = feed(CI, i, pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0}), pk.make_can_msg("PEDALS", 0, {"ACC_OFF": int(armed), "BRAKE_ON": int(brake)}))
-    return ret, n0 + samples
-
-  @pytest.mark.parametrize("brake", [True, False], ids=["brake", "no_brake"])
-  def test_main_off_lands_after_the_debounce(self, brake):
-    CI = car_interface()
-    pk, n = self.armed_and_silent(CI)
-    ret, n = self.feed_pedals(CI, pk, n, MAIN_OFF_DEBOUNCE_SAMPLES - 1, brake)
-    assert ret.cruiseState.available
-    ret, n = self.feed_pedals(CI, pk, n, 1, brake)
-    assert not ret.cruiseState.available
-
-  def test_short_dropout_is_held(self):
-    CI = car_interface()
-    pk, n = self.armed_and_silent(CI)
-    for _ in range(3):
-      ret, n = self.feed_pedals(CI, pk, n, MAIN_OFF_DEBOUNCE_SAMPLES - 1, brake=True)
-      assert ret.cruiseState.available
-      ret, n = self.feed_pedals(CI, pk, n, 1, brake=True, armed=True)
-
-  def test_main_on_lands_on_one_sample(self):
-    CI = car_interface()
-    pk, n = self.armed_and_silent(CI)
-    _, n = self.feed_pedals(CI, pk, n, MAIN_OFF_DEBOUNCE_SAMPLES, brake=True)
-    ret, n = self.feed_pedals(CI, pk, n, 1, brake=True, armed=True)
-    assert ret.cruiseState.available
-
-  def test_debounce_counts_pedals_samples(self):
-    # the panda counts PEDALS messages: a carstate frame without a fresh sample (a late or lost
-    # PEDALS) must not count, or carstate's main falls ahead of the panda's
-    CI = car_interface()
-    pk, n = self.armed_and_silent(CI)
-    ret = None
-    for i in range(n, n + 2 * (MAIN_OFF_DEBOUNCE_SAMPLES - 1)):
-      msgs = [pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0})]
-      if (i - n) % 2 == 0:
-        msgs.append(pk.make_can_msg("PEDALS", 0, {"ACC_OFF": 0, "BRAKE_ON": 1}))
-      ret, _ = feed(CI, i, *msgs)
-    assert ret.cruiseState.available
-
-  def test_debounce_is_the_panda_s(self):
-    import os
-    import re
-    import opendbc.safety
-    header = open(os.path.join(os.path.dirname(opendbc.safety.__file__), "modes", "mazda.h")).read()
-    samples = int(re.search(r"#define MAZDA_MAIN_OFF_DEBOUNCE\s+(\d+)U", header).group(1))
-    assert samples == MAIN_OFF_DEBOUNCE_SAMPLES
-
-
 class TestCruiseStandstill:
-  """PEDALS.STANDSTILL is the PCM's wheel-speed "stopped" bit, not a stock-ACC hold state.
+  """The cruise standstill is the hold stock MRCC owns: controlsd presses RES on it, and LongControl
+  waits for it to end before starting (starting_condition needs `not cruise_standstill`).
 
-  LongControl's starting_condition is `not should_stop and not cruise_standstill and not
-  brake_pressed`, so reporting it under openpilot longitudinal deadlocks every stop: long
-  control holds LongCtrlState.stopping (and with it stopAccel) until the car moves, and the
-  car cannot move until long control leaves stopping. Both engaged stops on route
-  000000fa--6b21bd7e7e (2026-08-25) sat pinned at -1.03 m/s2 through a departing lead, with
-  the plan asking for +1.3, until the driver used the gas pedal. Nothing downstream ever ran:
-  no RESUME_UNLATCHING pulse and no RES press, since both key off actuators.accel > 0.
-  """
+  PEDALS.STANDSTILL is the PCM's wheel-speed "stopped" bit, not a hold. Under the radar race the
+  radar's own CRZ_INFO stop bits are the hold, since the panda keeps the radar's command while they
+  are set; reporting PEDALS.STANDSTILL there would pin LongControl in stopping at every stop
+  (route 000000fa--6b21bd7e7e, 2026-08-25, under the old teardown)."""
 
-  @pytest.mark.parametrize("alpha_long, expected", [
-    # the stock MRCC is not in the loop at all under openpilot longitudinal: its radar is
-    # silenced and we synthesize its frames, so there is no stock standstill state to report
-    (True, False),
-    # stock long still needs it: it is what drives CC.cruiseControl.resume in controlsd
-    (False, True),
-  ], ids=["alpha_long", "stock_long"])
-  def test_reported_only_with_stock_longitudinal(self, alpha_long, expected):
+  @staticmethod
+  def standstill(alpha_long, **crz_info):
     pk = packer()
     CI = car_interface(alpha_long)
     ret = None
     for i in range(2):  # CANParser registers a message lazily, so the first frame only arms it
-      ret, _ = feed(CI, i, pk.make_can_msg("PEDALS", 0, {"STANDSTILL": 1}))
-    assert ret.cruiseState.standstill is expected
+      msgs = [pk.make_can_msg("PEDALS", 0, {"STANDSTILL": 1}), pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 0})]
+      if alpha_long:
+        msgs.append(pk.make_can_msg("CRZ_INFO", 0, {"ACC_ACTIVE": 1, "COUNTER": i, **crz_info}))
+      ret, _ = feed(CI, i, *msgs)
+    return ret.cruiseState.standstill
+
+  def test_stock_long_reports_the_pcm_bit(self):
+    assert self.standstill(False)
+
+  def test_race_reports_the_radars_hold(self):
+    assert not self.standstill(True)
+    for bit in ("STOPPING", "STOPPING_2", "RESUME_UNLATCHING"):
+      assert self.standstill(True, **{bit: 1}), bit
+
+
+class TestRaceMonitor:
+  """The PCM echoes the accel it accepted in CRZ_EVENTS (0x21F byte 3), so carstate checks that
+  the echo is one of the race frames the panda sent (src 128) and faults ACC when it is not."""
+
+  @staticmethod
+  def drive(CI, secs, race_accel=None, echo=0.5, inhibit=0, start=0, radar_accel=-0.4):
+    pk = packer()
+    ret = None
+    n = int(secs / DT_CTRL)
+    for i in range(start, start + n):
+      echo_now = echo(i) if callable(echo) else echo
+      msgs = [pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 30}),
+              pk.make_can_msg("CRZ_EVENTS", 0, {"ACCEL_CMD_ECHO": echo_now, "CRUISE_INHIBIT": inhibit})]
+      if i % 2 == 0:
+        msgs.append(pk.make_can_msg("CRZ_INFO", 0, {"ACC_ACTIVE": 1, "ACCEL_CMD": radar_accel, "COUNTER": (i // 2) % 16}))
+        if race_accel is not None:
+          msgs.append((CRZ_INFO, mazdacan.create_accel_request(pk, (i // 2 + 1) % 16, race_accel)[1], 128))
+      ret, _ = feed(CI, i, *msgs)
+    return ret, start + n
+
+  def test_radar_fields_parsed(self):
+    CI = car_interface(alpha_long=True)
+    self.drive(CI, 0.1)
+    assert CI.CS.radar_acc_active
+    assert CI.CS.radar_accel == pytest.approx(-0.4, abs=1e-3)
+    assert not CI.CS.radar_hold
+
+  def test_echo_of_our_accel_is_healthy(self):
+    CI = car_interface(alpha_long=True)
+    ret, _ = self.drive(CI, 2.0, race_accel=0.5, echo=0.5)
+    assert not ret.accFaulted
+
+  def test_echo_stuck_on_the_radar_faults_once_enough_frames_are_in(self):
+    CI = car_interface(alpha_long=True)
+    ret, n = self.drive(CI, CarControllerParams.RACE_LOST_MIN_T - 0.1, race_accel=0.5, echo=-0.4)
+    assert not ret.accFaulted
+    ret, n = self.drive(CI, 0.2, race_accel=0.5, echo=-0.4, start=n)
+    assert ret.accFaulted
+    # the echo coming back clears it once the misses fall under the share
+    ret, _ = self.drive(CI, CarControllerParams.RACE_LOST_WINDOW_T, race_accel=0.5, echo=0.5, start=n)
+    assert not ret.accFaulted
+
+  def test_a_partial_loss_faults(self):
+    # a late race frame loses some cycles to the radar: misses in runs far shorter than the window
+    # (PW8G emulation, race 16-19 ms behind the radar) still fault on their share
+    CI = car_interface(alpha_long=True)
+    ret, _ = self.drive(CI, 2.0, race_accel=0.5, echo=lambda i: -0.4 if i % 25 < 10 else 0.5)
+    assert ret.accFaulted
+
+  def test_echo_lag_at_the_start_never_faults(self):
+    # the echo trails the first race frames by up to 60 ms
+    CI = car_interface(alpha_long=True)
+    ret, _ = self.drive(CI, 2.0, race_accel=0.5, echo=lambda i: -0.4 if i < 6 else 0.5)
+    assert not ret.accFaulted
+
+  def test_no_race_frames_never_faults(self):
+    CI = car_interface(alpha_long=True)
+    ret, _ = self.drive(CI, 2.0, echo=-0.4)
+    assert not ret.accFaulted
+
+  def test_inhibit_faults_at_once(self):
+    CI = car_interface(alpha_long=True)
+    ret, _ = self.drive(CI, 0.05, race_accel=0.5, echo=0.5, inhibit=1)
+    assert ret.accFaulted
+
+  def test_stock_long_ignores_the_echo(self):
+    CI = car_interface(alpha_long=False)
+    ret, _ = self.drive(CI, 1.0, race_accel=0.5, echo=-0.4, inhibit=1)
+    assert not ret.accFaulted
+
+  def test_the_radar_frame_gates_can_valid(self):
+    # the race copies it, so a missing or corrupt radar CRZ_INFO is a CAN fault under alpha long
+    state = car_interface(alpha_long=True).can_parsers[Bus.pt].message_states[CRZ_INFO]
+    assert not state.ignore_alive
+    assert not state.ignore_checksum
 
 
 class SteerRateRig:

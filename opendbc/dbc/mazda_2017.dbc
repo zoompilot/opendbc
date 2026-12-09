@@ -520,7 +520,8 @@ BO_ 543 CRZ_EVENTS: 8 XXX
  SG_ CRZ_STARTED : 18|1@0+ (1,0) [0|1] "" XXX
  SG_ CHKSUM : 63|8@0+ (1,0) [0|15] "" XXX
  SG_ PLUS_ONE_CRZ_2 : 19|1@0+ (1,0) [0|1] "" XXX
- SG_ ACCEL_CMD_LOW_RES : 29|8@0- (1,0) [0|255] "" XXX
+ SG_ ACCEL_CMD_ECHO : 31|8@0+ (0.0315,-4) [-4|4.0325] "m/s2" XXX
+ SG_ CRUISE_INHIBIT : 38|1@0+ (1,0) [0|1] "" XXX
  SG_ CRZ_SPEED : 7|16@0+ (0.005,-0.5) [0|328] "kph" XXX
  SG_ BRAKE_REQUEST : 37|1@0+ (1,0) [0|1] "" XXX
  SG_ ACCEL_REQUEST : 32|13@0+ (0.0009768009768,-4) [-4|4] "m/s2" XXX
@@ -602,7 +603,7 @@ BO_ 540 CRZ_CTRL: 8 XXX
  SG_ RADAR_LEAD_RELATIVE_DISTANCE : 31|3@0+ (1,0) [0|5] "" XXX
 
 BO_ 539 CRZ_INFO: 8 XXX
- SG_ CTR : 51|4@0+ (1,0) [0|15] "" XXX
+ SG_ COUNTER : 51|4@0+ (1,0) [0|15] "" XXX
  SG_ STOPPING : 42|1@0+ (1,0) [0|1] "" XXX
  SG_ STOPPING_2 : 52|1@0+ (1,0) [0|1] "" XXX
  SG_ RESUME_UNLATCHING : 54|1@0+ (1,0) [0|1] "" XXX
@@ -788,16 +789,12 @@ BO_ 1248 MOB4: 8 XXX
 
 BO_ 1177 RADAR_499_STATIC: 8 XXX
 
-BO_ 1900 RADAR_UDS_RESPONSE: 8 XXX
- SG_ PCI : 7|8@0+ (1,0) [0|255] "" XXX
- SG_ SID : 15|8@0+ (1,0) [0|255] "" XXX
- SG_ SUB : 23|8@0+ (1,0) [0|255] "" XXX
- SG_ NRC : 31|8@0+ (1,0) [0|255] "" XXX
-
 
 
 
 CM_ SG_ 357 GEAR "13P, 26R, 13N, 24D";
+CM_ SG_ 543 ACCEL_CMD_ECHO "the PCM's 8-bit echo of the CRZ_INFO ACCEL_CMD it accepted; 4.0 while the radar is not commanding";
+CM_ SG_ 543 CRUISE_INHIBIT "the PCM's latched radar-cruise inhibit";
 CM_ SG_ 539 CHKSUM "inverted sum of bytes 0-6, excluding the STOPPING and RESUME_UNLATCHING bits";
 CM_ SG_ 539 STOPPING "set while stopping to and holding at standstill; not counted in CHKSUM";
 CM_ SG_ 539 RESUME_UNLATCHING "pulses while releasing the standstill hold on resume; not counted in CHKSUM";

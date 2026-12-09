@@ -40,5 +40,6 @@ ENGAGES_NORMALLY = frozenset({StockEcuState.NOT_NEEDED, StockEcuState.READY, Sto
 OWNED = frozenset({StockEcuState.NOT_NEEDED, StockEcuState.READY})
 
 # Brands whose openpilot longitudinal starts every drive with a takeover: before the car's first
-# report (offroad, the first seconds onroad) the state is known to be not yet owned.
-TAKEOVER_BRANDS = frozenset({"mazda"})
+# report (offroad, the first seconds onroad) the state is known to be not yet owned. None today:
+# Mazda's radar race (mazda.h) leaves the radar in charge of engagement.
+TAKEOVER_BRANDS: frozenset[str] = frozenset()

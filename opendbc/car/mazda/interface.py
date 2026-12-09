@@ -5,6 +5,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
+from opendbc.car.mazda.mazdacan import crz_info_accel
 from opendbc.car.mazda.radar_interface import RadarInterface
 from opendbc.car.mazda.values import DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
   TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
@@ -16,11 +17,6 @@ class CarInterface(CarInterfaceBase):
   CarState = CarState
   CarController = CarController
   RadarInterface = RadarInterface
-
-  def __init__(self, CP, CP_SP):
-    CarInterfaceBase.__init__(self, CP, CP_SP)
-    # The controller runs the radar session; carstate reads its outcome on the next update.
-    self.CS.radar_session = self.CC.radar_session
 
   @staticmethod
   def configure_torque_tune(candidate, tune, steering_angle_deadzone_deg=0.0):
@@ -60,18 +56,16 @@ class CarInterface(CarInterfaceBase):
       ret.minSteerSpeed = LKAS_LIMITS.DISABLE_SPEED * CV.KPH_TO_MS
       ret.flags |= MazdaFlags.LEGACY_FW_EPS.value
 
-    # Alpha-long silences the radar and stands in for it, so it needs the radar's dialect,
-    # not its tracks: offer it wherever the platform's radar speaks the 2022 family dialect
-    # (its DBC claims a radar bus) or the detected radar is the G46L whose own replay exists.
-    # The EPS gate stays: a stock older EPS cuts lateral below 45 kph, so stop-and-go would
-    # run unsteered.
+    # Alpha long races the live radar's CRZ_INFO (mazda.h, mazda_race_build): the radar keeps
+    # engagement, the dash, the standstill hold and the camera's AEB inputs, and openpilot keeps its
+    # tracks. Offered wherever the platform has an MRCC radar. The EPS gate stays: a stock older EPS
+    # cuts lateral below 45 kph, so stop-and-go would run unsteered.
     ret.alphaLongitudinalAvailable = steer_to_zero and (Bus.radar in DBC[candidate] or g46l_radar)
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
     if ret.openpilotLongitudinalControl:
-      ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.LONG.value
-      # The car owns engagement and preserves its setpoint through radar teardown.
+      ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.RADAR_RACE.value
+      # Stock MRCC owns engagement and the setpoint; openpilot owns the accel number.
       ret.pcmCruise = True
-      ret.radarUnavailable = True
       ret.stopAccel = -1.0  # stock MRCC standstill command, raw -1024
       # Gas responds in 0-0.2 s, the friction brake in 0.75-0.85 s.
       ret.longitudinalActuatorDelay = 0.5
@@ -113,15 +107,20 @@ class CarInterface(CarInterfaceBase):
     return ret
 
   def update(self, can_packets):
-    """Latch the camera's last CAM_LANEINFO payload and staleness: carstate's freshness and the white-wheel HUD gate."""
+    """Latch the camera's last CAM_LANEINFO payload and staleness (carstate's freshness and the white-wheel
+    HUD gate), and collect the race frames the panda put on the wire (CRZ_INFO echoed back as src 128)."""
     # card sends [(t, frames), ...]; the model tests send one bare (t, frames) tuple. CANParser.update takes both.
     if can_packets and not isinstance(can_packets[0], (list, tuple)):
       can_packets = [can_packets]
     raw, received = self.CS.cam_laneinfo_raw, False
+    race_accels = []
     for _t, frames in can_packets:
       for addr, dat, src in frames:
         if addr == 0x440 and src == 2 and len(dat) == 8:
           raw, received = bytes(dat), True
+        elif addr == 0x21B and src == 128 and len(dat) == 8:
+          race_accels.append(crz_info_accel(bytes(dat)))
+    self.CS.race_frames_this_update = race_accels
     self.CS.cam_laneinfo_raw = raw
     self.CS.cam_laneinfo_stale_frames = 0 if received else self.CS.cam_laneinfo_stale_frames + 1
     return super().update(can_packets)

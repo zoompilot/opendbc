@@ -116,7 +116,7 @@ class MadsCarController:
     self.mads_white_hud_off_frames = 0
     self.mads_white_hud_on_bus = False
 
-  def update_mrcc_cleanup(self, CC, CC_SP, CS, handback_active: bool):
+  def update_mrcc_cleanup(self, CC, CC_SP, CS):
     # Undo the MRCC arm a physical TJA press causes: the wheel's press reaches every bus-0
     # ECU directly, so the button the driver declared as the lateral switch also arms cruise.
     # Answer with the driver's own MRCC master press until raw PEDALS confirms the arm is gone.
@@ -162,7 +162,7 @@ class MadsCarController:
     # stock ECU ownership changes who owns the arm.
     driver_activity = (CS.cancel_button or CS.resume_button or CS.accel_button or CS.decel_button or
                        CS.mrcc_button or CS.distance_button)
-    if driver_activity or handback_active or CC_SP.stockEcuHandBack:
+    if driver_activity or CC_SP.stockEcuHandBack:
       self.mrcc_undo_pending = False
       return can_sends
 
@@ -198,7 +198,7 @@ class MadsCarController:
 
     return can_sends
 
-  def update_white_hud(self, CC, CC_SP, CS, handback_active: bool) -> bool:
+  def update_white_hud(self, CC, CC_SP, CS) -> bool:
     """Whether the alert frame carries the white wheel.
 
     On a TJA-declared car with MADS active and cruise fully off, the white-wheel TJA=2 state
@@ -207,8 +207,7 @@ class MadsCarController:
     closed, and a white wheel HUD state that became unsafe is withdrawn immediately, outside
     the cadence.
     """
-    session_ambiguous = handback_active or CC_SP.stockEcuHandBack
-    mrcc_off = (not session_ambiguous and not CS.mrcc_armed_raw and
+    mrcc_off = (not CC_SP.stockEcuHandBack and not CS.mrcc_armed_raw and
                 not CS.cruise_available and not CS.cruise_enabled)
 
     # Every button a TJA wheel carries: TJA, MRCC, SET+/-, RES, DISTANCE, plus the
