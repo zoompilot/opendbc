@@ -201,15 +201,13 @@ ANGLE_MODEL_PLATFORM = "MAZDA_CX5_2022"
 # needs, which steers a little early, never later than the plan [inferred: a delay assumed short of the real one is the
 # phase lag that makes the model's closed loop weave].
 # - r5 (BUILD 0x0A): 0.33, measured as above.
-# - r8n (BUILD 0x0C): STEER_ACTUATOR_DELAY_R8N, carried over from r8k and not measured or simulated for r8n. r8k's
-#   [simulated, eps_angle control/receiver_261 delay_r8k.py: target to THETA, lagd's NCC form]: 0.075-0.12 s at 90-130
-#   km/h (kv is 0 from 60 km/h), 0.27 s at 70 km/h, 0.30-0.36 s at 35-50 km/h on the logged 70 km/h target, 0.18 s on
-#   town lane keeping and 0.08 s on town curves. The same harness puts r5 at 0.48-0.50 s at 90-108 km/h against 0.33
-#   measured, so it reads long by about a third. lagd measures only above 80 km/h (its MIN_VEGO); below, the fixed number
-#   is all there is. 0.20 is the middle of 0.12-0.27, kept on the long side, uncertainty about +-0.08 s. r8n's own
-#   number (more kv at low speed, a higher wheel-speed cap) replaces it here.
+# - r8n (BUILD 0x0C): STEER_ACTUATOR_DELAY_R8N, re-measured for r8n in simulation on the refitted plant: 0.20 s, +-0.06
+#   [simulated; not measured on a car], the same as r8k's simulated figure it first carried over (eps_angle
+#   control/receiver_261 delay_r8k.py: target to THETA, lagd's NCC form; that harness put r5 about a third long against
+#   its measured 0.33). lagd measures only above 80 km/h (its MIN_VEGO); below, the fixed number is all there is. An
+#   on-car measurement replaces it.
 STEER_ACTUATOR_DELAY = 0.33
-STEER_ACTUATOR_DELAY_R8N = 0.20   # carried over from r8k, not yet re-measured for r8n
+STEER_ACTUATOR_DELAY_R8N = 0.20   # re-measured in simulation for r8n (+-0.06 s), not measured on a car
 FIRMWARE_STEER_DELAYS = {
   (0x0A, CAL_ID_R5): 0.33,
   (0x0C, CAL_ID_R8N): STEER_ACTUATOR_DELAY_R8N,

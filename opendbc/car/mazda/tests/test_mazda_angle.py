@@ -2181,7 +2181,7 @@ class TestFirmwareDelay:
     assert all(0. < d <= angle.STEER_ACTUATOR_DELAY for d in angle.FIRMWARE_STEER_DELAYS.values())
 
   def test_values(self):
-    # r5 keeps the number it was measured with; r8n carries r8k's simulated 0.20 over until its own is known
+    # r5 keeps the number it was measured with; r8n's is its simulated 0.20 (not measured on a car)
     assert angle.FIRMWARE_STEER_DELAYS[(0x0A, 0xF272)] == 0.33
     assert angle.FIRMWARE_STEER_DELAYS[(0x0C, 0x7D80)] == angle.STEER_ACTUATOR_DELAY_R8N == 0.20
 
