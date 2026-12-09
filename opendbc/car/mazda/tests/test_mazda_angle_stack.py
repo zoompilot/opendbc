@@ -90,7 +90,7 @@ class AngleEpsCar(SimCar):
     self.engine_data_lost = False   # 0x202 stops (spec22 ERRATA E4): the EPS holds its last speed
     self.held_kph = None            # the EPS's speed from the last 0x202, while it is lost
     self.lost_frames = 0
-    self.cal_id = 0x5F86            # the IDENT page's CAL_ID: cal_fd_r5, on the allow-list
+    self.cal_id = angle.CAL_ID_R5   # the IDENT page's CAL_ID: cal_target_r5, build 0x0A's pair
     self.build = angle.BUILD_IDS[0]  # the IDENT page's BUILD
     # the stock LKAS gate around the angle loop (the EPS's state 6): left below 0.5 km/h of its 0x202 speed, entered again
     # after 750 ticks (3.0 s) in a row at 1.0 km/h or more [read in the KSD5 listing, 0x4AD14 / 0x4AC54, by the eps_angle

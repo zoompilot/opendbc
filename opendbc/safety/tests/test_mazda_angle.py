@@ -11,8 +11,8 @@ mazda.h with MAZDA_PARAM_ANGLE: the angle EPS (wire protocol M1, opendbc car/maz
 CX-5 2022 vehicle model at speed - 1 m/s (3.6 m/s^2, 3.6 m/s^3), 250 deg/s, the EPS's 470 deg cap, and is
 gated on telemetry layout 4: the latest fresh 0x6B2 (the second of an unbroken counter sequence or later;
 counter 0 starts one, next(c) = c % 15 + 1) at most 36 ms old, showing ARMED, REF_LATCHED and no FAULT, and
-no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with a listed BUILD (0x0A, 0x0B, 0x0C)
-and a listed CAL_ID (spec revisions 2.5.3, 2.5.4 and 2.6.1), and no 0x6B3 this mode does not speak (sticky); and a fresh
+no later good 0x6B2 with any of them wrong or with counter 0; a 0x6B3 IDENT page with a listed (BUILD, CAL_ID) pair
+((0x0A, 0xF272) revision 2.5.3 r5, (0x0C, 0x7D80) revision 2.6.x r8n), and no 0x6B3 this mode does not speak (sticky); and a fresh
 0x082.
 No 0x243 repeats the counter of the last one on the bus.
 0x6B2 / 0x6B3 are not rx checks: their absence keeps DRIVE out and nothing else.
@@ -43,7 +43,8 @@ ANGLE = MazdaSafetyFlags.ANGLE
 TORQUE_PARAMS = (0, MazdaSafetyFlags.EPS_HW, MazdaSafetyFlags.EPS_HW | MazdaSafetyFlags.LONG)
 DT_US = 10000  # 100 Hz
 RATE_MAX = 25  # 0.1 deg per frame, mazda.h MAZDA_ANGLE_RATE_MAX: 250 deg/s
-CAL_ID = 0x5F86  # cal_fd_r5: on the allow-list (mazda.h MAZDA_ANGLE_CAL_IDS, angle.CAL_IDS)
+CAL_ID = angle.CAL_ID_R5  # cal_target_r5, build 0x0A's pair (mazda.h MAZDA_ANGLE_FIRMWARES, angle.FIRMWARES)
+PAIR_CAL = dict(list(angle.FIRMWARES))  # a listed build's default IDENT page: its own pair
 
 
 def angle_frame(ctr, mode, target, req=0x800, marker=5, reserved=0, b2=0, p7=0, pc=0, p13=0, low=0, chk=None):
@@ -76,7 +77,7 @@ def fast_bytes(counter, ref_latched=True, fault=False, reason=1, armed=True):
 def slow_bytes(counter=0, page=angle.Page.IDENT, build=angle.BUILD_IDS[0], layout=angle.LAYOUT_VERSION, payload=None):
   """A layout 4 0x6B3; payload is bytes 4-6, by default the IDENT page's build and a CAL_ID."""
   if payload is None:
-    payload = [build, *CAL_ID.to_bytes(2, "big")] if page == angle.Page.IDENT else [0, 0, 0]
+    payload = [build, *PAIR_CAL.get(build, CAL_ID).to_bytes(2, "big")] if page == angle.Page.IDENT else [0, 0, 0]
   return fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF), (page << 5) & 0xFF, 0, 0, *payload])
 
 
@@ -719,38 +720,58 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._gate_case(lambda p=page: (self._fast(), self._slow(page=p), self._fast(), self._fast())), page)
 
   def test_gate_wrong_build_on_ident(self):
-    # 0x07: revision 2.5, 0x08: 2.5.1, 0x09: 2.5.2; 0x0D and anything else after the list
-    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0D, 0x0E, 0x1A, 0x1C, 0x8A, 0xFF):
+    # 0x07: revision 2.5, 0x08: 2.5.1, 0x09: 2.5.2, 0x0B: 2.5.4 (dropped 2026-12-08); 0x0D and anything else after the list
+    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x0E, 0x1A, 0x1C, 0x8A, 0xFF):
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), build)
       # sticky: a right build after a wrong one does not clear it, nor a wrong one after a right one
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), self._slow(), [self._fast() for _ in range(3)])), build)
       self.assertFalse(self._gate_case(lambda b=build: (self._arm(), self._slow(build=b), self._fast())), build)
+      # with either listed calibration
+      for cal_id in angle.CAL_IDS:
+        payload = [build, *cal_id.to_bytes(2, "big")]
+        self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
+                         (hex(build), hex(cal_id)))
 
   def test_gate_listed_builds(self):
-    # the IDENT page's BUILD must be on the list (angle.BUILD_IDS: 0x0A revision 2.5.3, 0x0B revision 2.5.4, 0x0C revision
-    # 2.6.1), each passes
+    # each build of an accepted pair passes with its own calibration (angle.BUILD_IDS: 0x0A revision 2.5.3, 0x0C 2.6.x)
+    self.assertEqual(angle.BUILD_IDS, (0x0A, 0x0C))
     for build in angle.BUILD_IDS:
       self.assertTrue(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), hex(build))
       self.assertTrue(self._gate_case(lambda b=build: (self._arm(), self._slow(build=b), self._fast())), hex(build))
 
   def test_gate_listed_cal_ids(self):
-    # revision 2.5: the IDENT page's CAL_ID must be on the list (angle.CAL_IDS), each of them passes, on every listed build
-    for build in angle.BUILD_IDS:
-      for cal_id in angle.CAL_IDS:
-        payload = [build, *cal_id.to_bytes(2, "big")]
-        self.assertTrue(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
-                        (hex(build), hex(cal_id)))
+    # the IDENT page's (BUILD, CAL_ID) must be an accepted pair (angle.FIRMWARES): exactly r5 on 0x0A and r8n on 0x0C
+    self.assertEqual(set(angle.FIRMWARES), {(0x0A, 0xF272), (0x0C, 0x7D80)})
+    for build, cal_id in angle.FIRMWARES:
+      payload = [build, *cal_id.to_bytes(2, "big")]
+      self.assertTrue(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
+                      (hex(build), hex(cal_id)))
+      self.assertTrue(self._gate_case(lambda p=payload: (self._arm(), self._slow(payload=p), self._fast())), (hex(build), hex(cal_id)))
+
+  def test_gate_cross_and_dropped_pairs(self):
+    # build and calibration are one check: a listed CAL_ID on the other listed build is refused, and so are r8k (0xA07B,
+    # superseded) and cal_fd_r5 (0x5F86, dropped) on either build, sticky like a wrong build
+    for build, cal_id in ((0x0A, 0x7D80), (0x0C, 0xF272), (0x0A, 0xA07B), (0x0C, 0xA07B), (0x0A, 0x5F86), (0x0C, 0x5F86),
+                          (0x0B, 0xF272), (0x0B, 0x5F86)):
+      payload = [build, *cal_id.to_bytes(2, "big")]
+      self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
+                       (hex(build), hex(cal_id)))
+      self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), self._slow(), [self._fast() for _ in range(3)])),
+                       (hex(build), hex(cal_id)))
+      self.assertFalse(self._gate_case(lambda p=payload: (self._arm(), self._slow(payload=p), self._fast())),
+                       (hex(build), hex(cal_id)))
 
   def test_gate_unknown_cal_id(self):
     # any other CAL_ID is refused like a wrong build, and sticky the same way: the revision 2.4 list (0xBC7B, 0x7010,
     # 0x083A), the spec's other v6 blocks it refuses for the car (0xC8A5, 0x5FA9, 0x0E69), a revision 2.3 build (0x4586),
     # FB0 itself (0x5636, dropped by the owner), with w_ref_max 1205 (0xEB42) and as a v7 block (0xDD5E); revision 2.6.x
     # blocks never to be flashed: R8f as v7 and v8 (0xF697, 0xCCB1), r8g (0xFC18), r8kx (0x5DEF), r5 / fd_r5 as v8 (0x862B,
-    # 0x2A2D) and v7 (0xD4EE, 0x791A); one bit off a listed id, 0 and 0xFFFF. On a 2.5 build and on 0x0C alike
+    # 0x2A2D) and v7 (0xD4EE, 0x791A); r8k (0xA07B) and cal_fd_r5 (0x5F86), dropped; one bit off a listed id or a dropped
+    # one, 0 and 0xFFFF. On a 2.5 build and on 0x0C alike
     for build in (0x0A, 0x0C):
       for cal_id in (0x0000, 0x150D, 0x4586, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69, 0x5F87, 0x5F06, 0xDF86, 0xF273,
                      0xF262, 0x5637, 0xD636, 0x5636, 0xEB42, 0xDD5E, 0xF697, 0xCCB1, 0xFC18, 0x5DEF, 0x862B, 0x2A2D, 0xD4EE,
-                     0x791A, 0xA07A, 0xA07F, 0xA0FB, 0x207B, 0xFFFF):
+                     0x791A, 0xA07A, 0xA07F, 0xA0FB, 0x207B, 0xA07B, 0x5F86, 0x7D81, 0x7D00, 0xFD80, 0x7C80, 0xFFFF):
         payload = [build, *cal_id.to_bytes(2, "big")]
         self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
                          (hex(build), hex(cal_id)))

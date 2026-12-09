@@ -36,6 +36,9 @@ TEST_MODULES = (
 )
 
 M = "modes/mazda.h"
+PAIR = "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && (MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id));"
+PAIR_R5 = "    {0x0AU, MAZDA_ANGLE_CAL_ID_R5},   // revision 2.5.3\n"
+PAIR_R8N = "    {0x0CU, MAZDA_ANGLE_CAL_ID_R8N},  // revision 2.6.x\n"
 WHEEL_SPEEDS_RX = ("    {.msg = {{MAZDA_WHEEL_SPEEDS, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, " +
                    ".ignore_quality_flag = true}, { 0 }, { 0 }}},\n")
 # (name, file, original text, mutated text): the original must occur exactly once
@@ -103,33 +106,41 @@ MUTANTS = [
   ("page_last_4", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    4U"),
   ("page_last_6", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    6U"),
   ("page_range_ignored", M, "(page <= MAZDA_ANGLE_PAGE_LAST);", "((page <= MAZDA_ANGLE_PAGE_LAST) || true);"),
-  ("build_ignored_on_ident", M, "status_ok = status_ok && mazda_angle_build_known(msg->data[4]) && mazda_angle_cal_known(cal_id);",
-   "status_ok = status_ok && (mazda_angle_build_known(msg->data[4]) || true) && mazda_angle_cal_known(cal_id);"),
-  ("build_value_rev24", M, "    0x0AU,  // revision 2.5.3\n", "    0x09U,  // revision 2.5.3\n"),
-  ("build_list_extra", M, "    0x0CU,  // revision 2.6.1\n", "    0x0CU,  // revision 2.6.1\n    0x0DU,\n"),
-  ("build_list_first_only", M, "for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_BUILDS) / sizeof(MAZDA_ANGLE_BUILDS[0])); i++) {",
+  # the IDENT page's (BUILD, CAL_ID) pair (2026-12-08: r5 on 0x0A, r8n on 0x0C, checked together)
+  ("build_ignored_on_ident", M, PAIR,
+   "known = known || (((MAZDA_ANGLE_FIRMWARES[i].build == build) || true) && (MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id));"),
+  ("cal_ignored", M, PAIR,
+   "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && ((MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id) || true));"),
+  ("pair_checked_apart", M, PAIR,
+   "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && ((MAZDA_ANGLE_FIRMWARES[0].cal_id == cal_id) || " +
+   "(MAZDA_ANGLE_FIRMWARES[1].cal_id == cal_id)));"),
+  ("firmware_ignored", M, "status_ok = status_ok && mazda_angle_firmware_known(msg->data[4], cal_id);",
+   "status_ok = status_ok && (mazda_angle_firmware_known(msg->data[4], cal_id) || true);"),
+  ("build_value_rev24", M, PAIR_R5, PAIR_R5.replace("0x0AU", "0x09U")),
+  ("build_0b_with_r5", M, PAIR_R5, PAIR_R5.replace("0x0AU", "0x0BU")),
+  ("r8n_on_build_0a", M, PAIR_R8N, PAIR_R8N.replace("0x0CU", "0x0AU")),
+  ("r5_on_build_0c", M, PAIR_R5, PAIR_R5.replace("0x0AU", "0x0CU")),
+  ("build_list_extra", M, PAIR_R8N, PAIR_R8N + "    {0x0DU, MAZDA_ANGLE_CAL_ID_R8N},\n"),
+  ("build_0b_added", M, PAIR_R8N, PAIR_R8N + "    {0x0BU, MAZDA_ANGLE_CAL_ID_R5},\n"),
+  ("pair_list_first_only", M, "for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_FIRMWARES) / sizeof(MAZDA_ANGLE_FIRMWARES[0])); i++) {",
    "for (unsigned int i = 0U; i < 1U; i++) {"),
-  ("build_known_low_nibble", M, "known = known || (MAZDA_ANGLE_BUILDS[i] == build);",
-   "known = known || ((MAZDA_ANGLE_BUILDS[i] & 0x0FU) == (build & 0x0FU));"),
-  # revision 2.4: the CAL_ID allow-list (F12)
-  ("cal_ignored", M, "status_ok = status_ok && mazda_angle_build_known(msg->data[4]) && mazda_angle_cal_known(cal_id);",
-   "status_ok = status_ok && mazda_angle_build_known(msg->data[4]) && (mazda_angle_cal_known(cal_id) || true);"),
-  ("cal_any_listed_byte", M, "known = known || (MAZDA_ANGLE_CAL_IDS[i] == cal_id);",
-   "known = known || ((MAZDA_ANGLE_CAL_IDS[i] & 0xFFU) == (cal_id & 0xFFU));"),
+  ("build_known_low_nibble", M, PAIR,
+   "known = known || (((MAZDA_ANGLE_FIRMWARES[i].build & 0x0FU) == (build & 0x0FU)) && (MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id));"),
+  ("cal_any_listed_byte", M, PAIR,
+   "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && ((MAZDA_ANGLE_FIRMWARES[i].cal_id & 0xFFU) == (cal_id & 0xFFU)));"),
   ("cal_low_byte_read", M, "const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 5, 2);",
    "const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 4, 2);"),
-  ("cal_list_extra", M, "    0xF272U,  // cal_target_r5\n", "    0xF272U,  // cal_target_r5\n    0x150DU,\n"),
-  # revision 2.6.1: build 12 with r8k only; FB0 dropped, r8g / r8kx never listed
-  ("cal_list_fb0_back", M, "    0xA07BU,  // cal_target_r8k (calibration v8, BUILD 0x0C only; owner-pending in the spec)\n",
-   "    0xA07BU,  // cal_target_r8k (calibration v8, BUILD 0x0C only; owner-pending in the spec)\n    0x5636U,\n"),
-  ("cal_list_r8g_added", M, "    0xA07BU,  // cal_target_r8k (calibration v8, BUILD 0x0C only; owner-pending in the spec)\n",
-   "    0xA07BU,  // cal_target_r8k (calibration v8, BUILD 0x0C only; owner-pending in the spec)\n    0xFC18U,\n"),
-  ("cal_list_r8k_dropped", M, "    0xA07BU,  // cal_target_r8k (calibration v8, BUILD 0x0C only; owner-pending in the spec)\n", ""),
-  ("build_list_0c_dropped", M, "    0x0CU,  // revision 2.6.1\n", ""),
-  ("cal_list_first_only", M, "for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_CAL_IDS) / sizeof(MAZDA_ANGLE_CAL_IDS[0])); i++) {",
-   "for (unsigned int i = 0U; i < 1U; i++) {"),
+  ("cal_list_extra", M, PAIR_R8N, PAIR_R8N + "    {0x0AU, 0x150DU},\n"),
+  ("cal_r8n_is_r8k", M, "#define MAZDA_ANGLE_CAL_ID_R8N  0x7D80U", "#define MAZDA_ANGLE_CAL_ID_R8N  0xA07BU"),
+  ("cal_list_r8k_back", M, PAIR_R8N, PAIR_R8N + "    {0x0CU, 0xA07BU},\n"),
+  ("cal_list_fd_r5_back", M, PAIR_R8N, PAIR_R8N + "    {0x0AU, 0x5F86U},\n"),
+  ("cal_list_fb0_back", M, PAIR_R8N, PAIR_R8N + "    {0x0AU, 0x5636U},\n"),
+  ("cal_list_r8g_added", M, PAIR_R8N, PAIR_R8N + "    {0x0CU, 0xFC18U},\n"),
+  ("r8n_dropped", M, PAIR_R8N, ""),
+  ("r5_dropped", M, PAIR_R5, ""),
   ("build_checked_on_every_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
-   "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && mazda_angle_build_known(msg->data[4]);"),
+   "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && mazda_angle_firmware_known(msg->data[4], " +
+   "(uint16_t)GET_BYTES_BE(msg, 5, 2));"),
   ("run_may_start_on_any_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
    "status_ok = status_ok && ((counter != MAZDA_ANGLE_CTR_RESTART) || true);"),
   ("build_ok_from_any_page", M, "} else if (ident) {\n        safety.mazda_angle_build_ok = true;",

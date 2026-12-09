@@ -5,7 +5,7 @@ This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
 In-EPS angle steering for the KSD5 EPS, wire protocol M1 with telemetry layout 4
-(zoompilot-research eps_angle/spec25/protocol_m1.md, revision 2.5; eps_angle/spec26, revision 2.6.1, the same wire).
+(zoompilot-research eps_angle/spec25/protocol_m1.md, revision 2.5; eps_angle/spec26, revision 2.6.x, the same wire).
 
 openpilot sends a target steering angle in the existing LKAS frame 0x243 and a position loop inside the
 modified EPS turns it into torque. The EPS answers with 0x6B2 and 0x6B3, both every 3rd EPS tick (12 ms),
@@ -19,7 +19,7 @@ The contract with the EPS:
   frame of its sequence or later; counter 0 drops all freshness and the engage hold and starts them again
   (the second 0 of a run is the same restart).
 - STANDBY (mode 1), target = the wheel angle (0x082), until a fresh 0x6B2 shows ARMED, REF_LATCHED and no FAULT,
-  and a 0x6B3 IDENT page shows a BUILD and a CAL_ID on this side's lists (every 0x6B3: LAYOUT 4).
+  and a 0x6B3 IDENT page shows a (BUILD, CAL_ID) pair on this side's list (every 0x6B3: LAYOUT 4).
   STANDBY_HOLD_FRAMES of that, answered with NO_REQUEST, are kept as an extra on top of ARMED.
 - openpilot's own check of the EPS's latched reference (RefCheck): THETA (0x6B2) against 0x082. No DRIVE
   until a still-wheel estimate of the latched offset exists and is small, and none while |THETA - 0x082 -
@@ -58,41 +58,32 @@ DEG_TO_CAN = 10
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
 SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-# The EPS builds this code speaks to, 0x6B3 page IDENT, oldest first and without gaps (mazda.h MAZDA_ANGLE_BUILDS, the
-# same list, checked by test): 0x0A revision 2.5.3, 0x0B revision 2.5.4 and 0x0C revision 2.6.1. 2.5.4 changed one
-# thing, a busy 0x6B2 hands its counter back (spec25 ERRATA J1): no wire, layout, calibration format or CAL_ID change.
-# Its counters are only ever more continuous than 0x0A's, which this side already reads (one missed frame keeps a
-# sequence), and freshness stays judged by arrival age, so both builds run under the same rules. 0x0C changes the EPS's
-# loop law (spec26 ERRATA K1, the R8 law, and L1, the kv target-rate feed-forward) and its calibration format (v8): no
-# wire or layout change, the same reasons, counters and pages, and every telemetry field keeps its meaning (I_TERM and
-# D_PRE now come from the R8 law, D_PRE with the kv term in it; this side only logs them). BUILD 0x0C was first given to
-# revision 2.6.0 (calibration v7), which never left the bench; a 2.6.1 EPS refuses a v7 block and a 2.5.x EPS a v8
-# block (REASON 10 CAL_INVALID, its own check), so a listed CAL_ID only arrives from the build its block was made for.
-# Any other build is refused for good (Cause.BUILD_OLD below the first, BUILD_NEW above the last). A new build is a new
-# entry here and there, in the same change.
-BUILD_IDS = (0x0A, 0x0B, 0x0C)
+# The EPS firmwares DRIVE is allowed with, as (BUILD, CAL_ID) pairs from the 0x6B3 IDENT page (mazda.h
+# mazda_angle_firmware_known, the same pairs, checked by test). CAL_ID is the CRC-16/CCITT-FALSE of the calibration
+# block (spec consts.cal_id_of), so a pair pins both the code and the tune openpilot steers with (review F12). Build and
+# calibration are checked together: a listed CAL_ID on the other listed build is refused (Cause.CAL_UNKNOWN), and so is
+# any other build (Cause.BUILD_OLD below the first, BUILD_NEW above the last, BUILD between) or calibration. A new
+# firmware is a new pair here and there, and its delay in FIRMWARE_STEER_DELAYS, in the same change.
+# - 0x0A, revision 2.5.3 (spec25, calibration v6): cal_target_r5, the firmware on the tester's car.
+# - 0x0C, revision 2.6.x (spec26, calibration v8; the final revision keeps the build byte): cal_target_r8n, owner-confirmed
+#   2026-12-08 (eps_angle DECISIONS.md): cal_target_r8k with w_ref_max 4819, kv_q16 [6400, 6400, 4800, 0, 0, 0] and
+#   kv_sat 450. 0x0C changes the EPS's loop law (spec26 ERRATA K1 and L1) and calibration format, not the wire: the same
+#   reasons, counters and pages, every telemetry field keeping its meaning (I_TERM and D_PRE come from the R8 law; this
+#   side only logs them).
+# Dropped 2026-12-08, refused again: cal_fd_r5 (0x5F86), BUILD 0x0B (revision 2.5.4) and cal_target_r8k (0xA07B, never
+# off the bench, superseded by r8n).
+CAL_ID_R5 = 0xF272
+# r8n's CAL_ID: the spec26 serialiser's for the block above, the value the firmware build reports. A different build
+# report is corrected here and in mazda.h MAZDA_ANGLE_CAL_ID_R8N.
+CAL_ID_R8N = 0x7D80
+FIRMWARES = {
+  (0x0A, CAL_ID_R5): "cal_target_r5",
+  (0x0C, CAL_ID_R8N): "cal_target_r8n",
+}
+BUILD_IDS = tuple(sorted({build for build, _ in FIRMWARES}))
+CAL_IDS = {cal_id: name for (_, cal_id), name in FIRMWARES.items()}
 LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
-# The calibrations DRIVE is allowed with, by CAL_ID (0x6B3 page IDENT: the CRC-16/CCITT-FALSE of the calibration block,
-# spec consts.cal_id_of). Two images with the same BUILD and CAL_ID have the same code and calibration (protocol_m1.md
-# section 5), so this list is what pins the tune openpilot steers with (review F12). An EPS reporting any other CAL_ID
-# never gets DRIVE (steerFaultPermanent, Cause.CAL_UNKNOWN), and neither does the panda (mazda.h MAZDA_ANGLE_CAL_IDS,
-# the same list, checked by test). A new calibration is a new entry here and there, in the same change.
-# Revision 2.5 (spec25 cal_sources.py, calibration v6, BUILD 0x0A and 0x0B; test_mazda_angle.py recomputes them from
-# the spec when it is beside this repo): cal_fd_r5 and cal_target_r5, owner-confirmed (confirmed_cals.py, DECISIONS.md
-# 2026-12-07), both seed_n 125. Every CAL_ID changed with layout v6, so no 2.4 block is on the list. FB0 (0x5636) was
-# dropped by the owner on 2026-12-08 and is refused again.
-# Revision 2.6.1 (spec26 cal_sources.py, calibration v8, BUILD 0x0C only): cal_target_r8k (r8g + kv 12 sat 300,
-# w_ref_max 300 deg/s, eps_angle/control/kv_merge), listed ahead of the spec: it is owner-pending there, so the for-car
-# test fails until the owner's confirmation is recorded. Only the one calibration that may be flashed is listed; r8g
-# (0xFC18), r8kx (0x5DEF) and R8f in either format (0xF697 v7, 0xCCB1 v8) stay refused. Adding one is three entries in
-# the same change: here, in mazda.h MAZDA_ANGLE_CAL_IDS, and its steering delay in FIRMWARE_STEER_DELAYS below.
-# The list says which blocks this code accepts, not that any image is ready (the builder's proof stamp is still needed).
-CAL_IDS = {
-  0x5F86: "cal_fd_r5",
-  0xF272: "cal_target_r5",
-  0xA07B: "cal_target_r8k",
-}
 
 
 class Page(IntEnum):
@@ -140,7 +131,7 @@ class Cause(IntEnum):
   """Why DRIVE is not available, for logs and a user-facing alert (AngleFeedback.cause, AngleSender.cause)."""
   NONE = 0
   NO_TELEMETRY = 1        # no fresh 0x6B2 (stock mode, a call gap, a new run, lost frames)
-  BUILD = 2               # no IDENT page yet, or a build / layout this code does not speak
+  BUILD = 2               # no IDENT page yet, or a build / layout this code does not speak (a build between listed ones)
   EPS_FAULT = 3           # FAULT, or ARMED 0 / a gross THETA vs 0x082 mismatch
   ANGLE_INVALID = 4       # REF_LATCHED 0: the EPS has no angle reference yet
   SPEED_INVALID = 5       # reason 11 / SPEED_BAD: the EPS does not trust its speed (not a fault)
@@ -153,7 +144,7 @@ class Cause(IntEnum):
   NOT_RUNNING = 12        # the EPS never reported STEERING after DRIVE
   CALL_GAP = 13           # reason 12: the EPS detected a call gap it did not predict and restarted its run (re-arm)
   STATE_FAULT = 14        # reason 13: the EPS found its own state corrupt and re-initialises (logged; STANDBY re-arms)
-  CAL_UNKNOWN = 15        # an IDENT page with a CAL_ID not in CAL_IDS: never DRIVE (permanent)
+  CAL_UNKNOWN = 15        # an IDENT page whose (BUILD, CAL_ID) is not in FIRMWARES: never DRIVE (permanent)
   TRACKING = 16           # this side's tracking monitor tripped: STANDBY, no DRIVE for TRACK_BLOCK_S (temporary)
   BUILD_OLD = 17          # an IDENT page with a BUILD older than BUILD_IDS: the EPS needs this side's firmware
   BUILD_NEW = 18          # an IDENT page with a BUILD newer than BUILD_IDS: this side needs the EPS's software
@@ -202,29 +193,26 @@ ANGLE_MODEL_PLATFORM = "MAZDA_CX5_2022"
 # best-correlated windows (median 0.533, p10-p90 0.525-0.54); the EPS's slow-band stick-slip adds to the 0.2 s it takes at
 # 0.15-2 Hz. Their NCC peaks at 0.94, under lagd's 0.95, so lagd holds this start value rather than learning one.
 # The delay is the firmware's, not the car's: F188 is the same for every build, so CarParams (built before any telemetry)
-# cannot tell r5 from r8k. FIRMWARE_STEER_DELAYS holds each firmware's number by the (BUILD, CAL_ID) its IDENT page
-# reports, AngleFeedback.steer_actuator_delay reads it once an IDENT page both lists accept has arrived (before DRIVE
-# can start), carStateSP carries it, and lagd starts from it in place of CarParams' (openpilot sunnypilot/livedelay). The
-# CarParams value is the longest of them, so until the firmware is known, and on any openpilot side that does not read
-# the field, the delay is the long one: the plan is taken further ahead than a faster firmware needs, which steers a
-# little early, never later than the plan [inferred: a delay assumed short of the real one is the phase lag that makes
-# the model's closed loop weave].
-# - r5 (BUILD 0x0A / 0x0B): 0.33, measured as above.
-# - r8k (BUILD 0x0C, spec 2.6.1) [simulated, eps_angle control/receiver_261 delay_r8k.py: target to THETA, lagd's NCC
-#   form]: 0.075-0.12 s at 90-130 km/h (r8_merge's 0.10 for R8f holds there: kv is 0 from 60 km/h), 0.27 s at 70 km/h,
-#   0.30-0.36 s at 35-50 km/h on the logged 70 km/h target, 0.18 s on town lane keeping and 0.08 s on town curves (the
-#   measured large-angle plant). The same harness puts r5 at 0.48-0.50 s at 90-108 km/h against 0.33 measured, so it
-#   reads long by about a third. lagd measures only above 80 km/h (its MIN_VEGO), where its NCC may clear 0.95 on r8k
-#   (0.997 simulated); below, the fixed number is all there is. 0.20 is the middle of 0.12-0.27, the range below 80 km/h
-#   with and without that correction, kept on the long side; uncertainty about +-0.08 s there, and about 0.1 s too long
-#   on the highway until lagd learns. An on-car measurement replaces it.
+# cannot tell r5 from r8n. FIRMWARE_STEER_DELAYS holds each firmware's number by the (BUILD, CAL_ID) its IDENT page
+# reports, AngleFeedback.steer_actuator_delay reads it once an IDENT page with a pair in FIRMWARES has arrived (before
+# DRIVE can start), carStateSP carries it, and lagd starts from it in place of CarParams' (openpilot
+# sunnypilot/livedelay). The CarParams value is the longest of them, so until the firmware is known, and on any openpilot
+# side that does not read the field, the delay is the long one: the plan is taken further ahead than a faster firmware
+# needs, which steers a little early, never later than the plan [inferred: a delay assumed short of the real one is the
+# phase lag that makes the model's closed loop weave].
+# - r5 (BUILD 0x0A): 0.33, measured as above.
+# - r8n (BUILD 0x0C): STEER_ACTUATOR_DELAY_R8N, carried over from r8k and not measured or simulated for r8n. r8k's
+#   [simulated, eps_angle control/receiver_261 delay_r8k.py: target to THETA, lagd's NCC form]: 0.075-0.12 s at 90-130
+#   km/h (kv is 0 from 60 km/h), 0.27 s at 70 km/h, 0.30-0.36 s at 35-50 km/h on the logged 70 km/h target, 0.18 s on
+#   town lane keeping and 0.08 s on town curves. The same harness puts r5 at 0.48-0.50 s at 90-108 km/h against 0.33
+#   measured, so it reads long by about a third. lagd measures only above 80 km/h (its MIN_VEGO); below, the fixed number
+#   is all there is. 0.20 is the middle of 0.12-0.27, kept on the long side, uncertainty about +-0.08 s. r8n's own
+#   number (more kv at low speed, a higher wheel-speed cap) replaces it here.
 STEER_ACTUATOR_DELAY = 0.33
+STEER_ACTUATOR_DELAY_R8N = 0.20   # carried over from r8k, not yet re-measured for r8n
 FIRMWARE_STEER_DELAYS = {
-  (0x0A, 0x5F86): 0.33,   # cal_fd_r5
-  (0x0A, 0xF272): 0.33,   # cal_target_r5
-  (0x0B, 0x5F86): 0.33,
-  (0x0B, 0xF272): 0.33,
-  (0x0C, 0xA07B): 0.20,   # cal_target_r8k
+  (0x0A, CAL_ID_R5): 0.33,
+  (0x0C, CAL_ID_R8N): STEER_ACTUATOR_DELAY_R8N,
 }
 # steerLimitTimer: how long latcontrol_angle's 2.5 deg desired-vs-measured error must last (above 5 m/s, not while
 # steeringPressed) before openpilot calls the steering saturated. Chosen from the tuned loop's simulated tracking error
@@ -606,8 +594,8 @@ class AngleFeedback:
     self.build_ok = False             # an IDENT page with a BUILD in BUILD_IDS
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
     self.bad_build: int | None = None # the BUILD of the first IDENT page with another BUILD (same LAYOUT)
-    self.cal_bad = False              # an IDENT page with a CAL_ID not in CAL_IDS: sticky
-    self.firmware: tuple[int, int] | None = None  # (BUILD, CAL_ID) of the latest IDENT page both lists accept
+    self.cal_bad = False              # an IDENT page with a listed BUILD and a pair not in FIRMWARES: sticky
+    self.firmware: tuple[int, int] | None = None  # (BUILD, CAL_ID) of the latest IDENT page with a pair in FIRMWARES
     self.cal_invalid = False          # any 0x6B2 with reason CAL_INVALID (R3): sticky (the EPS never clears it)
     self.protocol_bad = False         # a reason-12 0x6B2 with counter not 0 or ARMED 1: sticky
     self.call_gaps = 0                # 0x6B2 with reason CALL_GAP / STATE_FAULT this ignition, for logs
@@ -711,14 +699,14 @@ class AngleFeedback:
           self.bad_build = slow["build"]   # the first one, for the alert: older or newer than this side
       elif slow["page"] == Page.IDENT:
         self.build_ok = True
-        if slow["cal_id"] not in CAL_IDS:
+        if (slow["build"], slow["cal_id"]) not in FIRMWARES:
           self.cal_bad = True
         elif (slow["build"], slow["cal_id"]) != self.firmware:
           # the firmware the steering delay is chosen for (steer_actuator_delay), logged once per change
           self.firmware = (slow["build"], slow["cal_id"])
           delay = FIRMWARE_STEER_DELAYS.get(self.firmware)
           (carlog.info if delay is not None else carlog.warning)(
-            {"event": "mazdaAngleEpsFirmware", "build": slow["build"], "cal_id": slow["cal_id"], "cal": CAL_IDS[slow["cal_id"]],
+            {"event": "mazdaAngleEpsFirmware", "build": slow["build"], "cal_id": slow["cal_id"], "cal": FIRMWARES[self.firmware],
              "steer_actuator_delay": delay, "car_params_delay": STEER_ACTUATOR_DELAY})
       elif slow["page"] == Page.SPEED:
         self.speed, self.speed_ns, self.speed_new = slow, t, True
@@ -805,7 +793,7 @@ class AngleFeedback:
   @property
   def steer_actuator_delay(self) -> float | None:
     """The steering delay of the firmware the EPS reports (FIRMWARE_STEER_DELAYS by its IDENT page's BUILD and CAL_ID), or
-    None: before an IDENT page both lists accept, after anything that refuses DRIVE for good, or for a listed pair the
+    None: before an IDENT page with a pair in FIRMWARES, after anything that refuses DRIVE for good, or for a listed pair the
     table has no number for. None leaves CarParams' STEER_ACTUATOR_DELAY, the longest, in force."""
     if self.firmware is None or self.permanent_fault:
       return None
@@ -876,7 +864,7 @@ class AngleFeedback:
   @property
   def cause(self) -> Cause:
     """The first reason, in this order, that DRIVE is not available on the feedback's side; NONE if it is."""
-    if self.bad_build is not None:
+    if self.bad_build is not None and not BUILD_IDS[0] <= self.bad_build <= BUILD_IDS[-1]:
       # the EPS's software and this side's are from different revisions: which one to update
       return Cause.BUILD_OLD if self.bad_build < BUILD_IDS[0] else Cause.BUILD_NEW
     if self.protocol_bad:

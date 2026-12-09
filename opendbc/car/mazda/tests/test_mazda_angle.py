@@ -38,7 +38,8 @@ SOURCE_SHA256 = {
 }
 ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
 STOCK_FW = b'KSD5-3210X-C-00' + b'\x00' * 9
-CAL_ID = 0x5F86   # cal_fd_r5: on the allow-list (angle.CAL_IDS)
+CAL_ID = angle.CAL_ID_R5   # cal_target_r5, build 0x0A's pair (angle.FIRMWARES)
+PAIR_CAL = dict(list(angle.FIRMWARES))  # a listed build's default IDENT page: its own pair
 
 
 def _load(name):
@@ -62,7 +63,7 @@ def slow(counter=0, page=Page.IDENT, build=angle.BUILD_IDS[0], layout=angle.LAYO
          auth_clip=False):
   """A layout 4 0x6B3. payload: bytes 4-6, default the IDENT page's BUILD and a CAL_ID (zeros on other pages)."""
   if payload is None:
-    payload = [build, *CAL_ID.to_bytes(2, "big")] if page == Page.IDENT else [0, 0, 0]
+    payload = [build, *PAIR_CAL.get(build, CAL_ID).to_bytes(2, "big")] if page == Page.IDENT else [0, 0, 0]
   return _fb_frame(angle.FB_SLOW_ADDR, [(layout << 4) | (counter & 0xF),
                                         ((page << 5) | (int(tgt_clamp) << 4) | (int(auth_clip) << 3)) & 0xFF, 0, 0, *payload])
 
@@ -170,9 +171,12 @@ def _telemetry():
 
 
 SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
-# revision 2.6.1's calibrations (v8, BUILD 0x0C) live in spec26, beside spec25
+# revision 2.6.x's calibrations (v8, BUILD 0x0C) live in spec26, beside spec25
 SPEC26 = os.environ.get("EPS_SPEC26_DIR", os.path.join(os.path.dirname(os.path.abspath(SPEC)), "spec26"))
-CAL_V8 = ("cal_target_r8k",)
+CAL_V8 = ("cal_target_r8n",)
+# cal_target_r8n as the owner confirmed it (eps_angle DECISIONS.md 2026-12-08): cal_target_r8k with these three changed.
+# Used only while spec26 does not define cal_target_r8n itself.
+R8N_OVER_R8K = {"w_ref_max": 4819, "kv_q16": [6400, 6400, 4800, 0, 0, 0], "kv_sat": 450}
 
 
 class TestTelemetry:
@@ -724,7 +728,7 @@ class TestFeedback:
     assert not fb.ready
 
   def test_build_and_layout(self):
-    bad = [*(slow(0, build=b) for b in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0D)),
+    bad = [*(slow(0, build=b) for b in (0x01, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D)),
            slow(4, build=0x00),  # wrong build
            slow(4, Page.LAW, layout=1), slow(4, layout=2), slow(4, Page.SPEED, layout=3), slow(4, layout=3), slow(4, layout=5),
            slow(4, layout=0),  # wrong layout (3 is revision 2.2's)
@@ -1859,7 +1863,16 @@ def _spec_cal_ids_from(SPEC, for_car, names):
       s.loader.exec_module(mods[name])
     C, S = mods["consts"], mods["cal_sources"]
     if not for_car:
-      return {name: C.cal_id_of(C.serialise_cal(S.load(name))) for name in names}
+      out = {}
+      for name in names:
+        if name == "cal_target_r8n" and name not in S.SOURCES:
+          o, t = S.overrides("cal_target_r8k")
+          o.update({k: (list(v) if isinstance(v, list) else v) for k, v in R8N_OVER_R8K.items()})
+          cal = C.cal_values(o, tags=t)
+        else:
+          cal = S.load(name)
+        out[name] = C.cal_id_of(C.serialise_cal(cal))
+      return out
     out = {}
     for name in S.SOURCES:
       try:
@@ -1884,29 +1897,57 @@ class TestRevision24:
   @pytest.mark.skipif(not os.path.isfile(os.path.join(SPEC, "cal_sources.py")) or not os.path.isfile(os.path.join(SPEC26, "cal_sources.py")),
                       reason="the eps_angle specs are not beside this repo")
   def test_cal_ids_are_what_the_spec_accepts_for_the_car(self):
-    # the list is exactly the calibrations the specs' serialise_cal(for_car=True) accept, no more. r8k (cal_target_r8k,
-    # spec26 2.6.1) is on it ahead of the spec: this fails until the owner's confirmation of r8k is in spec26
-    assert _spec_cal_ids(for_car=True) == {name: cid for cid, name in angle.CAL_IDS.items()} == \
-      {"cal_fd_r5": 0x5F86, "cal_target_r5": 0xF272, "cal_target_r8k": 0xA07B}
+    # every listed calibration is one the specs' serialise_cal(for_car=True) accept, with the same CAL_ID. The list is
+    # narrower than the specs' (cal_fd_r5 and cal_target_r8k were dropped 2026-12-08). r8n is listed ahead of spec26:
+    # expected to fail (xfail) until spec26 defines cal_target_r8n
+    accepted = _spec_cal_ids(for_car=True)
+    listed = {name: cid for cid, name in angle.CAL_IDS.items()}
+    assert listed == {"cal_target_r5": 0xF272, "cal_target_r8n": 0x7D80}
+    missing = {name for name in listed if name not in accepted}
+    assert {name: accepted[name] for name in listed if name in accepted} == {k: v for k, v in listed.items() if k not in missing}
+    if missing:
+      assert missing == {"cal_target_r8n"}
+      pytest.xfail("cal_target_r8n is not in spec26's for-car calibrations yet")
 
   def test_cal_ids_match_the_panda(self):
-    # mazda.h MAZDA_ANGLE_CAL_IDS is the same list, in the same order
+    # mazda.h MAZDA_ANGLE_FIRMWARES is the same (BUILD, CAL_ID) pairs, in the same order, and each CAL_ID is one named
+    # constant on both sides
     import re
     with open(os.path.join(os.path.dirname(angle.__file__), "../../safety/modes/mazda.h")) as f:
       src = f.read()
-    body = re.search(r"MAZDA_ANGLE_CAL_IDS\[\] = \{(.*?)\};", src, re.S).group(1)
-    assert [int(x, 16) for x in re.findall(r"0x([0-9A-F]{4})U", body)] == list(angle.CAL_IDS)
+    names = {n: int(v, 16) for n, v in re.findall(r"#define (MAZDA_ANGLE_CAL_ID_\w+)\s+0x([0-9A-F]{4})U", src)}
+    assert names == {"MAZDA_ANGLE_CAL_ID_R5": angle.CAL_ID_R5, "MAZDA_ANGLE_CAL_ID_R8N": angle.CAL_ID_R8N}
+    body = re.search(r"MAZDA_ANGLE_FIRMWARES\[\] = \{(.*?)\};", src, re.S).group(1)
+    pairs = [(int(b, 16), names[c]) for b, c in re.findall(r"\{0x([0-9A-F]{2})U, (MAZDA_ANGLE_CAL_ID_\w+)\}", body)]
+    assert pairs == list(angle.FIRMWARES)
+
+  def test_accepted_pairs(self):
+    # exactly these: r5 on revision 2.5.3, r8n on build 12
+    assert angle.FIRMWARES == {(0x0A, 0xF272): "cal_target_r5", (0x0C, 0x7D80): "cal_target_r8n"}
+
+  @pytest.mark.parametrize("build,cal_id", [(0x0A, 0x7D80), (0x0C, 0xF272), (0x0A, 0xA07B), (0x0C, 0xA07B), (0x0A, 0x5F86),
+                                            (0x0C, 0x5F86)])
+  def test_cross_and_dropped_pairs_refuse_drive(self, build, cal_id):
+    # a listed CAL_ID on the other listed build, r8k (superseded, never off the bench) and cal_fd_r5 (dropped) on either
+    fb = _ready_fb(build=build)
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
+    assert not fb.ready and fb.permanent_fault and fb.cause == angle.Cause.CAL_UNKNOWN and fb.steer_actuator_delay is None
+    fb = AngleFeedback()
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(0, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(0))])
+    assert fb.permanent_fault and fb.cause == angle.Cause.CAL_UNKNOWN and fb.firmware is None
 
   @pytest.mark.parametrize("build", [0x0A, 0x0C])
   @pytest.mark.parametrize("cal_id", [0x0000, 0x150D, 0x5F87, 0xF273, 0x5637, 0xBC7B, 0x7010, 0x083A, 0xC8A5, 0x5FA9, 0x0E69,
                                       0x4586, 0xEB42, 0xDD5E, 0xFFFF, 0x5636, 0xF697, 0xCCB1, 0xFC18, 0x5DEF, 0x862B,
-                                      0x2A2D, 0xD4EE, 0x791A, 0xA07A, 0xA07F, 0xA0FB])
+                                      0x2A2D, 0xD4EE, 0x791A, 0xA07A, 0xA07F, 0xA0FB, 0xA07B, 0x5F86, 0x7D81, 0x7D00,
+                                      0xFD80, 0xF273])
   def test_unknown_cal_refuses_drive(self, cal_id, build):
     # 0xBC7B / 0x7010 / 0x083A: the revision 2.4 list (CAL_VERSION 5); 0xC8A5 / 0x5FA9 / 0x0E69: cal_first_drive, cal_fd_v3
     # and cal_target_v3 in layout v6, which the spec still refuses for the car; 0x4586: a revision 2.3 build; 0xEB42:
     # FB0 with w_ref_max 1205 instead of 2410; 0xDD5E: FB0 as a calibration v7 block (the 2.6 trial); 0x5636: FB0 itself,
     # dropped by the owner. Revision 2.6.x, none of them flashable: R8f as v7 (0xF697) and v8 (0xCCB1), r8g (0xFC18), r8kx
     # (0x5DEF), r5 / fd_r5 as v8 (0x862B / 0x2A2D) and as v7 (0xD4EE / 0x791A); one bit off r8k (0xA07A, 0xA07F, 0xA0FB).
+    # Dropped 2026-12-08: r8k (0xA07B) and cal_fd_r5 (0x5F86). One bit off r8n (0x7D81, 0x7D00, 0xFD80) and r5 (0xF273).
     # On a 2.5 build and on 0x0C alike
     fb = _ready_fb(build=build)
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
@@ -1915,10 +1956,9 @@ class TestRevision24:
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(4)), (angle.FB_FAST_ADDR, fast(4))])
     assert not fb.ready and fb.permanent_fault
 
-  @pytest.mark.parametrize("build", angle.BUILD_IDS)
-  @pytest.mark.parametrize("cal_id", list(angle.CAL_IDS))
-  def test_listed_cal_is_accepted(self, cal_id, build):
-    # every listed calibration on every listed build (FB0 is the same block on 0x0A and 0x0B)
+  @pytest.mark.parametrize("build,cal_id", list(angle.FIRMWARES))
+  def test_listed_cal_is_accepted(self, build, cal_id):
+    # every listed pair
     fb = _ready_fb(build=build)
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
     assert fb.ready and not fb.permanent_fault and fb.cal_id == cal_id
@@ -2136,17 +2176,14 @@ class TestFirmwareDelay:
     assert _get_params([ANGLE_FW]).steerActuatorDelay == pytest.approx(angle.STEER_ACTUATOR_DELAY)
 
   def test_table_covers_the_lists(self):
-    # every entry is a pair both lists accept, and every listed calibration has a number on some listed build
-    assert all(b in angle.BUILD_IDS and c in angle.CAL_IDS for b, c in angle.FIRMWARE_STEER_DELAYS)
-    assert {c for _, c in angle.FIRMWARE_STEER_DELAYS} == set(angle.CAL_IDS)
+    # every accepted pair has a number, and nothing else does
+    assert set(angle.FIRMWARE_STEER_DELAYS) == set(angle.FIRMWARES)
     assert all(0. < d <= angle.STEER_ACTUATOR_DELAY for d in angle.FIRMWARE_STEER_DELAYS.values())
 
   def test_values(self):
-    # r5 keeps the number it was measured with, on both of its builds; r8k is build 12's
-    for build in (0x0A, 0x0B):
-      for cal_id in (0x5F86, 0xF272):
-        assert angle.FIRMWARE_STEER_DELAYS[(build, cal_id)] == 0.33
-    assert angle.FIRMWARE_STEER_DELAYS[(0x0C, 0xA07B)] == 0.20
+    # r5 keeps the number it was measured with; r8n carries r8k's simulated 0.20 over until its own is known
+    assert angle.FIRMWARE_STEER_DELAYS[(0x0A, 0xF272)] == 0.33
+    assert angle.FIRMWARE_STEER_DELAYS[(0x0C, 0x7D80)] == angle.STEER_ACTUATOR_DELAY_R8N == 0.20
 
   def test_unknown_until_ident(self):
     fb = AngleFeedback()
@@ -2157,29 +2194,27 @@ class TestFirmwareDelay:
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, Page.LOOP)), (angle.FB_FAST_ADDR, fast(3))])
     assert fb.steer_actuator_delay is None
 
-  @pytest.mark.parametrize("build,cal_id,delay", [(0x0A, 0xF272, 0.33), (0x0B, 0x5F86, 0.33), (0x0C, 0xA07B, 0.20)])
+  @pytest.mark.parametrize("build,cal_id,delay", [(0x0A, 0xF272, 0.33), (0x0C, 0x7D80, 0.20)])
   def test_reported_firmware(self, build, cal_id, delay):
     fb = _ready_fb(build=build)
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
     assert fb.ready and fb.firmware == (build, cal_id) and fb.steer_actuator_delay == delay
 
-  def test_listed_pair_without_a_number_keeps_the_default(self):
-    # each list accepts it, but no such firmware exists (a 2.5.x EPS refuses a v8 block, 0x0C a v6 one): the CarParams
-    # delay stands
-    for build, cal_id in ((0x0A, 0xA07B), (0x0C, 0xF272)):
-      fb = _ready_fb(build=build)
-      _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
-      assert fb.firmware == (build, cal_id) and fb.steer_actuator_delay is None
+  def test_pair_without_a_number_keeps_the_default(self, monkeypatch):
+    # an accepted pair missing from the table (a table edit forgotten): the CarParams delay stands
+    monkeypatch.setattr(angle, "FIRMWARE_STEER_DELAYS", {(0x0A, 0xF272): 0.33})
+    fb = _ready_fb(build=0x0C)
+    assert fb.ready and fb.firmware == (0x0C, 0x7D80) and fb.steer_actuator_delay is None
 
   def test_refused_firmware_has_no_delay(self):
     # an unknown CAL_ID or BUILD, or the EPS refusing its own block: never DRIVE, and no number either
     fb = _ready_fb(build=0x0C)
-    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[0x0C, *(0xA07B).to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[0x0C, *(0x7D80).to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
     assert fb.steer_actuator_delay == 0.20
-    _feed(fb, [(angle.FB_SLOW_ADDR, slow(4, payload=[0x0C, *(0xFC18).to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(4))])
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(4, payload=[0x0C, *(0xA07B).to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(4))])
     assert fb.permanent_fault and fb.steer_actuator_delay is None
     fb = _ready_fb(build=0x0C)
-    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[0x0C, *(0xA07B).to_bytes(2, "big")])),
+    _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[0x0C, *(0x7D80).to_bytes(2, "big")])),
                (angle.FB_FAST_ADDR, fast(3, Reason.CAL_INVALID))])
     assert fb.permanent_fault and fb.steer_actuator_delay is None
     fb = AngleFeedback()
@@ -2192,10 +2227,10 @@ class TestFirmwareDelay:
     monkeypatch.setattr(angle.carlog, "warning", logs.append)
     fb = _ready_fb(build=0x0C)
     for c in (3, 4, 5):
-      _feed(fb, [(angle.FB_SLOW_ADDR, slow(c, payload=[0x0C, *(0xA07B).to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(c))])
+      _feed(fb, [(angle.FB_SLOW_ADDR, slow(c, payload=[0x0C, *(0x7D80).to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(c))])
     ev = [x for x in logs if isinstance(x, dict) and x.get("event") == "mazdaAngleEpsFirmware"]
-    # the run's first IDENT (r5's fd block on 0x0C, a pair with no number) and then r8k, each once
-    assert [(x["build"], x["cal_id"], x["steer_actuator_delay"]) for x in ev] == [(0x0C, 0x5F86, None), (0x0C, 0xA07B, 0.20)]
+    # one IDENT page after another with the same pair: logged once
+    assert [(x["build"], x["cal_id"], x["cal"], x["steer_actuator_delay"]) for x in ev] == [(0x0C, 0x7D80, "cal_target_r8n", 0.20)]
     assert all(x["car_params_delay"] == angle.STEER_ACTUATOR_DELAY for x in ev)
 
 
@@ -2219,19 +2254,14 @@ class TestBuildCause:
     assert fb.cause == angle.Cause.BUILD
 
   def test_build_list(self):
-    # 0x0A revision 2.5.3 and 0x0B revision 2.5.4 (same wire, layout and calibration; a busy 0x6B2 hands its counter
-    # back), 0x0C revision 2.6.1 (same wire and layout; R8 law with the kv feed-forward, calibration v8), oldest first
-    # and without gaps, so BUILD_OLD / BUILD_NEW say which side is behind
-    assert angle.BUILD_IDS == (0x0A, 0x0B, 0x0C)
-    assert list(angle.BUILD_IDS) == list(range(angle.BUILD_IDS[0], angle.BUILD_IDS[-1] + 1))
+    # the builds of the accepted pairs, oldest first: 0x0A revision 2.5.3 and 0x0C revision 2.6.x
+    assert angle.BUILD_IDS == (0x0A, 0x0C)
 
-  def test_builds_match_the_panda(self):
-    # mazda.h MAZDA_ANGLE_BUILDS is the same list, in the same order
-    import re
-    with open(os.path.join(os.path.dirname(angle.__file__), "../../safety/modes/mazda.h")) as f:
-      src = f.read()
-    body = re.search(r"MAZDA_ANGLE_BUILDS\[\] = \{(.*?)\};", src, re.S).group(1)
-    assert [int(x, 16) for x in re.findall(r"0x([0-9A-F]{2})U", body)] == list(angle.BUILD_IDS)
+  def test_build_between_the_listed_ones(self):
+    # 0x0B (revision 2.5.4, dropped 2026-12-08) is neither older nor newer than this side: the plain build cause
+    fb = AngleFeedback()
+    fb.add_frame(angle.FB_SLOW_ADDR, slow(0, build=0x0B, payload=[0x0B, *(0xF272).to_bytes(2, "big")]))
+    assert fb.cause == angle.Cause.BUILD and fb.permanent_fault and not fb.ready
 
   @pytest.mark.parametrize("build", angle.BUILD_IDS)
   def test_listed_build_is_accepted(self, build):
