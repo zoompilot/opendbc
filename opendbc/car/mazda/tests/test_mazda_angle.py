@@ -8,7 +8,7 @@ The angle EPS (wire protocol M1), car side: the frame builder against the spec's
 telemetry decode against the spec's own decode, detection, the feedback interlock, openpilot's reference
 check and the sender.
 
-golden_m1/ (BUILD 0x0A, spec25 revision 2.5.3) and golden_m1_b12/ (BUILD 0x0C, spec26 revision 2.6.3) each hold
+golden_m1/ (BUILD 0x0A, spec25 revision 2.5.3) and golden_m1_b12/ (BUILD 0x0C, spec26 revision 2.6.4) each hold
 verbatim copies of the spec's tests/golden/frames_m1.json and logged_243.json (SHA256 below), and telemetry_m1.json
 (layout 4): the 0x6B2 / 0x6B3 streams of that spec's tick vectors as they reach the bus (closing frames included,
 frames can_transmit refused left out) and the spec's own decode of every frame. All come from gen_golden_m1.py; never
@@ -186,7 +186,7 @@ CAL_V8 = ("cal_target_r8n",)
 # on: the busy 0x6B2s handed back, whose rows carry neither frame)
 SET_FACTS = {
   "golden_m1": {"build": 0x0A, "revision": "2.5.3", "streams": 56, "refused": 11, "hand_back": 0},
-  "golden_m1_b12": {"build": 0x0C, "revision": "2.6.3", "streams": 72, "refused": 21, "hand_back": 17},
+  "golden_m1_b12": {"build": 0x0C, "revision": "2.6.4", "streams": 79, "refused": 21, "hand_back": 17},
 }
 
 
@@ -853,9 +853,10 @@ class TestFeedback:
     for c in READY_CTRS:
       _feed(fb, [(angle.FB_FAST_ADDR, fast(c))])
     assert fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.CAL_INVALID
-    fb = _ready_fb()
-    _feed(fb, [(angle.FB_FAST_ADDR, fast(3, Reason.JUMP, fault=True, armed=False))])
-    assert not fb.permanent_fault and not fb.ready
+    for reason in (Reason.PROTOCOL, Reason.JUMP, Reason.STALE, Reason.ANGLE_MISMATCH, Reason.SLEW):   # the latched faults
+      fb = _ready_fb()
+      _feed(fb, [(angle.FB_FAST_ADDR, fast(3, reason, fault=True, armed=False))])
+      assert not fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.EPS_FAULT and fb.reason == reason, reason
 
   def test_mismatch_guard(self):
     fb = _ready_fb()
@@ -1327,7 +1328,7 @@ def rebadge(stream, cal_id=CAL_ID):
   return out
 
 
-# (contract reading, STEERING frames withheld) per golden set, test_steering_frames_allow_drive. 2.6.3 (2.5.4's hand-back)
+# (contract reading, STEERING frames withheld) per golden set, test_steering_frames_allow_drive. 2.6.x (2.5.4's hand-back)
 # withholds none: a busy 0x6B2 hands its counter back, so the sequence never jumps there, and the one refusal that does
 # jump (tick 120, the mailbox free) is one missed frame, which both readings keep
 WITHHELD = {"golden_m1": ((False, 1), (True, 2)), "golden_m1_b12": ((False, 0), (True, 0))}
@@ -2034,9 +2035,11 @@ class TestRevision24:
   def test_spec_streams_by_their_own_cal_id(self, golden_set):
     # unrebadged, every spec stream on an accepted pair is accepted and every other one refused for good. Revision
     # 2.5's vectors all run on calibrations the car side does not list (cal_first_drive in layout v6, 0xC8A5, and test
-    # blocks), and 2.6.3's on its own test blocks and r8k (0xA07B), so every one of them is refused
+    # blocks), and 2.6.4's on its own test blocks and r8k (0xA07B), so every one of them is refused, but for
+    # ticks_slew_pokes, on r8n (0x7D80): accepted, and its reason-14 frames end DRIVE as any latched fault
     data, _ = _telemetry(golden_set)
     listed = refused = 0
+    accepted = []
     for name, stream in data["streams"].items():
       fb = AngleFeedback()
       for _tick, fh, sh in stream:
@@ -2045,10 +2048,15 @@ class TestRevision24:
       if (data["build"], fb.cal_id) in angle.FIRMWARES:
         assert not fb.cal_bad and not fb.permanent_fault, name
         listed += 1
+        accepted.append(name)
       else:
         assert fb.cal_bad and fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.CAL_UNKNOWN, name
         refused += 1
-    assert listed == 0 and refused == len(data["streams"]) == SET_FACTS[golden_set]["streams"]
+    assert accepted == {"golden_m1": [], "golden_m1_b12": ["slew_pokes"]}[golden_set]
+    assert listed + refused == len(data["streams"]) == SET_FACTS[golden_set]["streams"]
+    if accepted:
+      reasons = {angle.decode_fast(_hex(fh))["reason"] for _, fh, _ in data["streams"]["slew_pokes"] if fh is not None}
+      assert Reason.SLEW in reasons
 
   def _engaged(self):
     r = Run()
@@ -2086,6 +2094,20 @@ class TestRevision24:
     assert r.fb.cause == angle.Cause.ANGLE_INVALID
     modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES + 1)]
     assert modes[-1] == angle.MODE_DRIVE and modes.index(angle.MODE_DRIVE) >= angle.REF_OFFSET_SAMPLES
+
+  def test_slew_fault_is_a_latched_eps_fault(self):
+    # revision 2.6.4: reason 14 SLEW (the EPS's slew monitor refused a value and wrote 0) comes as the other latched
+    # faults do, FAULT 1 and ARMED 0 on the ordinary counter: STANDBY at once, an EPS fault, not a permanent one; once
+    # the EPS clears it on a good STANDBY, DRIVE again through the usual hold
+    assert Reason.SLEW == 14 and Reason.SLEW not in angle.DRIVE_REASONS
+    r = self._engaged()
+    assert r.step(reason=Reason.SLEW, fault=True, armed=False)[0] == angle.MODE_STANDBY
+    assert r.s.cause == r.fb.cause == angle.Cause.EPS_FAULT and not r.fb.permanent_fault and not r.fb.eps_ready
+    for _ in range(5):
+      assert r.step(reason=Reason.SLEW, fault=True, armed=False)[0] == angle.MODE_STANDBY
+    modes = [r.step(reason=Reason.NO_REQUEST)[0] for _ in range(angle.STANDBY_HOLD_FRAMES + 5)]
+    assert modes[-1] == angle.MODE_DRIVE and modes.index(angle.MODE_DRIVE) >= angle.STANDBY_HOLD_FRAMES - 1
+    assert r.fb.cause == angle.Cause.NONE and not r.fb.permanent_fault
 
   @pytest.mark.parametrize("reason", [Reason.CALL_GAP, Reason.STATE_FAULT])
   def test_event_reasons_never_keep_drive(self, reason):

@@ -121,6 +121,10 @@ class Reason(IntEnum):
   # revision 2.4: a state word outside its invariant: slot 0, disarmed, both frames at once with the ordinary counter;
   # the block re-initialises on the next call (counter 0, reference re-latch)
   STATE_FAULT = 13
+  # revision 2.6.4: the EPS's own slew monitor refused a slot value (a step above the stock rate, or a broken monitor
+  # pair) and wrote 0. A latched fault like PROTOCOL / JUMP / STALE / ANGLE_MISMATCH: FAULT 1, disarmed, frames at once;
+  # it clears on a good STANDBY (protocol_m1.md 2.6.4 P2). Nothing reason-specific here: FAULT ends DRIVE (EPS_FAULT)
+  SLEW = 14
 
 
 # Reasons under which a DRIVE stream is working as intended

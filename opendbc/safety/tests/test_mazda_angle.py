@@ -791,6 +791,9 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     self.assertFalse(self._gate_case(lambda: (self._arm(), self._slow(counter=0), self._fast_ctr(0, reason=12, armed=False))))
     self.assertFalse(self._gate_case(lambda: (self._arm(), self._slow(counter=0), self._fast_ctr(0, reason=12, armed=True))))
     self.assertFalse(self._gate_case(lambda: (self._arm(), self._fast(reason=13, armed=False))))
+    # revision 2.6.4: reason 14 SLEW is a latched fault like 3, 4, 5 and 9 (FAULT 1, ARMED 0)
+    for reason in (3, 4, 5, 9, 14):
+      self.assertFalse(self._gate_case(lambda r=reason: (self._arm(), self._fast(reason=r, fault=True, armed=False))), reason)
     # a well-formed reason-12 frame (counter 0, ARMED 0) is a restart like any other: the run after it is fresh again,
     # after one or many of them (revision 2.5: the number of counter-0 frames is never counted)
     for zeros in (1, 2, 101):
@@ -908,7 +911,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     # refused by can_transmit missing, two counter-0 frames per run), 4 ms per EPS tick: after every row, DRIVE passes exactly when the
     # contract (car/mazda/tests/test_mazda_angle.py contract_ready) says so, and so it does 36 ms after the
     # last row of each stream (the age window, checked to the microsecond by test_gate_stale_armed). Both golden sets:
-    # BUILD 0x0A (spec 2.5.3) and BUILD 0x0C (spec 2.6.3, with 2.5.4's hand-back), each on its own accepted pair
+    # BUILD 0x0A (spec 2.5.3) and BUILD 0x0C (spec 2.6.4, with 2.5.4's hand-back), each on its own accepted pair
     from opendbc.car.mazda.tests.test_mazda_angle import FIRMWARE_OF, GOLDEN_SETS
     self.assertEqual(GOLDEN_SETS, ["golden_m1", "golden_m1_b12"])
     for golden_set in GOLDEN_SETS:

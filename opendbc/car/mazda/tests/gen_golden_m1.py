@@ -9,7 +9,8 @@ Regenerates a golden set from the angle EPS spec (zoompilot-research eps_angle),
 accepted firmware build, each made from one spec revision (GOLDEN_SETS):
 
 - golden_m1/: BUILD 0x0A, spec25 at revision 2.5.3.
-- golden_m1_b12/: BUILD 0x0C, spec26 at revision 2.6.3.
+- golden_m1_b12/: BUILD 0x0C, spec26 at revision 2.6.4 (2.6.3's set went with it: on the default test calibration rl_d
+  is 5 instead of 8, which moves its CAL_ID, RL_ACTIVE and the slot in 15 streams; 7 new streams, reason 14 in two).
 
 A spec folder's revision is the last "# Revision X.Y.Z" heading of its ERRATA.md (spec_revision). A set is only
 ever made from, or checked against, a spec folder at its own revision: spec25 has moved on to 2.5.4 since golden_m1/
@@ -54,7 +55,7 @@ SPEC_DIR = os.path.abspath(os.environ.get("EPS_SPEC_DIR", DEFAULT_SPEC))
 # folder}. A new build's set is a new entry, made by this script from its own spec revision.
 GOLDEN_SETS = {
   "golden_m1": {"build": 0x0A, "spec": "spec25", "revision": "2.5.3", "env": "EPS_SPEC253_DIR"},
-  "golden_m1_b12": {"build": 0x0C, "spec": "spec26", "revision": "2.6.3", "env": "EPS_SPEC26_DIR"},
+  "golden_m1_b12": {"build": 0x0C, "spec": "spec26", "revision": "2.6.4", "env": "EPS_SPEC26_DIR"},
 }
 COPIES = ("frames_m1.json", "logged_243.json")
 FB_FAST_ADDR, FB_SLOW_ADDR = 0x6B2, 0x6B3
