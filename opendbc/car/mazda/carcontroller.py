@@ -184,10 +184,17 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       can_sends.append(mazdacan.create_steering_control(self.packer, self.CP,
                                                         self.frame, apply_torque, CS.cam_lkas))
     else:
+      # the calibrated pose's yaw rate (car frame, z) and the curvature controlsd measures from 0x082, for the yaw check
+      pose = len(CC.angularVelocity) == 3
       mode, angle_target = self.angle_sender.update(CC.latActive, CC.actuators.steeringAngleDeg, CS.sas_deg,
                                                     CS.eps_speed, CS.angle_fb, CS.angle_drive_rejected > 0,
-                                                    CS.out.steeringPressed, CS.lkas_effective, CS.out.steeringTorque)
-      can_sends.append(mazdacan.create_angle_control(self.packer, self.frame, mode, angle_target))
+                                                    CS.out.steeringPressed, CS.lkas_effective, CS.out.steeringTorque,
+                                                    curvature=CC.currentCurvature if pose else None,
+                                                    yaw_rate=CC.angularVelocity[2] if pose else None)
+      angle_msg = mazdacan.create_angle_control(self.packer, self.frame, mode, angle_target)
+      # what goes on the wire, read back against what the sender computed (angle.SenderCheck)
+      self.angle_sender.check_wire(CS.angle_fb, angle_msg[1])
+      can_sends.append(angle_msg)
 
     # Suppress ICBM while cancel/resume is active or the MRCC cleanup owns CRZ_BTNS:
     # the wheel's press pattern owns the counter stream until release.

@@ -149,6 +149,7 @@ class TestSenderYield:
     _, tb = b.step(desired=0., wheel=60., v=v, reason=Reason.STEERING, theta_deg=60.)
     assert ta == 600 and 600 - 25 <= tb < 600
 
+  @pytest.mark.usefixtures("no_plausibility")   # the scripted wheel stays put
   def test_aiding_torque_does_not_yield(self):
     # a driver steering the way the plan goes (a lane-change nudge after the plan has started): the plan, unchanged
     v = 20.
@@ -243,6 +244,7 @@ class TestCeilingEdge:
     assert r.s.track_trips == 0 and r.s.track_block_ns is None and r.s.clamp_block_ns is None
     assert r.fb.ready and not r.fb.permanent_fault and r.fb.cause == angle.Cause.NONE
 
+  @pytest.mark.usefixtures("no_plausibility")   # the scripted wheel stays put
   @pytest.mark.parametrize("sign", [1, -1])
   def test_small_share_just_past_the_ceiling(self, sign):
     r, ceiling, plan = self._settled(sign)

@@ -123,10 +123,14 @@ Car side (DRIVE drops to STANDBY on the next frame, then the hold starts over):
 | reason 11 `SPEED_INVALID`, or `SPEED_BAD` on the SPEED page (the EPS stays ARMED; not a fault) | no DRIVE, `Cause.SPEED_INVALID` |
 | no SPEED page in this run yet, or the latest older than 250 ms | no DRIVE, `Cause.SPEED_UNKNOWN` |
 | `|SPD_USED - ENGINE_DATA|` over 2.0 km/h (the spec's allowance), judged on each SPEED page; back at or under 1.0 km/h | no DRIVE until then, `Cause.SPEED_MISMATCH` |
+| ENGINE_DATA against the mean of the 0x215 wheel speeds more than 2.0 km/h apart for 0.3 s; back within 1.0 km/h | no DRIVE until then, `Cause.SPEED_MISMATCH` (the panda's own bound is 2 m/s, see below) |
 | `AUTH_CLIP` on 42 0x6B3 in a row (about 0.5 s) | nothing: DRIVE goes on; `CS.angle_auth_clipped` for an alert's wording |
 | 0x202 ENGINE_DATA stops | CANParser's timeout: `canValid` False 150 ms after the last frame (stack harness), canError ends lateral, STANDBY; the panda's gate refuses DRIVE first, at 50 ms, and that refusal already puts the sender in STANDBY (about 70 ms) |
 | `TGT_CLAMP` on 3 0x6B3 in a row | STANDBY, no DRIVE for 1 s, `Cause.TARGET_CLAMP` |
 | `THETA` vs 0x082 off by more than 10 deg + 25 % for 10 frames | STANDBY (not sticky) |
+| the wheel (0x082 plus the offset estimate) outside the range of the DRIVE targets sent 0.1 s to the firmware's delay plus 0.45 s ago, by more than 0.5 m/s^2 of lateral accel for 0.3 s or 0.2 m/s^2 for 2 s (never under 1 deg), counted only hands off, past the engage fade, with no limit flag on the latest 0x6B3 | STANDBY, `steerFaultTemporary`, no DRIVE for 2 s (`Cause.PLAUSIBILITY`, not sticky) |
+| 0x082's curvature against the yaw rate (carControl `currentCurvature` against `angularVelocity` / v) on a steady wheel above 15 m/s, low-passed (1 s), over 1.5 deg of wheel for 1 s | no DRIVE, `steerFaultTemporary` until under 0.75 deg for 1 s (`Cause.YAW_CHECK`) |
+| the 0x243 the controller packed decodes to another mode or target than the sender computed, or a DRIVE target that stays put for 10 frames while the plan is 0.2 deg or more away | STANDBY, `steerFaultTemporary`, no DRIVE for 1 s (`Cause.SENDER_CHECK`) |
 | no still-wheel offset estimate yet (each new run, each new reference), or the measured angle not yet slewed to it | no DRIVE |
 | `|offset|` over 1.5 deg | no DRIVE, `steerFaultTemporary` (not latching) |
 | `|THETA - 0x082 - offset|` over 4 deg + 30 ms of rate + 0.05 deg per torque count for 8 pairs | STANDBY, `steerFaultTemporary` until THETA follows 0x082 again over 3 deg of wheel, or `REF_LATCHED` 0 |
@@ -175,6 +179,16 @@ The sender holds STANDBY at the wheel through it (`latActive` drops at 0.3 m/s, 
 - `steeringPressed` (angle EPS only): over 15 counts for 0.5 s to press, under 10 for 0.2 s to release (the 0x240 statistics in values.py). Report-only: the EPS's override law owns the wheel; the sender does not leave DRIVE on it.
 - Causes: `BUILD_OLD` / `BUILD_NEW` say which side's software is behind; `TRACKING`; `CAL_UNKNOWN`, `CALL_GAP`, `STATE_FAULT`; since revision 2.5 `CAL_INVALID` and `PROTOCOL`.
 - Not adopted: a rate- and acceleration-limited trajectory in front of the panda-model limits (no change in the simulated wheel's peak acceleration or jerk, lag on 1.6-4.6 % of frames).
+
+## Monitors from the 2026-12-09 design review
+
+Host side only; the panda has none of them. Each one's constants and the evidence for them sit together in angle.py.
+
+- Target plausibility (`TargetPlausibility`, hazard 1): the error the EPS's 6 deg and `TrackingMonitor`'s 5 deg leave unseen. The tolerance is lateral accel through the panda's vehicle model (2.7 deg at 100 km/h, 2.1 at 120 for 0.3 s; 1.1 / 1.0 deg for 2 s). Tighter false-trips on the owner's drives (the largest error held 0.3 s is 0.54 of the fast tier at 90-100 km/h). 2 deg at 60 km/h (0.17 m/s^2) is under both tiers by design. The tiers are per firmware pair; r8n's are r5's until it has drives.
+- Not in the panda: its tolerance needs the 0x6B3 limit flags and the driver's torque gates to stay clear of false trips, and rests on 21.5 min of DRIVE on one firmware; a panda refusal ends steering mid-curve with no warning first.
+- Yaw check (`YawConsistency`, hazard 4): an 0x082 that is itself off, which `RefCheck` cannot see. It only runs where livePose exists and the wheel is steady, so a city drive may never check.
+- Wheel speeds (hazard 7): see the table above; the panda's 2 m/s check stays as it was.
+- Sender read-back (`SenderCheck`, hazard 5): a frozen target under a running counter was seen by nothing (the panda checks the counter; the EPS and `TrackingMonitor` compare THETA with what was sent, which it follows).
 
 ## Revision 2.5 port round
 

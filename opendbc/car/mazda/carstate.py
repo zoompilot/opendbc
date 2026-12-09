@@ -278,7 +278,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # frame, which moves with each latched reference; the sender adds the offset estimate to the plan (angle.py
       # REF_MEAS_*), so paramsd learns its angle offset on a frame that does not step at every EPS run
       self.sas_deg = ret.steeringAngleDeg
-      self.angle_fb.update(self.sas_deg, ret.steeringTorque, speed_kph=self.eps_speed * CV.MS_TO_KPH)
+      self.angle_fb.update(self.sas_deg, ret.steeringTorque, speed_kph=self.eps_speed * CV.MS_TO_KPH,
+                           wheel_speed_kph=ret.vEgoRaw * CV.MS_TO_KPH)
       self.angle_auth_clipped = self.angle_fb.auth_clipped
 
     if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
@@ -470,12 +471,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       alert_frames = ANGLE_REF_PENDING_ALERT_FRAMES if self.angle_fb.ref_pending else ANGLE_UNAVAILABLE_ALERT_FRAMES
       other_fault = ret.steerFaultTemporary
       # openpilot's reference check refuses DRIVE (angle.RefCheck): the EPS's latched offset is too large, or
-      # THETA and 0x082 disagreed. At once and at any speed; it clears when the check does.
+      # THETA and 0x082 disagreed; or one of the sender's monitors does (the wheel did not reach the target, 0x082
+      # against the yaw rate, the sender's own frame). At once and at any speed; it clears when the check does.
+      monitor = self.angle_fb.ref_blocked or self.angle_fb.monitor_blocked
       angle_fault = ((self.angle_unavailable_frames >= alert_frames and
-                      ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED) or self.angle_fb.ref_blocked)
+                      ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED) or monitor)
       ret.steerFaultTemporary |= angle_fault
       self.angle_fault_cause = self.angle_fb.cause if angle_fault else Cause.NONE
-      self.angle_fault_self_clearing = (angle_fault and not other_fault and not self.angle_fb.ref_blocked and
+      self.angle_fault_self_clearing = (angle_fault and not other_fault and not monitor and
                                         self.angle_fault_cause in SELF_CLEARING_CAUSES and
                                         self.angle_unavailable_frames < ANGLE_REF_PENDING_ALERT_FRAMES)
 

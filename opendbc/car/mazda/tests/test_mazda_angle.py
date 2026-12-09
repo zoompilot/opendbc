@@ -528,10 +528,11 @@ PAGE_CYCLE = (Page.LOOP, Page.MOTOR, Page.TBAR, Page.LAW, Page.LOOP, Page.MOTOR,
 SPEED_EVERY = 8   # carState frames between the automatic SPEED pages (the EPS sends one every 96 ms)
 
 
-def _feed(fb, frames, sas=0., torque=0., with_sas=True, dt=0.01, speed=0., eps_speed=None):
+def _feed(fb, frames, sas=0., torque=0., with_sas=True, dt=0.01, speed=0., eps_speed=None, wheel_speed=None):
   """One carState frame, one CAN batch dt after the last: the given frames, then (with_sas) a 0x082 at sas with
-  the next 0x082 counter. speed: ENGINE_DATA in km/h. Every SPEED_EVERY frames that carry a 0x6B2 with a
-  non-zero counter and no 0x6B3, a SPEED page at eps_speed (default speed) goes with it, unless fb._test_no_speed."""
+  the next 0x082 counter. speed: ENGINE_DATA in km/h, wheel_speed the wheel speeds' mean (None: not compared).
+  Every SPEED_EVERY frames that carry a 0x6B2 with a non-zero counter and no 0x6B3, a SPEED page at eps_speed
+  (default speed) goes with it, unless fb._test_no_speed."""
   t = getattr(fb, "_test_t", 0) + int(dt * 1e9)
   fb._test_t = t
   ctrs = [d[6] & 0xF for addr, d in frames if addr == angle.FB_FAST_ADDR and len(d) == 8]
@@ -550,7 +551,7 @@ def _feed(fb, frames, sas=0., torque=0., with_sas=True, dt=0.01, speed=0., eps_s
     ctr = (getattr(fb, "_test_sas_ctr", -1) + 1) % 16
     fb._test_sas_ctr = ctr
     fb.add_frame(angle.SAS_ADDR, sas_frame(sas, ctr), t)
-  fb.update(sas, torque, t, speed_kph=speed)
+  fb.update(sas, torque, t, speed_kph=speed, wheel_speed_kph=wheel_speed)
 
 
 READY_CTRS = (1, 2) + (angle.REF_OFFSET_SAMPLES // 15 + 1) * (tuple(range(3, 16)) + (1, 2))  # enough quiet pairs, ending on 2
@@ -1401,15 +1402,15 @@ class Run:
     return self.step(**kw)
 
   def step(self, lat_active=True, desired=0., wheel=0., v=20., rejected=False, reason=None, fresh=True, dt=0.01, pressed=False,
-           u=0., torque=0., **kw):
+           u=0., torque=0., curvature=None, yaw_rate=None, wheel_speed=None, **kw):
     if reason is not None:
       self.reason = reason
     if fresh:
-      _feed(self.fb, [(angle.FB_FAST_ADDR, fast(self.ctr, self.reason, **kw))], wheel, dt=dt, speed=v * 3.6)
+      _feed(self.fb, [(angle.FB_FAST_ADDR, fast(self.ctr, self.reason, **kw))], wheel, dt=dt, speed=v * 3.6, wheel_speed=wheel_speed)
       self.ctr = angle.next_counter(self.ctr)
     else:
-      _feed(self.fb, [], wheel, dt=dt, speed=v * 3.6)
-    return self.s.update(lat_active, desired, wheel, v, self.fb, rejected, pressed, u, torque)
+      _feed(self.fb, [], wheel, dt=dt, speed=v * 3.6, wheel_speed=wheel_speed)
+    return self.s.update(lat_active, desired, wheel, v, self.fb, rejected, pressed, u, torque, curvature=curvature, yaw_rate=yaw_rate)
 
 
 class TestSender:
@@ -2148,6 +2149,7 @@ class TestRevision24:
     assert angle.MODE_DRIVE in modes and modes.index(angle.MODE_DRIVE) >= angle.STANDBY_HOLD_FRAMES
 
 
+@pytest.mark.usefixtures("no_plausibility")
 class TestTrackingMonitor:
   """Rev 2.4 item 7a: the host tracking monitor (angle.TrackingMonitor; numbers in rev24 mon24.py)."""
 
