@@ -39,7 +39,7 @@ SOURCE_SHA256 = {
 ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
 STOCK_FW = b'KSD5-3210X-C-00' + b'\x00' * 9
 CAL_ID = angle.CAL_ID_R5   # cal_target_r5, build 0x0A's pair (angle.FIRMWARES)
-PAIR_CAL = dict(list(angle.FIRMWARES))  # a listed build's default IDENT page: its own pair
+PAIR_CAL = dict(reversed(list(angle.FIRMWARES)))  # a listed build's default IDENT page: its first listed pair
 
 
 GOLDEN_SETS = list(gen_golden_m1.GOLDEN_SETS)
@@ -179,7 +179,7 @@ def _telemetry(golden_set="golden_m1"):
 SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 # revision 2.6.x's calibrations (v8, BUILD 0x0C) live in spec26, beside spec25
 SPEC26 = os.environ.get("EPS_SPEC26_DIR", os.path.join(os.path.dirname(os.path.abspath(SPEC)), "spec26"))
-CAL_V8 = ("cal_target_r8n",)
+CAL_V8 = tuple(angle.BUILD_12_CALS.values())
 
 
 # per golden set: its build, spec revision, number of tick vectors, and the tx_refused scenario's refused ticks (2.5.4
@@ -198,7 +198,9 @@ class TestTelemetry:
     # each set is its build's, the build of an accepted pair, from the spec revision the generator names
     assert gen_golden_m1.GOLDEN_SETS[golden_set]["build"] == data["build"] == facts["build"] == FIRMWARE_OF[golden_set][0]
     assert gen_golden_m1.GOLDEN_SETS[golden_set]["revision"] == facts["revision"]
-    assert FIRMWARE_OF[golden_set] in angle.FIRMWARES and set(FIRMWARE_OF.values()) == set(angle.FIRMWARES)
+    # one set per listed build (a build may list more than one calibration; the set is rebadged to the first)
+    assert FIRMWARE_OF[golden_set] in angle.FIRMWARES and {b for b, _ in FIRMWARE_OF.values()} == set(angle.BUILD_IDS)
+    assert all(PAIR_CAL[b] == c for b, c in FIRMWARE_OF.values())
     assert data["layout"] == angle.LAYOUT_VERSION == 4
     assert len(frames) > 1000
     assert len(data["streams"]) == len(data["sources_sha256"]) == facts["streams"]

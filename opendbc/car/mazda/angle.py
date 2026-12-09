@@ -76,9 +76,16 @@ CAL_ID_R5 = 0xF272
 # r8n's CAL_ID: the spec26 serialiser's for the block above, the value the firmware build reports. A different build
 # report is corrected here and in mazda.h MAZDA_ANGLE_CAL_ID_R8N.
 CAL_ID_R8N = 0x7D80
+BUILD_12 = 0x0C
+# BUILD 0x0C's accepted calibrations, {CAL_ID: spec26 name}. Choosing the final tuning is one entry here and one row in
+# mazda.h's MAZDA_ANGLE_FIRMWARES (the pins in the tests then name it); FIRMWARES, FIRMWARE_STEER_DELAYS and PLAUS_TIERS
+# follow from this. Its delay and plausibility tiers are build 12's (r8n's simulated delay, r5's tiers) until it has its own.
+BUILD_12_CALS = {
+  CAL_ID_R8N: "cal_target_r8n",
+}
 FIRMWARES = {
   (0x0A, CAL_ID_R5): "cal_target_r5",
-  (0x0C, CAL_ID_R8N): "cal_target_r8n",
+  **{(BUILD_12, cal_id): name for cal_id, name in BUILD_12_CALS.items()},
 }
 BUILD_IDS = tuple(sorted({build for build, _ in FIRMWARES}))
 CAL_IDS = {cal_id: name for (_, cal_id), name in FIRMWARES.items()}
@@ -217,7 +224,7 @@ STEER_ACTUATOR_DELAY = 0.33
 STEER_ACTUATOR_DELAY_R8N = 0.20   # re-measured in simulation for r8n (+-0.06 s), not measured on a car
 FIRMWARE_STEER_DELAYS = {
   (0x0A, CAL_ID_R5): 0.33,
-  (0x0C, CAL_ID_R8N): STEER_ACTUATOR_DELAY_R8N,
+  **{(BUILD_12, cal_id): STEER_ACTUATOR_DELAY_R8N for cal_id in BUILD_12_CALS},
 }
 # steerLimitTimer: how long latcontrol_angle's 2.5 deg desired-vs-measured error must last (above 5 m/s, not while
 # steeringPressed) before openpilot calls the steering saturated. Chosen from the tuned loop's simulated tracking error
@@ -1151,7 +1158,7 @@ class TrackingMonitor:
 PLAUS_TIERS_R5 = ((0.5, 0.3), (0.2, 2.0))   # (lateral accel m/s^2 through the panda's vehicle model, s held)
 PLAUS_TIERS = {
   (0x0A, CAL_ID_R5): PLAUS_TIERS_R5,
-  (0x0C, CAL_ID_R8N): PLAUS_TIERS_R5,       # no r8n drive yet: r5's, to tighten once there is one
+  **{(BUILD_12, cal_id): PLAUS_TIERS_R5 for cal_id in BUILD_12_CALS},   # no build 12 drive yet: r5's, to tighten
 }
 PLAUS_FLOOR_DEG = 1.
 PLAUS_WINDOW_MIN_S = 0.1
