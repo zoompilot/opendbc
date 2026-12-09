@@ -978,6 +978,7 @@ def smoothstep(x: float) -> float:
 #   blend already equals the plan, so nothing steps (a lane-change nudge, a turn the plan catches up with).
 # - target = plan + share x (THETA - plan), the plan in THETA's frame after the engage fade; then every limit as before.
 #   At share 1 this is the AUTHORITY_ZERO target (THETA), which needs nothing new from the EPS or the panda.
+#   Where the ceiling would cut that target with the wheel past it, DRIVE ends instead (STANDBY at the wheel).
 YIELD_BP = (15., 27.)
 YIELD_ERR_MIN_DEG = 1.0
 YIELD_HOLD_S = 0.5
@@ -1184,7 +1185,13 @@ class AngleSender:
       clamp = fb.eps_clamp_deg
       if clamp is not None:
         ceiling = min(ceiling, clamp)
-      want = float(np.clip(want, -ceiling, ceiling))
+      limited = float(np.clip(want, -ceiling, ceiling))
+      # A driver steering against the plan with the wheel past the ceiling: clipped there, the yield's target would be
+      # the ceiling, not the wheel, and the EPS would push the wheel back toward it at full gain. No target the panda
+      # takes lets go there, so DRIVE ends and STANDBY at the wheel hands the wheel over; the resume from the wheel brings
+      # DRIVE back once it is inside the ceiling again. (AUTHORITY_ZERO is left out: the EPS's gain is zero there.)
+      yield_past_ceiling = self.driver_yield.share > 0. and not self.resyncing and abs(limited - theta) > abs(want - theta)
+      want = limited
       step = min(get_max_angle_delta_vm(v, self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.MAX_ANGLE_RATE)
       angle = rate_limit(want, self.apply_angle_last, -step, step)
       # on the 0.1 deg grid the panda sees, so the next step is measured from what went out (the panda's 2.5 deg
@@ -1194,7 +1201,7 @@ class AngleSender:
       # less 1 m/s, so at or above eps_clamp_vm(v) of the speed here; while walking down, the target is above this side's
       # ceiling but far below that one. Only a ceiling falling by more than that margin in one frame could put both rules
       # out of reach at once: then STANDBY at the wheel, which the panda always takes, never a frame it refuses.
-      if abs(target) <= eps_clamp_vm(v) * DEG_TO_CAN:
+      if abs(target) <= eps_clamp_vm(v) * DEG_TO_CAN and not yield_past_ceiling:
         self.apply_angle_last = target / DEG_TO_CAN
         self.output_deg = self.apply_angle_last - fb.meas_offset
         self.drive_frames += 1
@@ -1202,7 +1209,7 @@ class AngleSender:
         return MODE_DRIVE, target
       self.drive = False
       self.standby_frames = 0
-      self.cause = Cause.PANDA_REFUSED
+      self.cause = Cause.NONE if yield_past_ceiling else Cause.PANDA_REFUSED
 
     # STANDBY: the wheel angle, which the EPS takes as its last accepted target and the panda requires.
     # ARMED in a fresh 0x6B2 (part of fb.ready) is the EPS's own word that it took a STANDBY. The hold

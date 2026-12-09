@@ -180,3 +180,38 @@ class TestSenderYield:
     for _ in range(angle.STANDBY_HOLD_FRAMES + 1):
       r.step(reason=Reason.NO_REQUEST)
     assert r.s.drive and r.s.driver_yield.share == 0.
+
+  @pytest.mark.parametrize("sign", [1, -1])
+  def test_lets_go_past_the_ceiling(self, sign):
+    # a driver swerving the wheel past the lateral-accel ceiling against the plan (review finding 1): the yield's target
+    # would be cut to the ceiling and the EPS would push the wheel back toward it, so DRIVE ends and STANDBY at the wheel
+    # hands it over; with the wheel back inside the ceiling, DRIVE resumes from the wheel as usual
+    v = 30.
+    r = engaged(v)
+    ceiling = r.s.max_angle(v)
+    wheel = sign * (ceiling + 5.)
+    out = [r.step(desired=0., wheel=wheel, v=v, reason=Reason.STEERING, theta_deg=wheel, torque=sign * T1) for _ in range(20)]
+    assert out[0] == (angle.MODE_STANDBY, round(wheel * angle.DEG_TO_CAN)) and not r.s.drive
+    assert all(o == (angle.MODE_STANDBY, round(wheel * angle.DEG_TO_CAN)) for o in out)
+    assert r.s.cause == angle.Cause.NONE
+    # the wheel back inside the ceiling: the usual STANDBY hold, then DRIVE from the wheel
+    inside = sign * (ceiling - 5.)
+    modes = [r.step(desired=0., wheel=inside, v=v, reason=Reason.NO_REQUEST, theta_deg=inside)[0]
+             for _ in range(angle.STANDBY_HOLD_FRAMES + 1)]
+    assert modes[-1] == angle.MODE_DRIVE
+
+  def test_inside_the_ceiling_stays_in_drive(self):
+    # a partial yield whose target the ceiling does not cut, and a hands-off plan past the ceiling: DRIVE, as before
+    v = 30.
+    r = engaged(v)
+    ceiling = r.s.max_angle(v)
+    for _ in range(40):
+      mode, t = r.step(desired=0., wheel=ceiling + 5., v=v, reason=Reason.STEERING, theta_deg=ceiling + 5.,
+                       torque=T0 + 0.25 * (T1 - T0))
+      assert mode == angle.MODE_DRIVE
+    assert abs(t / angle.DEG_TO_CAN - 0.25 * (ceiling + 5.)) < 0.2
+    r = engaged(v)
+    for _ in range(round(angle.ENGAGE_FADE_S * 100) + 50):
+      mode, t = r.step(desired=ceiling + 5., wheel=ceiling, v=v, reason=Reason.STEERING, theta_deg=ceiling)
+      assert mode == angle.MODE_DRIVE
+    assert ceiling - 1. < t / angle.DEG_TO_CAN <= ceiling + 0.05   # on the 0.1 deg grid
