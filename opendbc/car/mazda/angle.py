@@ -976,7 +976,9 @@ def smoothstep(x: float) -> float:
 #   blend already equals the plan, so nothing steps (a lane-change nudge, a turn the plan catches up with).
 # - target = plan + share x (THETA - plan), the plan in THETA's frame after the engage fade; then every limit as before.
 #   At share 1 this is the AUTHORITY_ZERO target (THETA), which needs nothing new from the EPS or the panda.
-#   Where the ceiling would cut that target with the wheel past it, DRIVE ends instead (STANDBY at the wheel).
+#   Where the ceiling would cut that target with the wheel past it, DRIVE ends instead (STANDBY at the wheel). DRIVE comes
+#   back from such a STANDBY only with the wheel YIELD_ERR_MIN_DEG inside the ceiling, not just inside it: a light hand
+#   hovering at the ceiling otherwise flipped DRIVE / STANDBY every few frames (test_mazda_angle_yield, TestCeilingEdge).
 YIELD_BP = (15., 27.)
 YIELD_ERR_MIN_DEG = 1.0
 YIELD_HOLD_S = 0.5
@@ -1083,6 +1085,7 @@ class AngleSender:
     self.last_drive: tuple[int, int, int] | None = None
     self.resumes = 0                # quick resumes, for logs
     self.driver_yield = DriverYield()
+    self.yield_standby = False      # the last DRIVE ended on a yield past the ceiling: resume further inside it
 
   def max_angle(self, v_ego_raw: float) -> float:
     return min(get_max_angle_vm(max(v_ego_raw, 1.), self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX)
@@ -1126,6 +1129,7 @@ class AngleSender:
       self.not_running = keep and not running
       if not (keep and running):
         self.drive = False
+        self.yield_standby = False
         self.standby_frames = 0
         if clamped:
           self.clamp_block_ns = fb.now_ns
@@ -1136,11 +1140,13 @@ class AngleSender:
                       Cause.TRACKING if tripped else
                       Cause.NOT_RUNNING if self.not_running else fb.cause)
     elif (lat_active and fb.ready and fb.reason == Reason.NO_REQUEST and self.standby_frames >= STANDBY_HOLD_FRAMES
-          and not drive_rejected and not clamp_hold and not track_hold and abs(wheel_deg) <= self.max_angle(v_ego_raw)
+          and not drive_rejected and not clamp_hold and not track_hold
+          and abs(wheel_deg) <= self.max_angle(v_ego_raw) - (YIELD_ERR_MIN_DEG if self.yield_standby else 0.)
           and abs(wheel_deg) <= (fb.eps_clamp_deg or 0.)):
       # Resume from the wheel: the first DRIVE target is exactly the last STANDBY target, which the EPS took
       # as its last accepted target and the panda holds as its last angle; the rate limits apply from there.
       self.drive = True
+      self.yield_standby = False
       self.drive_frames = 1
       self.drive_start_ns = fb.now_ns
       self.resyncing = False
@@ -1208,6 +1214,7 @@ class AngleSender:
       self.drive = False
       self.standby_frames = 0
       self.cause = Cause.NONE if yield_past_ceiling else Cause.PANDA_REFUSED
+      self.yield_standby = yield_past_ceiling
 
     # STANDBY: the wheel angle, which the EPS takes as its last accepted target and the panda requires.
     # ARMED in a fresh 0x6B2 (part of fb.ready) is the EPS's own word that it took a STANDBY. The hold

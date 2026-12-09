@@ -215,3 +215,91 @@ class TestSenderYield:
       mode, t = r.step(desired=ceiling + 5., wheel=ceiling, v=v, reason=Reason.STEERING, theta_deg=ceiling)
       assert mode == angle.MODE_DRIVE
     assert ceiling - 1. < t / angle.DEG_TO_CAN <= ceiling + 0.05   # on the 0.1 deg grid
+
+
+class TestCeilingEdge:
+  """The yield past the ceiling at its edge: the wheel just past the ceiling and a small, spurious share (the driver's
+  torque one count over YIELD_BP[0]). STANDBY lasts while the wheel is past the ceiling and the resume margin after it,
+  DRIVE comes back with nothing latched and no alert, and a hand hovering at the ceiling does not flip DRIVE / STANDBY."""
+  V = 30.
+
+  def _settled(self, sign=1):
+    r = engaged(self.V)
+    ceiling = r.s.max_angle(self.V)
+    plan = sign * (ceiling - 0.1)
+    for _ in range(round(angle.ENGAGE_FADE_S * 100) + 50):
+      r.step(desired=plan, wheel=plan, v=self.V, reason=Reason.STEERING, theta_deg=plan)
+    assert r.s.drive and r.s.driver_yield.share == 0.
+    return r, ceiling, plan
+
+  def _eps(self, r):
+    # the EPS's answer: STEERING in DRIVE, NO_REQUEST to a STANDBY
+    return Reason.STEERING if r.s.drive else Reason.NO_REQUEST
+
+  def _clean(self, r):
+    # nothing latched and nothing for carstate to raise: the sender's cause is NONE (no PANDA_REFUSED, no block), no
+    # tracking trip or clamp hold, and the feedback is ready with no cause of its own (carstate's fault reads only that)
+    assert r.s.cause == angle.Cause.NONE
+    assert r.s.track_trips == 0 and r.s.track_block_ns is None and r.s.clamp_block_ns is None
+    assert r.fb.ready and not r.fb.permanent_fault and r.fb.cause == angle.Cause.NONE
+
+  @pytest.mark.parametrize("sign", [1, -1])
+  def test_small_share_just_past_the_ceiling(self, sign):
+    r, ceiling, plan = self._settled(sign)
+    # 1.5 deg past the ceiling, one count over the yield's band: share 1/12, enough to put the yield's target past it
+    wheel = sign * (ceiling + 1.5)
+    held = []
+    for _ in range(30):
+      held.append(r.step(desired=plan, wheel=wheel, v=self.V, reason=self._eps(r), theta_deg=wheel, torque=sign * (T0 + 1.))[0])
+      self._clean(r)
+    assert held == [angle.MODE_STANDBY] * 30 and r.s.yield_standby
+    # the hand eases off and the wheel comes back in at 10 deg/s: STANDBY until it is YIELD_ERR_MIN_DEG inside the
+    # ceiling and the STANDBY hold is done, then DRIVE from the wheel, nothing latched
+    modes = []
+    for k in range(80):
+      w = sign * (ceiling + 1.5 - min(k, 40) * 0.1)
+      modes.append(r.step(desired=plan, wheel=w, v=self.V, reason=self._eps(r), theta_deg=w)[0])
+      self._clean(r)
+    first = modes.index(angle.MODE_DRIVE)
+    inside = next(k for k in range(80) if 1.5 - k * 0.1 <= -angle.YIELD_ERR_MIN_DEG + 1e-9)   # 25 frames in
+    assert first == inside
+    assert modes[first:] == [angle.MODE_DRIVE] * (80 - first) and not r.s.yield_standby
+    # STANDBY lasted the 30 frames held past the ceiling and 25 more back in: 0.55 s, once (0.45 s without the margin)
+    assert 30 + first == 55
+    # and DRIVE stays: the plan back from the wheel through the engage fade, hands off, no flip
+    for _ in range(200):
+      mode, t = r.step(desired=plan, wheel=sign * (ceiling - 2.5), v=self.V, reason=Reason.STEERING, theta_deg=sign * (ceiling - 2.5))
+      assert mode == angle.MODE_DRIVE
+      self._clean(r)
+
+  def test_band_edge_is_no_yield(self):
+    # at YIELD_BP[0] itself the share is 0: DRIVE, the target at the plan
+    r, ceiling, plan = self._settled()
+    for _ in range(50):
+      mode, _ = r.step(desired=plan, wheel=ceiling + 1.5, v=self.V, reason=Reason.STEERING, theta_deg=ceiling + 1.5, torque=T0)
+      assert mode == angle.MODE_DRIVE
+    assert r.s.driver_yield.share == 0.
+
+  def test_hovering_at_the_ceiling_does_not_chatter(self):
+    # the wheel swapping between 1.2 deg past the ceiling and 0.3 deg inside it every 0.1 s, a light hand against the
+    # plan. Resuming as soon as the wheel was inside flipped DRIVE / STANDBY on every swap (119 flips in 6 s, DRIVE for
+    # 1-3 frames at a time); with the resume YIELD_ERR_MIN_DEG inside the ceiling it is STANDBY throughout, once
+    r, ceiling, plan = self._settled()
+    modes = []
+    for k in range(600):
+      w = ceiling + (1.2 if (k // 10) % 2 == 0 else -0.3)
+      modes.append(r.step(desired=plan, wheel=w, v=self.V, reason=self._eps(r), theta_deg=w, torque=T0 + 5.)[0])
+      self._clean(r)
+    assert modes == [angle.MODE_STANDBY] * 600
+    # the wheel well inside: DRIVE at once (the STANDBY hold has long been met), and it stays
+    modes = [r.step(desired=plan, wheel=ceiling - 1.5, v=self.V, reason=self._eps(r), theta_deg=ceiling - 1.5)[0] for _ in range(10)]
+    assert modes == [angle.MODE_DRIVE] * 10
+    self._clean(r)
+
+  def test_other_standby_resumes_at_the_ceiling(self):
+    # the margin is only for a yield past the ceiling: any other STANDBY resumes with the wheel just inside, as before
+    r, ceiling, plan = self._settled()
+    r.step(lat_active=False, desired=plan, wheel=ceiling - 0.3, v=self.V, reason=Reason.NO_REQUEST)
+    assert not r.s.drive and not r.s.yield_standby
+    modes = [r.step(desired=plan, wheel=ceiling - 0.3, v=self.V, reason=self._eps(r), theta_deg=ceiling - 0.3)[0] for _ in range(10)]
+    assert angle.MODE_DRIVE in modes
