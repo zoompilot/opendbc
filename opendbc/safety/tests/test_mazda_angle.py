@@ -907,14 +907,22 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     # the spec's own telemetry streams (revision 2.2: closing frames 4-8 ms after the frame before, frames
     # refused by can_transmit missing, two counter-0 frames per run), 4 ms per EPS tick: after every row, DRIVE passes exactly when the
     # contract (car/mazda/tests/test_mazda_angle.py contract_ready) says so, and so it does 36 ms after the
-    # last row of each stream (the age window, checked to the microsecond by test_gate_stale_armed)
+    # last row of each stream (the age window, checked to the microsecond by test_gate_stale_armed). Both golden sets:
+    # BUILD 0x0A (spec 2.5.3) and BUILD 0x0C (spec 2.6.3, with 2.5.4's hand-back), each on its own accepted pair
+    from opendbc.car.mazda.tests.test_mazda_angle import FIRMWARE_OF, GOLDEN_SETS
+    self.assertEqual(GOLDEN_SETS, ["golden_m1", "golden_m1_b12"])
+    for golden_set in GOLDEN_SETS:
+      with self.subTest(golden_set=golden_set):
+        self._spec_streams(golden_set, FIRMWARE_OF[golden_set][1])
+
+  def _spec_streams(self, golden_set, cal_id):
     from opendbc.car.mazda.tests.test_mazda_angle import _telemetry, contract_ready, rebadge
-    data, _ = _telemetry()
+    data, _ = _telemetry(golden_set)
     allowed = closing = 0
     for name, stream in data["streams"].items():
       expect = contract_ready(stream)
-      # the spec's vectors use test calibrations: the gate's contract is under test here, the CAL_ID list has its own
-      stream = rebadge(stream, CAL_ID)
+      # the spec's vectors use test calibrations: the gate's contract is under test here, the pair list has its own
+      stream = rebadge(stream, cal_id)
       self.setUp()
       self.auto_fb = False
       self._reset_speed_measurement(20)

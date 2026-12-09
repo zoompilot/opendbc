@@ -8,11 +8,11 @@ The angle EPS (wire protocol M1), car side: the frame builder against the spec's
 telemetry decode against the spec's own decode, detection, the feedback interlock, openpilot's reference
 check and the sender.
 
-golden_m1/ holds verbatim copies of zoompilot-research eps_angle/spec25/tests/golden/frames_m1.json and
-logged_243.json (SHA256 below), and telemetry_m1.json (layout 4, spec revision 2.5): the 0x6B2 / 0x6B3
-streams of the spec's tick vectors as they reach the bus (closing frames included, frames can_transmit
-refused left out) and the spec's own decode of every frame. All three come from gen_golden_m1.py; never edit
-them by hand.
+golden_m1/ (BUILD 0x0A, spec25 revision 2.5.3) and golden_m1_b12/ (BUILD 0x0C, spec26 revision 2.6.3) each hold
+verbatim copies of the spec's tests/golden/frames_m1.json and logged_243.json (SHA256 below), and telemetry_m1.json
+(layout 4): the 0x6B2 / 0x6B3 streams of that spec's tick vectors as they reach the bus (closing frames included,
+frames can_transmit refused left out) and the spec's own decode of every frame. All come from gen_golden_m1.py; never
+edit them by hand. The stream tests run on both sets, each rebadged to its build's accepted pair (FIRMWARE_OF).
 """
 import hashlib
 import json
@@ -42,8 +42,13 @@ CAL_ID = angle.CAL_ID_R5   # cal_target_r5, build 0x0A's pair (angle.FIRMWARES)
 PAIR_CAL = dict(list(angle.FIRMWARES))  # a listed build's default IDENT page: its own pair
 
 
-def _load(name):
-  with open(os.path.join(GOLDEN, name), "rb") as f:
+GOLDEN_SETS = list(gen_golden_m1.GOLDEN_SETS)
+# the accepted pair each golden set's streams are rebadged to (its streams carry the spec's test calibrations)
+FIRMWARE_OF = {"golden_m1": (0x0A, angle.CAL_ID_R5), "golden_m1_b12": (0x0C, angle.CAL_ID_R8N)}
+
+
+def _load(name, golden_set="golden_m1"):
+  with open(os.path.join(os.path.dirname(GOLDEN), golden_set, name), "rb") as f:
     raw = f.read()
   return raw, json.loads(raw)
 
@@ -77,9 +82,10 @@ def speed_payload(used_kph=0., target_kph=None, bad=False, subst=False):
 
 # ---- golden frames ----
 class TestGoldenFrames:
-  def test_copies_match_source(self):
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_copies_match_source(self, golden_set):
     for name, sha in SOURCE_SHA256.items():
-      raw, _ = _load(name)
+      raw, _ = _load(name, golden_set)
       assert hashlib.sha256(raw).hexdigest() == sha, name
 
   def test_builder_reproduces_every_buildable_frame(self):
@@ -163,8 +169,8 @@ class TestGoldenFrames:
 
 
 # ---- telemetry ----
-def _telemetry():
-  _, data = _load("telemetry_m1.json")
+def _telemetry(golden_set="golden_m1"):
+  _, data = _load("telemetry_m1.json", golden_set)
   keys = {int(a): k for a, k in data["spec_keys"].items()}
   frames = [(row[0], bytes.fromhex(row[1]), dict(zip(keys[row[0]], row[2:], strict=True))) for row in data["frames"]]
   return data, frames
@@ -174,42 +180,91 @@ SPEC = gen_golden_m1.SPEC_DIR   # EPS_SPEC_DIR
 # revision 2.6.x's calibrations (v8, BUILD 0x0C) live in spec26, beside spec25
 SPEC26 = os.environ.get("EPS_SPEC26_DIR", os.path.join(os.path.dirname(os.path.abspath(SPEC)), "spec26"))
 CAL_V8 = ("cal_target_r8n",)
-# cal_target_r8n as the owner confirmed it (eps_angle DECISIONS.md 2026-12-08): cal_target_r8k with these three changed.
-# Used only while spec26 does not define cal_target_r8n itself.
-R8N_OVER_R8K = {"w_ref_max": 4819, "kv_q16": [6400, 6400, 4800, 0, 0, 0], "kv_sat": 450}
+
+
+# per golden set: its build, spec revision, number of tick vectors, and the tx_refused scenario's refused ticks (2.5.4
+# on: the busy 0x6B2s handed back, whose rows carry neither frame)
+SET_FACTS = {
+  "golden_m1": {"build": 0x0A, "revision": "2.5.3", "streams": 56, "refused": 11, "hand_back": 0},
+  "golden_m1_b12": {"build": 0x0C, "revision": "2.6.3", "streams": 72, "refused": 21, "hand_back": 17},
+}
 
 
 class TestTelemetry:
-  def test_golden_is_layout_4(self):
-    data, frames = _telemetry()
-    # the goldens are revision 2.5.3's (BUILD 0x0A), the first build on this side's list
-    assert (data["layout"], data["build"]) == (angle.LAYOUT_VERSION, angle.BUILD_IDS[0]) == (4, 0x0A)
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_golden_is_layout_4(self, golden_set):
+    data, frames = _telemetry(golden_set)
+    facts = SET_FACTS[golden_set]
+    # each set is its build's, the build of an accepted pair, from the spec revision the generator names
+    assert gen_golden_m1.GOLDEN_SETS[golden_set]["build"] == data["build"] == facts["build"] == FIRMWARE_OF[golden_set][0]
+    assert gen_golden_m1.GOLDEN_SETS[golden_set]["revision"] == facts["revision"]
+    assert FIRMWARE_OF[golden_set] in angle.FIRMWARES and set(FIRMWARE_OF.values()) == set(angle.FIRMWARES)
+    assert data["layout"] == angle.LAYOUT_VERSION == 4
     assert len(frames) > 1000
-    assert len(data["streams"]) == len(data["sources_sha256"]) == 56   # 2.5.2: 13 cross_<rule> goldens; 2.5.3: 4 bounds_ goldens
+    assert len(data["streams"]) == len(data["sources_sha256"]) == facts["streams"]
 
-  def test_speed_margin_is_the_specs(self):
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_speed_margin_is_the_specs(self, golden_set):
     # the speed allowance the EPS rows were made with (spec consts.CLAMP_SPEED_MARGIN_RAW), carried by the golden:
     # gen_golden_m1.py --check catches a spec change, this catches angle.py not following it
-    data, _ = _telemetry()
+    data, _ = _telemetry(golden_set)
     assert angle.CLAMP_SPEED_MARGIN_RAW == data["clamp_speed_margin_raw"] == 4
     assert angle.SPEED_MARGIN_KPH == angle.SPEED_MISMATCH_KPH == data["clamp_speed_margin_raw"] * 0.5
-    # revision 2.1: tx_refused holds only what reached the bus, the refused frames are listed apart
+    # revision 2.1: tx_refused holds only what reached the bus, the refused frames are listed apart. Revision 2.5.4
+    # (ERRATA J1): a busy 0x6B2 handed back takes its 0x6B3 with it, so its row is not in the stream at all
     refused = {tick: set(addrs) for tick, addrs in data["tx_refused"]["tx_refused"]}
-    assert list(data["tx_refused"]) == ["tx_refused"] and len(refused) == 11
+    hand_back = set(data.get("tx_hand_back", {}).get("tx_refused", []))
+    assert list(data["tx_refused"]) == ["tx_refused"] and len(refused) == SET_FACTS[golden_set]["refused"]
+    assert len(hand_back) == SET_FACTS[golden_set]["hand_back"] and hand_back <= {t for t, a in refused.items() if a == {angle.FB_FAST_ADDR}}
+    assert list(data.get("tx_hand_back", {})) in ([], ["tx_refused"])
+    rows = {t for t, *_ in data["streams"]["tx_refused"]}
+    assert not rows & hand_back
     for tick, fh, sh in data["streams"]["tx_refused"]:
       assert (fh is None) == (angle.FB_FAST_ADDR in refused.get(tick, ())), tick
       assert (sh is None) == (angle.FB_SLOW_ADDR in refused.get(tick, ())), tick
-    assert not set(refused) - {t for t, *_ in data["streams"]["tx_refused"]} - {162, 165} - set(range(300, 320, 3))
+    if golden_set == "golden_m1":
+      assert not set(refused) - rows - {162, 165} - set(range(300, 320, 3))
+    else:
+      # 2.5.4's rewritten scenario: the run's two counter-0 frames refused busy (never handed back), so neither row is on
+      # the bus; every other refusal is a row with the other frame, or a hand-back
+      both = {t for t, a in refused.items() if a == {angle.FB_FAST_ADDR, angle.FB_SLOW_ADDR}}
+      assert both == {0, 3} and set(refused) - rows - hand_back == both
 
-  @pytest.mark.skipif(not os.path.isfile(os.path.join(SPEC, "angle_ref_mazda.py")), reason="the eps_angle spec is not beside this repo")
-  def test_golden_is_current(self):
-    # golden_m1/ is exactly what gen_golden_m1.py makes from the spec today
-    for name, data in gen_golden_m1.build(SPEC).items():
-      raw, _ = _load(name)
-      assert raw == data, f"{name} is stale: run gen_golden_m1.py"
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_golden_is_current(self, golden_set):
+    # the set is exactly what gen_golden_m1.py makes from a spec folder at the set's own revision. Spec folders move on
+    # (spec25 is at 2.5.4, golden_m1 is 2.5.3's): with none at that revision on this machine there is nothing to
+    # compare with, which is a skip that names the revision, never a pass
+    spec_dir, why = gen_golden_m1.find_spec(golden_set)
+    if spec_dir is None:
+      pytest.skip(why)
+    assert gen_golden_m1.spec_revision(spec_dir) == gen_golden_m1.GOLDEN_SETS[golden_set]["revision"]
+    for name, made in gen_golden_m1.build(spec_dir, golden_set).items():
+      raw, _ = _load(name, golden_set)
+      assert raw == made, f"{golden_set}/{name} is stale: run gen_golden_m1.py {golden_set}"
 
-  def test_decode_matches_spec(self):
-    _, frames = _telemetry()
+  def test_spec_revision_reads_the_errata(self, tmp_path):
+    (tmp_path / "ERRATA.md").write_text("# Revision 2.5.3 (2026-12-07)\n## J0\n# Revision 2.5.4 (2026-12-07)\ntext\n")
+    assert gen_golden_m1.spec_revision(str(tmp_path)) == "2.5.4"
+    (tmp_path / "ERRATA.md").write_text("no heading\n")
+    assert gen_golden_m1.spec_revision(str(tmp_path)) is None
+    assert gen_golden_m1.spec_revision(str(tmp_path / "missing")) is None
+
+  def test_a_set_at_another_revision_is_not_compared(self, monkeypatch, tmp_path):
+    # a spec folder at another revision is never used for a set: find_spec passes it over and says so
+    (tmp_path / "ERRATA.md").write_text("# Revision 2.5.4 (2026-12-07)\n")
+    (tmp_path / "angle_ref_mazda.py").write_text("")
+    monkeypatch.setenv("EPS_SPEC253_DIR", str(tmp_path))
+    monkeypatch.setenv("EPS_SPEC_DIR", str(tmp_path))
+    monkeypatch.setattr(gen_golden_m1, "SPECS", str(tmp_path / "none"))
+    spec_dir, why = gen_golden_m1.find_spec("golden_m1")
+    assert spec_dir is None and "revision 2.5.3" in why and f"{tmp_path}: revision 2.5.4" in why
+    with pytest.raises(AssertionError):
+      gen_golden_m1.build(str(tmp_path), "golden_m1")
+
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_decode_matches_spec(self, golden_set):
+    _, frames = _telemetry(golden_set)
     seen_reasons, seen_pages = set(), set()
     for addr, d, e in frames:
       assert (angle.fb_checksum(addr, d) == d[7]) == bool(e["chk_ok"])
@@ -243,8 +298,9 @@ class TestTelemetry:
     assert {Reason.STEERING, Reason.NO_REQUEST, Reason.AUTHORITY_ZERO, Reason.SPEED_INVALID} <= seen_reasons
     assert seen_pages == set(Page)
 
-  def test_dbc_matches_decode(self):
-    _, frames = _telemetry()
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_dbc_matches_decode(self, golden_set):
+    _, frames = _telemetry(golden_set)
     parser = CANParser("mazda_2017", [("EPS_ANGLE_FB", 0), ("EPS_ANGLE_STATUS", 0)], 0)
     for addr, d, _ in frames:
       parser.update([(0, [(addr, d, 0)])])
@@ -271,17 +327,20 @@ class TestTelemetry:
         for sig, key in page.items():
           assert v[sig] == o[key], (o["page"], sig)
 
-  def test_streams_follow_the_contract(self):
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_streams_follow_the_contract(self, golden_set):
     # what the receiver relies on, in every spec stream (revision 2.2): both counters equal; 0 only at the
     # start of a run (the first two frames, and the first two after a call gap or a stock period), then next();
     # every run starts with an IDENT page; reason STEERING implies ARMED. Frames are 3 ticks (12 ms) apart,
     # or 1-2 ticks (4-8 ms) when the later one is a closing frame (ARMED fell, FAULT latched, or the run
     # ends after it), and the divider restarts there. A frame can_transmit refused is missing from the
-    # bus: the counters jump over it, and only there.
-    data, _ = _telemetry()
-    restarts = closing = short = pairs = blind = gap_runs = fault_runs = 0
+    # bus: the counters jump over it, and only there. Revision 2.5.4 on (ERRATA J1): a busy 0x6B2 handed back is
+    # missing too, but its counter is not used up: the next frame, 3 ticks on, carries it
+    data, _ = _telemetry(golden_set)
+    restarts = closing = short = pairs = blind = gap_runs = fault_runs = late_start = 0
     for name, stream in data["streams"].items():
-      refused = {tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs}
+      hand_back = set(data.get("tx_hand_back", {}).get(name, []))
+      refused = {tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs} - hand_back
       rows = []
       for tick, fh, sh in stream:
         f = angle.decode_fast(bytes.fromhex(fh)) if fh is not None else None
@@ -330,11 +389,17 @@ class TestTelemetry:
         if f["counter"] == angle.CTR_RESTART:
           restarts += 1
           assert sl is not None and sl["page"] == Page.IDENT and sl["build"] in angle.BUILD_IDS, (name, tick)
+        elif prev is None:
+          # 2.5.4 on: the run's counter-0 frames refused busy (no hand-back on counter 0): the stream starts on counter 1
+          assert data["tx_refused"].get(name) and f["counter"] == 1, (name, tick)
+          assert all(t < tick for t, _ in data["tx_refused"][name][:2]), (name, tick)
+          late_start += 1
         else:
-          assert prev is not None, (name, tick)
           gap = tick - prev[0]
-          # frames missing from the bus in between: each refused 0x6B2 moved the counter on by one
+          # frames missing from the bus in between: each refused 0x6B2 moved the counter on by one, a handed-back one
+          # did not
           missed = sum(1 for t in refused if prev[0] < t < tick)
+          backs = sum(1 for t in hand_back if prev[0] < t < tick)
           c = prev[1]["counter"]
           for _ in range(missed + 1):
             c = angle.next_counter(c)
@@ -345,7 +410,7 @@ class TestTelemetry:
             # STANDBY hold cover it (TestRevision24.test_silence_without_restart_needs_standby)
             blind += 1
           elif missed == 0:
-            assert gap == 3 or (gap in (1, 2) and is_closing), (name, tick, gap)
+            assert gap == 3 * (backs + 1) or (backs == 0 and gap in (1, 2) and is_closing), (name, tick, gap)
             short += gap in (1, 2)
         if f["reason"] == Reason.STEERING:
           assert f["armed"], (name, tick)
@@ -359,6 +424,7 @@ class TestTelemetry:
     assert closing > 10 and short >= 5 and pairs >= len(data["streams"])
     assert blind == 1 and gap_runs >= 1
     assert fault_runs >= 4   # 2.5.1: three stock-mode flips in flag_flip, the fault-word poke entering angle mode in word_poke
+    assert late_start == (golden_set == "golden_m1_b12")
 
 
 # ---- detection ----
@@ -1211,10 +1277,15 @@ def contract_ready(stream, jump_drops=False):
   written out independently of AngleFeedback and mazda.h. stream: the golden [tick, 0x6B2 hex or None, ...] rows;
   per row, whether DRIVE is allowed (build aside): the latest fresh 0x6B2 had the flags right and is no older than
   36 ms, and no good 0x6B2 since then had counter 0 or any flag wrong (the contract names ARMED 0; mazda.h ends it
-  on any of the three). A row without a 0x6B2 (refused by can_transmit) changes nothing but the age.
+  on any of the three). A row without a 0x6B2 (refused by can_transmit) changes nothing but the age. Nothing is
+  allowed before the stream's first IDENT page (a run whose counter-0 frames were all refused, revision 2.5.4's
+  tx_refused, starts without one); which build and CAL_ID it shows is left to the allow-list tests.
   jump_drops: AngleFeedback's stricter reading, where any good 0x6B2 that is not fresh ends it too."""
-  out, prev, streak, ok, ok_tick, skipped = [], None, 0, False, None, False
-  for tick, fh, *_ in stream:
+  out, prev, streak, ok, ok_tick, skipped, ident = [], None, 0, False, None, False, False
+  for tick, fh, *rest in stream:
+    sh = rest[0] if rest else None
+    if sh is not None and angle.decode_slow(bytes.fromhex(sh))["page"] == Page.IDENT:
+      ident = True
     if fh is not None:
       f = angle.decode_fast(bytes.fromhex(fh))
       c = f["counter"]
@@ -1232,7 +1303,7 @@ def contract_ready(stream, jump_drops=False):
         ok = False
       elif streak >= 2:
         ok, ok_tick = True, tick
-    out.append(ok and (tick - ok_tick) * EPS_TICK_MS <= FB_MAX_AGE_MS)
+    out.append(ident and ok and (tick - ok_tick) * EPS_TICK_MS <= FB_MAX_AGE_MS)
   return out
 
 
@@ -1255,17 +1326,24 @@ def rebadge(stream, cal_id=CAL_ID):
   return out
 
 
+# (contract reading, STEERING frames withheld) per golden set, test_steering_frames_allow_drive. 2.6.3 (2.5.4's hand-back)
+# withholds none: a busy 0x6B2 hands its counter back, so the sequence never jumps there, and the one refusal that does
+# jump (tick 120, the mailbox free) is one missed frame, which both readings keep
+WITHHELD = {"golden_m1": ((False, 1), (True, 2)), "golden_m1_b12": ((False, 0), (True, 0))}
+
+
 class TestSpecStreams:
   """The spec's own telemetry streams through AngleFeedback, frame by frame, against the contract."""
 
-  def test_feedback_follows_contract(self):
-    data, _ = _telemetry()
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_feedback_follows_contract(self, golden_set):
+    data, _ = _telemetry(golden_set)
     allowed_total = 0
     for name, stream in data["streams"].items():
       expect = contract_ready(stream, jump_drops=True)
       panda = contract_ready(stream)
       assert all(p or not e for e, p in zip(expect, panda, strict=True)), name   # never looser than the panda
-      stream = rebadge(stream)
+      stream = rebadge(stream, FIRMWARE_OF[golden_set][1])
       fb = AngleFeedback()
       sas = 0.
       for (_tick, fh, sh), exp in zip(stream, expect, strict=True):
@@ -1275,21 +1353,22 @@ class TestSpecStreams:
           sas = angle.decode_fast(bytes.fromhex(fh))["theta_deg"]
         _feed(fb, [(a, d) for a, d in ((angle.FB_SLOW_ADDR, _hex(sh)), (angle.FB_FAST_ADDR, _hex(fh))) if d is not None], sas)
         assert fb.eps_ready == exp, (name, _tick)
-        assert not fb.build_bad and fb.build_ok and not fb.ref_blocked, (name, _tick)
+        assert not fb.build_bad and fb.build_ok == (Page.IDENT in fb.pages) and not fb.ref_blocked, (name, _tick)
         allowed_total += exp
       # the scenarios that steer must allow DRIVE somewhere
       if any(fh and angle.decode_fast(bytes.fromhex(fh))["reason"] == Reason.STEERING for _, fh, _ in stream):
         assert any(expect), name
     assert allowed_total > 1000
 
-  def test_steering_frames_allow_drive(self):
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_steering_frames_allow_drive(self, golden_set):
     # every frame on which the spec's EPS reports STEERING also allows DRIVE under the contract (the
     # stricter counter-0 reading included): the receiver never takes away what the EPS is doing, with one
     # exception the spec makes (protocol_m1.md 3.0): a 0x6B2 can_transmit refused is a counter jump, and
     # the two frames after it are not fresh. Under the contract (panda) the last fresh frame keeps its 36 ms
     # through them; AngleFeedback withholds at once (jump_drops).
-    data, _ = _telemetry()
-    for jump_drops, n in ((False, 1), (True, 2)):
+    data, _ = _telemetry(golden_set)
+    for jump_drops, n in WITHHELD[golden_set]:
       steering = withheld = 0
       for name, stream in data["streams"].items():
         refused = [tick for tick, addrs in data["tx_refused"].get(name, []) if angle.FB_FAST_ADDR in addrs]
@@ -1301,8 +1380,8 @@ class TestSpecStreams:
               withheld += 1
               assert any(0 < tick - t <= 3 * 3 for t in refused), (name, tick)
       assert steering > 500
-      # contract: 171, three periods after the two refused 162, 165; AngleFeedback: also 168. The single refused
-      # 102 is one missed frame, which both keep
+      # golden_m1, contract: 171, three periods after the two refused 162, 165; AngleFeedback: also 168. The single
+      # refused 102 is one missed frame, which both keep
       assert withheld == n, jump_drops
 
 
@@ -1863,16 +1942,7 @@ def _spec_cal_ids_from(SPEC, for_car, names):
       s.loader.exec_module(mods[name])
     C, S = mods["consts"], mods["cal_sources"]
     if not for_car:
-      out = {}
-      for name in names:
-        if name == "cal_target_r8n" and name not in S.SOURCES:
-          o, t = S.overrides("cal_target_r8k")
-          o.update({k: (list(v) if isinstance(v, list) else v) for k, v in R8N_OVER_R8K.items()})
-          cal = C.cal_values(o, tags=t)
-        else:
-          cal = S.load(name)
-        out[name] = C.cal_id_of(C.serialise_cal(cal))
-      return out
+      return {name: C.cal_id_of(C.serialise_cal(S.load(name))) for name in names}
     out = {}
     for name in S.SOURCES:
       try:
@@ -1897,17 +1967,13 @@ class TestRevision24:
   @pytest.mark.skipif(not os.path.isfile(os.path.join(SPEC, "cal_sources.py")) or not os.path.isfile(os.path.join(SPEC26, "cal_sources.py")),
                       reason="the eps_angle specs are not beside this repo")
   def test_cal_ids_are_what_the_spec_accepts_for_the_car(self):
-    # every listed calibration is one the specs' serialise_cal(for_car=True) accept, with the same CAL_ID. The list is
-    # narrower than the specs' (cal_fd_r5 and cal_target_r8k were dropped 2026-12-08). r8n is listed ahead of spec26:
-    # expected to fail (xfail) until spec26 defines cal_target_r8n
+    # every listed calibration is one the specs' serialise_cal(for_car=True) accept, with the same CAL_ID: r5 from spec25,
+    # r8n from spec26 (revision 2.6.3, owner-confirmed). The list is narrower than the specs' (cal_fd_r5 and
+    # cal_target_r8k were dropped 2026-12-08)
     accepted = _spec_cal_ids(for_car=True)
     listed = {name: cid for cid, name in angle.CAL_IDS.items()}
     assert listed == {"cal_target_r5": 0xF272, "cal_target_r8n": 0x7D80}
-    missing = {name for name in listed if name not in accepted}
-    assert {name: accepted[name] for name in listed if name in accepted} == {k: v for k, v in listed.items() if k not in missing}
-    if missing:
-      assert missing == {"cal_target_r8n"}
-      pytest.xfail("cal_target_r8n is not in spec26's for-car calibrations yet")
+    assert {name: accepted.get(name) for name in listed} == listed
 
   def test_cal_ids_match_the_panda(self):
     # mazda.h MAZDA_ANGLE_FIRMWARES is the same (BUILD, CAL_ID) pairs, in the same order, and each CAL_ID is one named
@@ -1963,24 +2029,25 @@ class TestRevision24:
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])
     assert fb.ready and not fb.permanent_fault and fb.cal_id == cal_id
 
-  def test_spec_streams_by_their_own_cal_id(self):
-    # unrebadged, every spec stream on a listed calibration is accepted and every other one refused for good. Revision
+  @pytest.mark.parametrize("golden_set", GOLDEN_SETS)
+  def test_spec_streams_by_their_own_cal_id(self, golden_set):
+    # unrebadged, every spec stream on an accepted pair is accepted and every other one refused for good. Revision
     # 2.5's vectors all run on calibrations the car side does not list (cal_first_drive in layout v6, 0xC8A5, and test
-    # blocks), so every one of them is refused
-    data, _ = _telemetry()
+    # blocks), and 2.6.3's on its own test blocks and r8k (0xA07B), so every one of them is refused
+    data, _ = _telemetry(golden_set)
     listed = refused = 0
     for name, stream in data["streams"].items():
       fb = AngleFeedback()
       for _tick, fh, sh in stream:
         _feed(fb, [(a, d) for a, d in ((angle.FB_SLOW_ADDR, _hex(sh)), (angle.FB_FAST_ADDR, _hex(fh))) if d is not None])
       assert fb.cal_id is not None, name
-      if fb.cal_id in angle.CAL_IDS:
+      if (data["build"], fb.cal_id) in angle.FIRMWARES:
         assert not fb.cal_bad and not fb.permanent_fault, name
         listed += 1
       else:
         assert fb.cal_bad and fb.permanent_fault and not fb.ready and fb.cause == angle.Cause.CAL_UNKNOWN, name
         refused += 1
-    assert listed == 0 and refused == len(data["streams"]) == 56
+    assert listed == 0 and refused == len(data["streams"]) == SET_FACTS[golden_set]["streams"]
 
   def _engaged(self):
     r = Run()
