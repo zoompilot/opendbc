@@ -351,6 +351,7 @@ def run(phases, v=20., sim=None, controlsd=False, pause=None):
                       "lat": lat, "t_us": sim.frame * 10_000, "auth_clipped": cast(CarState, ci.CS).angle_auth_clipped,
                       "v_ego": cs.vEgo, "standstill": cs.standstill, "reason": sim.reason, "eps_drive": sim.drive,
                       "cause": ci.CC.angle_sender.cause, "pressed": cs.steeringPressed,
+                      "sender_trips": cast(CarState, ci.CS).angle_fb.sender_check.trips,
                       "fault_cause": cast(CarState, ci.CS).angle_fault_cause,
                       "self_clearing": cast(CarState, ci.CS).angle_fault_self_clearing,
                       "fade_s": getattr(ci.CC.angle_sender, "fade_s", angle.ENGAGE_FADE_S), "desired": desired(i)})
@@ -1201,3 +1202,56 @@ class TestSteeringPressed:
     # 12 counts is between the levels: still pressed; under 10 for 0.2 s: released
     off = next(r["i"] for r in recs[on:] if not r["pressed"])
     assert 230 + 18 <= off <= 230 + 23
+
+
+class _MutedBus(AngleEpsCar):
+  """The car's bus silent (a bus-off) for frames in mute: nothing received, the controller keeps packing frames."""
+
+  def __init__(self, mute):
+    super().__init__()
+    self.mute = mute
+
+  def can(self):
+    msgs = super().can()
+    return [] if self.frame in self.mute else msgs
+
+
+class TestSenderCounter:
+  """SenderCheck's counter rule on the whole stack (CarController's own counter, carstate, the panda)."""
+
+  def test_healthy_stack_never_trips(self):
+    # start, steering, and a 0.5 s bus-off in the middle: the read-back is of the frame packed, whose counter moves once
+    # per call whatever the bus did
+    sim = _MutedBus(mute=range(500, 550))
+    recs = run([("engage", 400, True, _sine(5., 200), None), ("busoff", 600, True, _sine(5., 200), None)], sim=sim)
+    assert not any(r["cause"] == angle.Cause.SENDER_CHECK or r["sender_trips"] for r in recs)
+    ctrs = [r["frame"]["ctr"] for r in recs]
+    assert all(b == (a + 1) % 16 for a, b in zip(ctrs, ctrs[1:], strict=False))
+
+  @pytest.mark.parametrize("bug", ["skip", "repeat"])
+  def test_counter_bug_is_a_sender_fault(self, monkeypatch, bug):
+    # negative control: a packer whose counter skips one (or repeats one) once, mid-drive. The frame goes out (the EPS never
+    # checks a skip; a repeat is the panda's to refuse), the next frame is STANDBY, Cause.SENDER_CHECK, not permanent, and
+    # DRIVE comes back after the block
+    from opendbc.car.mazda import mazdacan
+    real = mazdacan.create_angle_control
+    calls = [0]
+
+    def packer(p, frame, mode, target):
+      calls[0] += 1
+      if calls[0] >= 300:
+        frame += 1 if bug == "skip" else -1
+      return real(p, frame, mode, target)
+
+    monkeypatch.setattr(mazdacan, "create_angle_control", packer)
+    recs = run([("engage", 299, True, _sine(5., 200), None), ("bug", 400, True, _sine(5., 200), None)])
+    bugged = phase(recs, "bug")
+    assert all(r["mode"] == angle.MODE_DRIVE for r in recs[200:299])
+    assert bugged[0]["mode"] == angle.MODE_DRIVE and bugged[0]["sender_trips"] == 1 and recs[298]["sender_trips"] == 0
+    assert bugged[1]["mode"] == angle.MODE_STANDBY and bugged[1]["fault_temp"] and not bugged[1]["fault_perm"]
+    # a skip reaches the EPS as a good frame, so the sender check is the only reaction; a repeat the panda also refuses
+    # (and the EPS ignores), so the sender's cause may name that instead
+    assert bugged[1]["cause"] == angle.Cause.SENDER_CHECK or bug == "repeat"
+    assert all(r["sender_trips"] == 1 for r in bugged)
+    # the offset stays one, so the rule sees consecutive counters again and the block runs out
+    assert any(r["mode"] == angle.MODE_DRIVE for r in bugged[round(angle.SENDER_BLOCK_S * 100) + 1:])

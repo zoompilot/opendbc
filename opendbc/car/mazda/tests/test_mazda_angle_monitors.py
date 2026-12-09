@@ -270,7 +270,8 @@ class TestWheelSpeed:
 class TestSenderCheck:
   def _wire(self, r, mode, target):
     packer = CANPacker("mazda_2017")
-    return mazdacan.create_angle_control(packer, 0, mode, target)[1]
+    r._test_frame = getattr(r, "_test_frame", -1) + 1   # one frame per call, as CarController's counter
+    return mazdacan.create_angle_control(packer, r._test_frame, mode, target)[1]
 
   def test_healthy_frames_never_trip(self):
     packer = CANPacker("mazda_2017")
@@ -315,3 +316,43 @@ class TestSenderCheck:
       trips.append(r.fb.sender_check.trips)
     first = trips.index(1)
     assert angle.SENDER_STUCK_FRAMES <= first <= angle.SENDER_STUCK_FRAMES + 3
+
+
+class TestSenderCounter:
+  """The counter rule on its own: consecutive calls only."""
+
+  def _check(self, r, frame, call_update=True):
+    if call_update:
+      r.step(desired=0., v=30., reason=Reason.STEERING if r.s.drive else Reason.NO_REQUEST)
+    e = r.fb.sender_check.expect
+    dat = mazdacan.create_angle_control(CANPacker("mazda_2017"), frame, e["mode"] if e else angle.MODE_STANDBY,
+                                        e["target"] if e else 0)[1]
+    r.s.check_wire(r.fb, dat)
+    return r.fb.sender_check.trips
+
+  def test_first_frame_any_counter(self):
+    r = engaged(30.)
+    r.fb.sender_check = angle.SenderCheck()   # a fresh start: nothing checked yet
+    assert self._check(r, 7) == 0 and self._check(r, 8) == 0
+
+  def test_skip_and_repeat_trip(self):
+    for second in (10, 8):   # skip one, repeat
+      r = engaged(30.)
+      r.fb.sender_check = angle.SenderCheck()
+      assert self._check(r, 8) == 0
+      assert self._check(r, second) == 1 and r.fb.cause == Cause.SENDER_CHECK
+
+  def test_wraps(self):
+    r = engaged(30.)
+    r.fb.sender_check = angle.SenderCheck()
+    for frame in range(10, 40):
+      assert self._check(r, frame) == 0
+
+  def test_not_across_a_call_without_a_frame(self):
+    # a controller call whose frame was never read back (a send gap): the next frame's counter is not compared
+    r = engaged(30.)
+    r.fb.sender_check = angle.SenderCheck()
+    assert self._check(r, 3) == 0
+    r.step(desired=0., v=30., reason=Reason.STEERING)
+    r.fb.sender_check.expect = None
+    assert self._check(r, 9) == 0 and self._check(r, 10) == 0

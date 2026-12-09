@@ -1308,6 +1308,11 @@ class YawConsistency:
 # SENDER_STUCK_DEG or more away and the rate step allows at least 0.1 deg is stuck. Either: STANDBY, steerFaultTemporary,
 # no DRIVE for SENDER_BLOCK_S (Cause.SENDER_CHECK). Healthy code never meets either: the rate step is 0.11 deg per frame
 # or more up to 45 m/s and the target moves one grid count toward any plan 0.15 deg away.
+# The counter (byte 0 [7:4]): the EPS refuses a repeat but never checks a skip, and the panda only refuses a repeat. On
+# two controller calls in a row (the sender's update count, AngleSender.calls), the second frame's counter must be the
+# first's + 1 mod 16; a repeat or a skip is the same fault. Not compared across a call without a frame (no check_wire),
+# nor on the first frame after start; the read-back is of the frame packed, so a send gap or bus-off on the bus side
+# never shows here (CarController.frame, the counter's source, moves once per call either way).
 SENDER_STUCK_DEG = 0.2
 SENDER_STUCK_FRAMES = 10
 SENDER_BLOCK_S = 1.
@@ -1318,18 +1323,23 @@ class SenderCheck:
     self.expect: dict | None = None   # what the sender computed this frame, and the inputs to recompute the plan
     self.last_target: int | None = None
     self.stuck_frames = 0
+    self.last_call: int | None = None   # the sender's update count at the last frame checked
+    self.last_ctr: int | None = None
     self.block_until_ns: int | None = None
     self.trips = 0
 
   def blocked(self, now_ns: int) -> bool:
     return self.block_until_ns is not None and now_ns < self.block_until_ns
 
-  def check(self, now_ns: int, wire: dict) -> bool:
-    """wire: decode_m1 of the 0x243 the controller packed this frame. True when it trips."""
+  def check(self, now_ns: int, wire: dict, call: int | None = None) -> bool:
+    """wire: decode_m1 of the 0x243 the controller packed this frame; call: the sender's update count. True when it trips."""
     e, self.expect = self.expect, None
+    consecutive = call is not None and self.last_call is not None and call == self.last_call + 1
+    skipped = consecutive and wire["ctr"] != (self.last_ctr + 1) % 16
+    self.last_call, self.last_ctr = call, wire["ctr"]
     if e is None:
       return False
-    bad = wire["marker"] != MARKER or wire["mode"] != e["mode"] or wire["target"] != e["target"]
+    bad = wire["marker"] != MARKER or wire["mode"] != e["mode"] or wire["target"] != e["target"] or skipped
     stuck = False
     if e["mode"] == MODE_DRIVE and e["plan"] is not None:
       frozen = self.last_target == wire["target"]
@@ -1343,7 +1353,7 @@ class SenderCheck:
       self.trips += 1
       self.stuck_frames = 0
       self.block_until_ns = now_ns + int(SENDER_BLOCK_S * 1e9)
-      carlog.error({"event": "mazdaAngleSenderCheck", "bad_frame": bad, "stuck": stuck, "wire_target": wire["target"],
+      carlog.error({"event": "mazdaAngleSenderCheck", "bad_frame": bad, "stuck": stuck, "counter_skip": skipped, "wire_target": wire["target"],
                     "target": e["target"], "mode": e["mode"], "trips": self.trips})
       return True
     return False
@@ -1371,6 +1381,7 @@ class AngleSender:
     self.cause = Cause.NONE
     self.track = TrackingMonitor()
     self.track_block_ns: int | None = None   # a tracking trip: no DRIVE until TRACK_BLOCK_S after it
+    self.calls = 0                  # update() calls, for SenderCheck's counter rule
     self.track_trips = 0
     self.steering_since_ns: int | None = None  # the EPS has reported STEERING, hands off, since then
     self.fade_s = ENGAGE_FADE_S     # this DRIVE's engage fade: shorter on a quick resume
@@ -1391,6 +1402,7 @@ class AngleSender:
     its loop on THETA, so a DRIVE target is the plan plus the offset estimate (fb.meas_offset, THETA - 0x082, slewed); a
     STANDBY target is 0x082 itself, as the panda requires. curvature and yaw_rate: carControl's currentCurvature and
     angularVelocity z, for YawConsistency (None without a calibrated pose)."""
+    self.calls += 1
     fb.yaw.update(fb.now_ns, v_ego_raw, wheel_deg, pressed, driver_torque, curvature, yaw_rate)
     if fb.restarted:
       # a new telemetry run (counter 0): the EPS came back from a call gap or a stock period and is not
@@ -1551,7 +1563,7 @@ class AngleSender:
 
   def check_wire(self, fb: AngleFeedback, dat: bytes) -> None:
     """The 0x243 the controller packed this frame, decoded, against what update() returned (SenderCheck)."""
-    fb.sender_check.check(fb.now_ns, decode_m1(dat))
+    fb.sender_check.check(fb.now_ns, decode_m1(dat), self.calls)
 
 
 def angle_eps_fw(car_fw: list[structs.CarParams.CarFw]) -> set[bytes]:

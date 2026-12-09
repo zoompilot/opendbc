@@ -188,7 +188,7 @@ Host side only; the panda has none of them. Each one's constants and the evidenc
 - Not in the panda: its tolerance needs the 0x6B3 limit flags and the driver's torque gates to stay clear of false trips, and rests on 21.5 min of DRIVE on one firmware; a panda refusal ends steering mid-curve with no warning first.
 - Yaw check (`YawConsistency`, hazard 4): an 0x082 that is itself off, which `RefCheck` cannot see. It only runs where livePose exists and the wheel is steady, so a city drive may never check.
 - Wheel speeds (hazard 7): see the table above; the panda's 2 m/s check stays as it was.
-- Sender read-back (`SenderCheck`, hazard 5): a frozen target under a running counter was seen by nothing (the panda checks the counter; the EPS and `TrackingMonitor` compare THETA with what was sent, which it follows).
+- Sender read-back (`SenderCheck`, hazard 5): a frozen target under a running counter was seen by nothing (the panda checks the counter; the EPS and `TrackingMonitor` compare THETA with what was sent, which it follows). It also checks the 0x243 counter on consecutive controller calls (last + 1 mod 16): neither the EPS nor the panda checks a skip.
 
 ## Revision 2.5 port round
 
