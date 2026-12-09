@@ -39,6 +39,7 @@ M = "modes/mazda.h"
 PAIR = "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && (MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id));"
 PAIR_R5 = "    {0x0AU, MAZDA_ANGLE_CAL_ID_R5},   // revision 2.5.3\n"
 PAIR_R8N = "    {0x0CU, MAZDA_ANGLE_CAL_ID_R8N},  // revision 2.6.x\n"
+PAIR_R8Q = "    {0x0CU, MAZDA_ANGLE_CAL_ID_R8Q},  // revision 2.6.4\n"
 WHEEL_SPEEDS_RX = ("    {.msg = {{MAZDA_WHEEL_SPEEDS, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, " +
                    ".ignore_quality_flag = true}, { 0 }, { 0 }}},\n")
 # (name, file, original text, mutated text): the original must occur exactly once
@@ -137,6 +138,11 @@ MUTANTS = [
   ("cal_list_fb0_back", M, PAIR_R8N, PAIR_R8N + "    {0x0AU, 0x5636U},\n"),
   ("cal_list_r8g_added", M, PAIR_R8N, PAIR_R8N + "    {0x0CU, 0xFC18U},\n"),
   ("r8n_dropped", M, PAIR_R8N, ""),
+  # 2026-12-09: r8q (0xDAA2) the chosen tuning, r8p (0x7ED5) built and not chosen
+  ("r8q_dropped", M, PAIR_R8Q, ""),
+  ("r8q_on_build_0a", M, PAIR_R8Q, PAIR_R8Q.replace("0x0CU", "0x0AU")),
+  ("cal_r8q_is_r8p", M, "#define MAZDA_ANGLE_CAL_ID_R8Q  0xDAA2U", "#define MAZDA_ANGLE_CAL_ID_R8Q  0x7ED5U"),
+  ("cal_list_r8p_added", M, PAIR_R8Q, PAIR_R8Q + "    {0x0CU, 0x7ED5U},\n"),
   ("r5_dropped", M, PAIR_R5, ""),
   ("build_checked_on_every_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
    "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && mazda_angle_firmware_known(msg->data[4], " +

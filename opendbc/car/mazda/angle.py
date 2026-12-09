@@ -70,18 +70,23 @@ SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all
 #   kv_sat 450. 0x0C changes the EPS's loop law (spec26 ERRATA K1 and L1) and calibration format, not the wire: the same
 #   reasons, counters and pages, every telemetry field keeping its meaning (I_TERM and D_PRE come from the R8 law; this
 #   side only logs them).
+#   cal_target_r8q (0xDAA2), revision 2.6.4's chosen tuning (2026-12-09): r8n with ki_q16 / ks_q16 / kf_d changed at the
+#   60 / 80 / 120 km/h knots only. r8n stays accepted (owner-confirmed, an image on the same firmware); r8p (0x7ED5)
+#   was not chosen and is refused.
 # Dropped 2026-12-08, refused again: cal_fd_r5 (0x5F86), BUILD 0x0B (revision 2.5.4) and cal_target_r8k (0xA07B, never
 # off the bench, superseded by r8n).
 CAL_ID_R5 = 0xF272
 # r8n's CAL_ID: the spec26 serialiser's for the block above, the value the firmware build reports. A different build
 # report is corrected here and in mazda.h MAZDA_ANGLE_CAL_ID_R8N.
 CAL_ID_R8N = 0x7D80
+CAL_ID_R8Q = 0xDAA2       # the spec26 serialiser's for cal_target_r8q; mazda.h MAZDA_ANGLE_CAL_ID_R8Q
 BUILD_12 = 0x0C
 # BUILD 0x0C's accepted calibrations, {CAL_ID: spec26 name}. Choosing the final tuning is one entry here and one row in
 # mazda.h's MAZDA_ANGLE_FIRMWARES (the pins in the tests then name it); FIRMWARES, FIRMWARE_STEER_DELAYS and PLAUS_TIERS
 # follow from this. Its delay and plausibility tiers are build 12's (r8n's simulated delay, r5's tiers) until it has its own.
 BUILD_12_CALS = {
   CAL_ID_R8N: "cal_target_r8n",
+  CAL_ID_R8Q: "cal_target_r8q",
 }
 FIRMWARES = {
   (0x0A, CAL_ID_R5): "cal_target_r5",
@@ -220,11 +225,15 @@ ANGLE_MODEL_PLATFORM = "MAZDA_CX5_2022"
 #   control/receiver_261 delay_r8k.py: target to THETA, lagd's NCC form; that harness put r5 about a third long against
 #   its measured 0.33). lagd measures only above 80 km/h (its MIN_VEGO); below, the fixed number is all there is. An
 #   on-car measurement replaces it.
+# - r8q (BUILD 0x0C): STEER_ACTUATOR_DELAY_R8Q 0.25 s [simulated: 0.24-0.28 s at 90-130 km/h, eps_angle
+#   control/turn1020_2026-12-08 ADDENDUM 10 item 4; not measured on a car].
 STEER_ACTUATOR_DELAY = 0.33
 STEER_ACTUATOR_DELAY_R8N = 0.20   # re-measured in simulation for r8n (+-0.06 s), not measured on a car
+STEER_ACTUATOR_DELAY_R8Q = 0.25   # simulated for r8q (0.24-0.28 s at 90-130 km/h), not measured on a car
 FIRMWARE_STEER_DELAYS = {
   (0x0A, CAL_ID_R5): 0.33,
   **{(BUILD_12, cal_id): STEER_ACTUATOR_DELAY_R8N for cal_id in BUILD_12_CALS},
+  (BUILD_12, CAL_ID_R8Q): STEER_ACTUATOR_DELAY_R8Q,
 }
 # steerLimitTimer: how long latcontrol_angle's 2.5 deg desired-vs-measured error must last (above 5 m/s, not while
 # steeringPressed) before openpilot calls the steering saturated. Chosen from the tuned loop's simulated tracking error

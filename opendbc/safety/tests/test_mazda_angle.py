@@ -741,7 +741,7 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
 
   def test_gate_listed_cal_ids(self):
     # the IDENT page's (BUILD, CAL_ID) must be an accepted pair (angle.FIRMWARES): exactly r5 on 0x0A and r8n on 0x0C
-    self.assertEqual(set(angle.FIRMWARES), {(0x0A, 0xF272), (0x0C, 0x7D80)})
+    self.assertEqual(set(angle.FIRMWARES), {(0x0A, 0xF272), (0x0C, 0x7D80), (0x0C, 0xDAA2)})
     for build, cal_id in angle.FIRMWARES:
       payload = [build, *cal_id.to_bytes(2, "big")]
       self.assertTrue(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
@@ -750,9 +750,10 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
 
   def test_gate_cross_and_dropped_pairs(self):
     # build and calibration are one check: a listed CAL_ID on the other listed build is refused, and so are r8k (0xA07B,
-    # superseded) and cal_fd_r5 (0x5F86, dropped) on either build, sticky like a wrong build
+    # superseded) and cal_fd_r5 (0x5F86, dropped) on either build, and r8p (0x7ED5, built but not chosen), sticky like a
+    # wrong build
     for build, cal_id in ((0x0A, 0x7D80), (0x0C, 0xF272), (0x0A, 0xA07B), (0x0C, 0xA07B), (0x0A, 0x5F86), (0x0C, 0x5F86),
-                          (0x0B, 0xF272), (0x0B, 0x5F86)):
+                          (0x0B, 0xF272), (0x0B, 0x5F86), (0x0A, 0xDAA2), (0x0C, 0x7ED5)):
       payload = [build, *cal_id.to_bytes(2, "big")]
       self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
                        (hex(build), hex(cal_id)))

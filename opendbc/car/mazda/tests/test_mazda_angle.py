@@ -1976,7 +1976,7 @@ class TestRevision24:
     # cal_target_r8k were dropped 2026-12-08)
     accepted = _spec_cal_ids(for_car=True)
     listed = {name: cid for cid, name in angle.CAL_IDS.items()}
-    assert listed == {"cal_target_r5": 0xF272, "cal_target_r8n": 0x7D80}
+    assert listed == {"cal_target_r5": 0xF272, "cal_target_r8n": 0x7D80, "cal_target_r8q": 0xDAA2}
     assert {name: accepted.get(name) for name in listed} == listed
 
   def test_cal_ids_match_the_panda(self):
@@ -1986,17 +1986,18 @@ class TestRevision24:
     with open(os.path.join(os.path.dirname(angle.__file__), "../../safety/modes/mazda.h")) as f:
       src = f.read()
     names = {n: int(v, 16) for n, v in re.findall(r"#define (MAZDA_ANGLE_CAL_ID_\w+)\s+0x([0-9A-F]{4})U", src)}
-    assert names == {"MAZDA_ANGLE_CAL_ID_R5": angle.CAL_ID_R5, "MAZDA_ANGLE_CAL_ID_R8N": angle.CAL_ID_R8N}
+    assert names == {"MAZDA_ANGLE_CAL_ID_R5": angle.CAL_ID_R5, "MAZDA_ANGLE_CAL_ID_R8N": angle.CAL_ID_R8N,
+                     "MAZDA_ANGLE_CAL_ID_R8Q": angle.CAL_ID_R8Q}
     body = re.search(r"MAZDA_ANGLE_FIRMWARES\[\] = \{(.*?)\};", src, re.S).group(1)
     pairs = [(int(b, 16), names[c]) for b, c in re.findall(r"\{0x([0-9A-F]{2})U, (MAZDA_ANGLE_CAL_ID_\w+)\}", body)]
     assert pairs == list(angle.FIRMWARES)
 
   def test_accepted_pairs(self):
     # exactly these: r5 on revision 2.5.3, r8n on build 12
-    assert angle.FIRMWARES == {(0x0A, 0xF272): "cal_target_r5", (0x0C, 0x7D80): "cal_target_r8n"}
+    assert angle.FIRMWARES == {(0x0A, 0xF272): "cal_target_r5", (0x0C, 0x7D80): "cal_target_r8n", (0x0C, 0xDAA2): "cal_target_r8q"}
 
   @pytest.mark.parametrize("build,cal_id", [(0x0A, 0x7D80), (0x0C, 0xF272), (0x0A, 0xA07B), (0x0C, 0xA07B), (0x0A, 0x5F86),
-                                            (0x0C, 0x5F86)])
+                                            (0x0C, 0x5F86), (0x0A, 0xDAA2), (0x0C, 0x7ED5)])
   def test_cross_and_dropped_pairs_refuse_drive(self, build, cal_id):
     # a listed CAL_ID on the other listed build, r8k (superseded, never off the bench) and cal_fd_r5 (dropped) on either
     fb = _ready_fb(build=build)
@@ -2287,7 +2288,7 @@ class TestFirmwareDelay:
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, Page.LOOP)), (angle.FB_FAST_ADDR, fast(3))])
     assert fb.steer_actuator_delay is None
 
-  @pytest.mark.parametrize("build,cal_id,delay", [(0x0A, 0xF272, 0.33), (0x0C, 0x7D80, 0.20)])
+  @pytest.mark.parametrize("build,cal_id,delay", [(0x0A, 0xF272, 0.33), (0x0C, 0x7D80, 0.20), (0x0C, 0xDAA2, 0.25)])
   def test_reported_firmware(self, build, cal_id, delay):
     fb = _ready_fb(build=build)
     _feed(fb, [(angle.FB_SLOW_ADDR, slow(3, payload=[build, *cal_id.to_bytes(2, "big")])), (angle.FB_FAST_ADDR, fast(3))])

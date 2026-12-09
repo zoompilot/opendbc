@@ -163,6 +163,7 @@ static bool mazda_openpilot_controlling(void);
 // 2.5.3; 0x0C is revision 2.6.x, which changes only the EPS's loop law and its calibration format (v8), not the wire.
 #define MAZDA_ANGLE_CAL_ID_R5   0xF272U  // cal_target_r5, calibration v6
 #define MAZDA_ANGLE_CAL_ID_R8N  0x7D80U  // cal_target_r8n, calibration v8 (the spec26 serialiser's, as the build reports)
+#define MAZDA_ANGLE_CAL_ID_R8Q  0xDAA2U  // cal_target_r8q, calibration v8, revision 2.6.4's chosen tuning
 typedef struct {
   uint8_t build;
   uint16_t cal_id;
@@ -172,6 +173,7 @@ static bool mazda_angle_firmware_known(uint8_t build, uint16_t cal_id) {
   static const MazdaAngleFirmware MAZDA_ANGLE_FIRMWARES[] = {
     {0x0AU, MAZDA_ANGLE_CAL_ID_R5},   // revision 2.5.3
     {0x0CU, MAZDA_ANGLE_CAL_ID_R8N},  // revision 2.6.x
+    {0x0CU, MAZDA_ANGLE_CAL_ID_R8Q},  // revision 2.6.4
   };
   bool known = false;
   for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_FIRMWARES) / sizeof(MAZDA_ANGLE_FIRMWARES[0])); i++) {
