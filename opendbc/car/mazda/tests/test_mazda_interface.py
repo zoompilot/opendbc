@@ -13,7 +13,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda.fingerprints import FW_VERSIONS
-from opendbc.car.mazda.tests.conftest import CAM_LKAS, CAM_LANEINFO, car_interface, car_params, eps_fw, radar_fw
+from opendbc.car.mazda.tests.conftest import CAM_LKAS, CAM_LANEINFO, car_fw, car_interface, car_params, eps_fw, radar_fw
 from opendbc.car.mazda.values import CAR, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
   MazdaFlags, MazdaSafetyFlags
 
@@ -158,6 +158,20 @@ class TestForeignRadar:
     # a stock EPS keeps the offer off even with the G46L present
     stock = car_params(CAR.MAZDA_CX5_KE, car_fw=[radar_fw(G46L_FW)], alpha_long=True)
     assert not stock.alphaLongitudinalAvailable
+
+  def test_pcm_hold_unless_the_pcm_is_a_known_denso(self):
+    # the race holds the bus over the PCM's reads on every PCM but a known Denso part, which checks
+    # every frame: an unknown or unread PCM must not race without the hold
+    def engine_fw(part):
+      return [car_fw(Ecu.engine, 0x7e0, part + b'\x00' * 16)]
+    for part, hold in ((b'PW8G-188K2-A', False), (b'PX2G-188K2-H', True), (b'PX2H-188K2-H', True), (None, True)):
+      fw = eps_fw(SWAPPED_EPS_FW) + (engine_fw(part) if part else [])
+      CP = car_params(CAR.MAZDA_CX5_2022, car_fw=fw, alpha_long=True)
+      assert CP.openpilotLongitudinalControl
+      assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.PCM_HOLD.value) == hold, part
+    # without alpha long nothing races, so nothing holds
+    stock = car_params(CAR.MAZDA_CX5_2022, car_fw=eps_fw(SWAPPED_EPS_FW) + engine_fw(b'PX2G-188K2-H'))
+    assert not stock.safetyConfigs[0].safetyParam & MazdaSafetyFlags.PCM_HOLD.value
 
   def test_an_unknown_radar_keeps_the_stock_parse_path(self):
     # an unlisted newer revision of a working radar must not silently lose its tracks:

@@ -286,6 +286,7 @@ class SimCar:
     self.pcm_accel = 0.
     # the panda's race slot: the held request and the radar frame that armed it
     self.race_op: tuple[int, bytes] | None = None
+    self.race_live = False
     self.race_stock: tuple[int, bytes] | None = None
 
   def pcm_take(self, dat):
@@ -334,15 +335,19 @@ class SimCar:
 
   def race(self, safety) -> list:
     """The panda's race slot (board/drivers/race.h): 4 ms after the radar's CRZ_INFO (the next
-    10 ms frame here),
-    the held request if it is under 60 ms old, as safety_race_build makes it. The frame reaches
-    the PCM and comes back to openpilot as its TX echo (src 128)."""
-    if self.race_stock is None or self.race_op is None or self.race_stock[0] != self.frame - 1 or self.frame - self.race_op[0] > 6:
+    10 ms frame here), safety_race_build makes the frame from the held request and its age. A
+    request 60 ms old or more only extends an unbroken race (the hand-back). The frame reaches the
+    PCM and comes back to openpilot as its TX echo (src 128)."""
+    if self.race_stock is None or self.race_op is None or self.race_stock[0] != self.frame - 1:
+      return []
+    age_us = (self.frame - self.race_op[0]) * 10000
+    if age_us >= 60000 and not self.race_live:
       return []
     out = libsafety_py.ffi.new('CANPacket_t *')
     stock = libsafety_py.make_CANPacket(0x21b, 0, self.race_stock[1])
     op = libsafety_py.make_CANPacket(0x21b, 0, self.race_op[1])
-    if not safety.safety_race_build(stock, op, out):
+    self.race_live = bool(safety.safety_race_build(stock, op, age_us, out))
+    if not self.race_live:
       return []
     dat = bytes(out[0].data[0:8])
     self.pcm_take(dat)

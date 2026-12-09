@@ -215,12 +215,24 @@ typedef struct {
 
 // A stock frame the panda replaces by beating its sender to the next counter value. A safety mode
 // offers one through its race_slot hook, and its race_build hook turns the sender's frame and openpilot's last approved frame into the one
-// sent delay_us after the sender's, while openpilot's is younger than max_age_us.
+// sent delay_us after the sender's. openpilot's frame races while younger than max_age_us; an older one is offered to race_build
+// only to extend a race that has not broken, so the mode can hand back without the stock sender's own command jumping in.
+// With period_us set, the receiver reads the newest frame on its own schedule, inside a burst of its own frames that its
+// beacon frame starts and that beats the sender's. The panda tracks the sender's and the beacon's schedules and, when the
+// sender's frame would get in just ahead of the beacon, holds the bus with hold_addr frames until the beacon is seen (the
+// panda's race.h). probe lets the calibration overrides through (the panda's 0xaa request).
 typedef struct {
   uint32_t addr;
   uint8_t bus;
   uint32_t delay_us;
   uint32_t max_age_us;
+  uint32_t period_us;      // the sender's period; 0: no arbitration hold
+  uint32_t beacon_addr;    // the receiver's periodic frame on the same bus: starts the burst its read falls in
+  uint32_t hold_addr;      // extended ID of the hold frames: beats addr in arbitration, accepted by nobody
+  uint32_t hold_gap_us;    // hold when the beacon is due within this of the sender's frame ending (ours would not be done),
+  uint32_t hold_after_us;  // and while the sender's frame is due up to this long after the beacon's earliest start
+  uint32_t hold_lead_us;   // a hold starts this long ahead of the sender's earliest start
+  bool probe;
 } RaceSlot;
 
 typedef struct {
@@ -242,8 +254,8 @@ typedef bool (*tx_hook)(const CANPacket_t *msg);  // returns true if the message
 typedef bool (*fwd_hook)(int bus_num, int addr);      // returns true if the message should be blocked from forwarding
 // the mode's race slot under its current param, or NULL
 typedef const RaceSlot *(*race_slot_hook)(void);
-// builds the race frame from the stock sender's frame and openpilot's approved one; true to send it
-typedef bool (*race_build_hook)(const CANPacket_t *stock, const CANPacket_t *op, CANPacket_t *out);
+// builds the race frame from the stock sender's frame and openpilot's approved one, op_age_us old; true to send it
+typedef bool (*race_build_hook)(const CANPacket_t *stock, const CANPacket_t *op, uint32_t op_age_us, CANPacket_t *out);
 
 typedef struct {
   safety_hook_init init;
@@ -261,7 +273,7 @@ typedef struct {
 bool safety_rx_hook(const CANPacket_t *msg);
 bool safety_tx_hook(CANPacket_t *msg);
 const RaceSlot *safety_race_slot(void);
-bool safety_race_build(const CANPacket_t *stock, const CANPacket_t *op, CANPacket_t *out);
+bool safety_race_build(const CANPacket_t *stock, const CANPacket_t *op, uint32_t op_age_us, CANPacket_t *out);
 bool get_longitudinal_allowed(void);
 
 // provided by the platform (firmware timer driver, or the test harness)
@@ -454,6 +466,8 @@ typedef struct {
 
   // zoompilot
   bool mazda_radar_race;
+  bool mazda_pcm_hold;    // the race holds the bus over the PCM's reads (Mitsubishi PCM)
+  bool mazda_race_probe;  // parked race calibration
   bool mazda_tja_button;  // declared by the driver: the TJA button owns lateral and MRCC no longer drives the main edge
   bool mazda_eps_hw;
 } SafetySetup;

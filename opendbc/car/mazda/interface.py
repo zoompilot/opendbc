@@ -7,7 +7,7 @@ from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.mazdacan import crz_info_accel
 from opendbc.car.mazda.radar_interface import RadarInterface
-from opendbc.car.mazda.values import DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
+from opendbc.car.mazda.values import DBC, DENSO_PCM_PREFIXES, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
   TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -64,6 +64,11 @@ class CarInterface(CarInterfaceBase):
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
     if ret.openpilotLongitudinalControl:
       ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.RADAR_RACE.value
+      # Hold the bus over the PCM's reads unless it is a Denso part, which checks every frame: an
+      # unknown or unread PCM gets the hold, which costs a Denso only bus time.
+      engine_fw = [fw.fwVersion for fw in car_fw if fw.ecu == 'engine']
+      if not engine_fw or not all(fw.startswith(DENSO_PCM_PREFIXES) for fw in engine_fw):
+        ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.PCM_HOLD.value
       # Stock MRCC owns engagement and the setpoint; openpilot owns the accel number.
       ret.pcmCruise = True
       ret.stopAccel = -1.0  # stock MRCC standstill command, raw -1024

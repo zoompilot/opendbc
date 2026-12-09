@@ -464,23 +464,23 @@ const RaceSlot *safety_race_slot(void) {
 }
 
 // A mode that offers a slot provides race_build.
-static bool race_build_copy(const CANPacket_t *stock, const CANPacket_t *op, CANPacket_t *out) {
+static bool race_build_copy(const CANPacket_t *stock, const CANPacket_t *op, uint32_t op_age_us, CANPacket_t *out) {
   bool built = false;
   if ((race_slot_copy() != NULL) && !safety.relay_malfunction) {
-    built = safety_setup.current_hooks->race_build(stock, op, out);
+    built = safety_setup.current_hooks->race_build(stock, op, op_age_us, out);
   }
   return built;
 }
 
 // Both copies decide; the frame is sent only when they agree. The bytes are a function of the two
 // frames alone, so copy A's are the ones sent.
-bool safety_race_build(const CANPacket_t *stock, const CANPacket_t *op, CANPacket_t *out) {
+bool safety_race_build(const CANPacket_t *stock, const CANPacket_t *op, uint32_t op_age_us, CANPacket_t *out) {
   safety_ts = microsecond_timer_get();
   CANPacket_t out_b = *out;
   current_copy = &safety_b;
-  bool built_b = race_build_copy(stock, op, &out_b);
+  bool built_b = race_build_copy(stock, op, op_age_us, &out_b);
   current_copy = &safety_a;
-  bool built = race_build_copy(stock, op, out);
+  bool built = race_build_copy(stock, op, op_age_us, out);
   bool same = (built == built_b);
   (void)safety_redundancy_check(same);
   return built && same;

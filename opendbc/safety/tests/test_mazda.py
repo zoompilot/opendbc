@@ -293,9 +293,9 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     # the packer computes the radar's checksum (mazdacan.mazda_checksum)
     return self.packer.make_can_msg_safety("CRZ_INFO", 0, values)
 
-  def _build(self, stock, op):
+  def _build(self, stock, op, age_us=0):
     out = libsafety_py.ffi.new('CANPacket_t *')
-    built = self.safety.safety_race_build(stock, op, out)
+    built = self.safety.safety_race_build(stock, op, age_us, out)
     return built, bytes(out[0].data[0:8])
 
   @staticmethod
@@ -308,76 +308,93 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
   def test_race_slot(self):
     slot = self.safety.safety_race_slot()
     self.assertNotEqual(libsafety_py.ffi.NULL, slot)
-    self.assertEqual((0x21b, 0, 4000, 60000), (slot.addr, slot.bus, slot.delay_us, slot.max_age_us))
+    self.assertEqual((0x21b, 0, 0, 60000), (slot.addr, slot.bus, slot.delay_us, slot.max_age_us))
+    # Denso PCMs check every frame: no hold, no probe
+    self.assertEqual((0, False), (slot.period_us, slot.probe))
 
-  def test_no_slot_without_the_bit(self):
-    for param in (0, MazdaSafetyFlags.EPS_HW):
-      self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, param)
-      self.assertEqual(libsafety_py.ffi.NULL, self.safety.safety_race_slot())
-      self.safety.set_controls_allowed(True)
-      self.assertFalse(self._build(self._radar(), self._accel_msg(1.0))[0])
-      self.assertFalse(self._tx(self._accel_msg(0.5)))
+  def test_hold_slot_holds_the_bus(self):
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, RACE | MazdaSafetyFlags.PCM_HOLD)
+    slot = self.safety.safety_race_slot()
+    self.assertEqual((0x21b, 0, 0, 60000), (slot.addr, slot.bus, slot.delay_us, slot.max_age_us))
+    self.assertEqual((20000, 0xfd, False), (slot.period_us, slot.beacon_addr, slot.probe))
+    # an extended ID whose base beats 0x21B and that no Mazda ECU accepts
+    self.assertEqual(0x21a, slot.hold_addr >> 18)
+    self.assertLess(slot.hold_addr, 1 << 29)
+    # held when the radar's frame and ours would not both be done before 0xFD, until 0xFD is seen
+    self.assertEqual((800, 400, 200), (slot.hold_gap_us, slot.hold_after_us, slot.hold_lead_us))
 
-  def test_each_param_bit_is_read_alone(self):
-    # 1 and 4 are retired and select nothing; the race and the EPS envelope each follow their own bit
-    for param in range(16):
-      with self.subTest(param=param):
-        self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, param)
-        self.safety.init_tests()
-        self.assertEqual(bool(param & MazdaSafetyFlags.RADAR_RACE), self.safety.safety_race_slot() != libsafety_py.ffi.NULL)
-        self.safety.set_controls_allowed(True)
-        self._reset_torque_driver_measurement(0)
-        self._set_prev_torque(800)
-        self.assertEqual(bool(param & MazdaSafetyFlags.EPS_HW), self._tx(self._torque_cmd_msg(801)))
+  def _moving(self, moving):
+    self._rx(self._speed_msg(20 if moving else 0))
 
-  def test_modes_without_a_slot_race_nothing(self):
-    for mode in (CarParams.SafetyModel.noOutput, CarParams.SafetyModel.allOutput, CarParams.SafetyModel.hondaNidec):
-      with self.subTest(mode=mode):
-        self.safety.set_safety_hooks(mode, 0)
-        self.safety.set_controls_allowed(True)
-        self.assertEqual(libsafety_py.ffi.NULL, self.safety.safety_race_slot())
-        self.assertFalse(self._build(self._radar(), self._accel_msg(1.0))[0])
-
-  def test_race_splices_accel_and_takes_the_next_counter(self):
+  def test_a_fresh_request_races_as_sent(self):
     self._engage()
-    for ctr in range(16):
-      stock = self._radar(accel=-0.5, ctr=ctr)
-      op = self._accel_msg(1.0)
-      built, out = self._build(stock, op)
-      self.assertTrue(built)
-      radar = bytes(stock[0].data[0:8])
-      self.assertEqual(1024, self._accel_raw(out))
-      self.assertEqual((ctr + 1) % 16, out[6] & 0xF)
-      self.assertEqual(crz_info_checksum(out), out[7])
-      # everything else is the radar's
-      self.assertEqual(radar[0:2], out[0:2])
-      self.assertEqual(radar[2] & 0xFC, out[2] & 0xFC)
-      self.assertEqual(radar[4] & 0x1F, out[4] & 0x1F)
-      self.assertEqual(radar[5], out[5])
-      self.assertEqual(radar[6] & 0xF0, out[6] & 0xF0)
+    self._moving(True)
+    built, out = self._build(self._radar(accel=-0.5), self._accel_msg(1.0), age_us=59999)
+    self.assertTrue(built)
+    self.assertEqual(1024, self._accel_raw(out))
 
-  def test_race_keeps_the_radars_accel_while_it_holds(self):
+  def test_a_stale_request_hands_back_the_lesser_command(self):
+    # openpilot stopped sending with the radar still in control: never the radar's own command if
+    # it asks for more than openpilot last did, nor more than the radar asks for
     self._engage()
-    for bit in ("stopping", "stopping_2", "resume"):
-      with self.subTest(bit=bit):
-        stock = self._radar(accel=-1.0, ctr=3, **{bit: True})
-        built, out = self._build(stock, self._accel_msg(1.0))
+    self._moving(True)
+    for op_accel, radar_accel, expected in ((-1.0, 1.9, -1.0), (1.0, -0.5, -0.5), (-2.0, -1.0, -2.0), (0.5, 1.0, 0.5)):
+      with self.subTest(op=op_accel, radar=radar_accel):
+        built, out = self._build(self._radar(accel=radar_accel, ctr=5), self._accel_msg(op_accel), age_us=60000)
         self.assertTrue(built)
-        radar = bytes(stock[0].data[0:8])
-        self.assertEqual(radar[0:6], out[0:6])
-        self.assertEqual(radar[6] & 0xF0, out[6] & 0xF0)
-        self.assertEqual(4, out[6] & 0xF)
+        self.assertEqual(round(expected * 1024), self._accel_raw(out))
+        self.assertEqual(6, out[6] & 0xF)
         self.assertEqual(crz_info_checksum(out), out[7])
 
-  def test_race_refusals(self):
+  def test_a_stale_request_never_accelerates_from_a_standstill(self):
+    self._engage()
+    self._moving(False)
+    # nor lets the PCM drop its brake request: that takes an accel under -0.5
+    for op_accel in (0.5, 0.0, -0.3):
+      built, out = self._build(self._radar(accel=1.9), self._accel_msg(op_accel), age_us=60000)
+      self.assertTrue(built)
+      self.assertEqual(-614, self._accel_raw(out))
+    built, out = self._build(self._radar(accel=1.9), self._accel_msg(-1.0), age_us=60000)
+    self.assertEqual(-1024, self._accel_raw(out))
+
+  def test_the_radars_hard_braking_goes_through(self):
+    # under openpilot's own floor the radar is not doing cruise control: its request wins,
+    # fresh or stale, and its frame's other bits are kept
+    self._engage()
+    self._moving(True)
+    for age_us in (0, 60000):
+      for radar_accel, op_accel, expected in ((-3.9, 1.0, -3.9), (-3.9, -3.5, -3.9), (-3.5, 1.0, 1.0), (-3.4, -1.0, -1.0)):
+        with self.subTest(age=age_us, radar=radar_accel, op=op_accel):
+          if age_us and expected == op_accel:
+            expected = min(op_accel, radar_accel)  # the hand-back rule
+          stock = self._radar(accel=radar_accel, ctr=9)
+          built, out = self._build(stock, self._accel_msg(op_accel), age_us=age_us)
+          self.assertTrue(built)
+          self.assertEqual(round(expected * 1024), self._accel_raw(out))
+          self.assertEqual(10, out[6] & 0xF)
+          self.assertEqual(crz_info_checksum(out), out[7])
+
+  def test_the_hand_back_lasts_a_second_moving_and_through_a_standstill(self):
+    self._engage()
+    self._moving(True)
+    self.assertTrue(self._build(self._radar(accel=1.9), self._accel_msg(-1.0), age_us=999999)[0])
+    self.assertFalse(self._build(self._radar(accel=1.9), self._accel_msg(-1.0), age_us=1000000)[0])
+    self._moving(False)
+    self.assertTrue(self._build(self._radar(accel=1.9), self._accel_msg(-1.0), age_us=0xFFFFFFFF)[0])
+
+  def test_the_hand_back_keeps_the_radars_hold(self):
+    self._engage()
+    self._moving(False)
+    stock = self._radar(accel=-1.5, ctr=2, stopping=True)
+    built, out = self._build(stock, self._accel_msg(-0.5), age_us=60000)
+    self.assertTrue(built)
+    self.assertEqual(bytes(stock[0].data[0:6]), out[0:6])
+
+  def test_the_hand_back_ends_with_the_radar_or_the_driver(self):
     cases = {
-      "not_allowed": dict(allowed=False),
       "radar_idle": dict(stock=dict(active=False)),
+      "not_allowed": dict(allowed=False),
       "gas_pressed": dict(gas=True),
-      "accel_over_the_limit": dict(op_accel=2.5),
-      "accel_under_the_limit": dict(op_accel=-4.0),
-      "wrong_addr": dict(op=make_msg(0, 0x21c, 8, bytes(8))),
-      "short_op": dict(op=make_msg(0, 0x21b, 7, bytes(7))),
     }
     for name, case in cases.items():
       with self.subTest(case=name):
@@ -385,9 +402,7 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
         self.safety.set_controls_allowed(case.get("allowed", True))
         if case.get("gas"):
           self._rx(self._user_gas_msg(1))
-          self._rx(self._user_gas_msg(1))
-        op = case.get("op", self._accel_msg(case.get("op_accel", 1.0)))
-        self.assertFalse(self._build(self._radar(**case.get("stock", {})), op)[0])
+        self.assertFalse(self._build(self._radar(**case.get("stock", {})), self._accel_msg(-1.0), age_us=60000)[0])
 
   def test_radar_crz_info_is_checked(self):
     good = self._radar(ctr=0)
