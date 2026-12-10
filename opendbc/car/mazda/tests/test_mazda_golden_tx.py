@@ -677,6 +677,35 @@ def test_radars_release_pulse_does_not_restart_the_hold():
   assert max(accel for _, _, accel, radar in races[released:] if radar) <= 0.35
 
 
+def test_radars_release_pulse_does_not_push_through_openpilots_stop():
+  """Route 1542a9aa677a0bcb/000001b6 t+1407 and t+1418 (2022 CX-5, PX2D): openpilot stopping with
+  no stop of the radar's own, the radar asking to go (+0.7 to +2.0). Each time the body started
+  the hold openpilot's STOPPING asked for (HOLD_STATE 2 -> 5 -> 2), the radar answered with a
+  RESUME_UNLATCHING frame carrying its go accel, and the panda passed it whole: the PCM took
+  +2.0 every other frame for 0.7 s and the car crept on until the driver braked."""
+  radar = dict(until=-1, pulses=0)
+
+  def go(_i, sim):
+    return {"radar_resume": sim.frame < radar["until"], "radar_accel": 1.98}
+
+  stop = dict(ENGAGED_LONG, long_state=LongCtrlState.stopping, accel=-0.4)
+  races = []
+  for rec in run_stack(stack_interface(CAR.MAZDA_CX5_2022, alpha_long=True), _boot(150) + [("stopping", 200, stop, go)]):
+    if rec["phase"] != "stopping":
+      continue
+    for dat in map(bytes.fromhex, rec["race"]):
+      stopping, resume = bool(dat[5] & 0x04 or dat[6] & 0x10), bool(dat[6] & 0x40)
+      races.append((stopping, resume, crz_info_accel(dat)))
+      if stopping and rec["frame"] >= radar["until"] + 2:
+        # the body starts the hold, the radar answers with one frame of release
+        radar.update(until=rec["frame"] + 2, pulses=radar["pulses"] + 1)
+
+  assert radar["pulses"] > 3
+  held = races[next(i for i, r in enumerate(races) if r[0]):]
+  assert all(stopping and not resume for stopping, resume, _ in held), "the radar's pulse broke openpilot's stop"
+  assert max(accel for *_, accel in held) <= 0.
+
+
 if __name__ == "__main__":
   if "--update" not in sys.argv:
     print(__doc__)
