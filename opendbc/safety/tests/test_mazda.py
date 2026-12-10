@@ -280,7 +280,7 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
   """Radar-race longitudinal: the radar stays alive and owns engagement through CRZ_CTRL; the
   panda splices openpilot's accel into the radar's next CRZ_INFO (mazda_race_build)."""
 
-  TX_MSGS = [[0x243, 0], [0x09d, 0], [0x440, 0], [0x21b, 0]]
+  TX_MSGS = [[0x243, 0], [0x09d, 0], [0x440, 0], [0x21b, 0], [0x21c, 0]]
   SAFETY_PARAM = RACE
 
   def _accel_msg(self, accel: float, active: bool = True, stopping: bool = False, resume: bool = False):
@@ -304,6 +304,66 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
 
   def _engage(self):
     self.safety.set_controls_allowed(True)
+
+  def _mode(self, param):
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, param)
+    self.safety.init_tests()
+
+  def _crz_ctrl(self, setting, **values):
+    return self.packer.make_can_msg_safety("CRZ_CTRL", 0, {"DISTANCE_SETTING": setting, **values})
+
+  def _shadow(self, radar_setting, op_setting, age_us=0, **radar):
+    stock, op = self._crz_ctrl(radar_setting, **radar), self._crz_ctrl(op_setting)
+    out = libsafety_py.ffi.new("CANPacket_t *")
+    built = self.safety.safety_shadow_build(stock, op, age_us, out)
+    return built, bytes(stock[0].data[0:8]), bytes(out[0].data[0:8])
+
+  def test_shadow_slot(self):
+    slot = self.safety.safety_shadow_slot()
+    self.assertNotEqual(libsafety_py.ffi.NULL, slot)
+    self.assertEqual((0x21C, 0), (slot.addr, slot.bus))
+    self._mode(0)
+    self.assertEqual(libsafety_py.ffi.NULL, self.safety.safety_shadow_slot())
+
+  def test_openpilots_bars_need_no_engagement(self):
+    for setting in range(8):
+      self.assertEqual(setting <= 4, self._tx(self._crz_ctrl(setting)), setting)
+
+  def test_the_copy_differs_only_in_the_distance_setting(self):
+    radar = {"CRZ_ACTIVE": 1, "CRZ_AVAILABLE": 1, "RADAR_HAS_LEAD": 1, "RADAR_LEAD_RELATIVE_DISTANCE": 3, "ACC_ACTIVE_2": 1,
+             "HANDS_ON_STEER_WARN": 9}
+    for radar_setting in range(1, 5):
+      for op_setting in range(1, 5):
+        built, stock, out = self._shadow(radar_setting, op_setting, **radar)
+        self.assertEqual(radar_setting != op_setting, built)
+        if built:
+          expect = bytearray(stock)
+          expect[2] = (expect[2] & 0xE3) | (op_setting << 2)
+          self.assertEqual(bytes(expect), out)
+
+  def test_no_copy_while_the_radar_shows_no_bars(self):
+    self.assertFalse(self._shadow(0, 3)[0])
+
+  def test_no_copy_without_bars_to_show(self):
+    for op_setting in (0, 5, 6, 7):
+      self.assertFalse(self._shadow(1, op_setting)[0], op_setting)
+
+  def test_a_stale_request_is_dropped(self):
+    self.assertTrue(self._shadow(1, 3, age_us=999_999)[0])
+    self.assertFalse(self._shadow(1, 3, age_us=1_000_000)[0])
+
+  def test_no_copy_in_probe_mode_or_on_a_relay_fault(self):
+    self._mode(RACE | MazdaSafetyFlags.RACE_PROBE)
+    self.assertFalse(self._shadow(1, 3)[0])
+    self._mode(RACE)
+    self.safety.set_relay_malfunction(True)
+    self.assertFalse(self._shadow(1, 3)[0])
+
+  def test_only_crz_ctrl_is_copied(self):
+    stock = self._radar()
+    out = libsafety_py.ffi.new("CANPacket_t *")
+    self.assertFalse(self.safety.safety_shadow_build(stock, self._crz_ctrl(3), 0, out))
+    self.assertFalse(self.safety.safety_shadow_build(self._crz_ctrl(1), self._accel_msg(0.), 0, out))
 
   def test_race_slot(self):
     slot = self.safety.safety_race_slot()

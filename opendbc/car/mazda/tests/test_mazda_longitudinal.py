@@ -12,7 +12,7 @@ import pytest
 
 from opendbc.car import DT_CTRL
 from opendbc.car.mazda import mazdacan
-from opendbc.car.mazda.tests.conftest import (CRZ_BTNS, CRZ_INFO, LongCtrlState, accel_cmd_raw, addrs, frame, frames,
+from opendbc.car.mazda.tests.conftest import (CRZ_BTNS, CRZ_CTRL, CRZ_INFO, LongCtrlState, accel_cmd_raw, addrs, frame, frames,
                                               parse_frame, step, step_long)
 from opendbc.car.mazda.values import CarControllerParams
 
@@ -24,15 +24,37 @@ def seconds(t):
 
 
 def test_request_is_bus_0_crz_info_at_50hz(cc, cs):
-  """One CRZ_INFO per two control frames on the main bus, nothing else of the old takeover: no
-  CRZ_CTRL, no tracks, no UDS, nothing on the camera bus (the camera keeps the radar's frames)."""
+  """One CRZ_INFO per two control frames on the main bus and the distance bars at 10 Hz, nothing
+  else of the old takeover: no tracks, no UDS, nothing on the camera bus (the camera keeps the
+  radar's frames)."""
   sent = []
   for _ in range(100):
     sends = step_long(cc, cs, accel=0.5, cruise_engaged=True, v_ego=10.)
     sent.extend(sends)
   assert len(frames(sent, CRZ_INFO, 0)) == 50
-  assert set(addrs(sent)) == {CRZ_INFO}
+  assert len(frames(sent, CRZ_CTRL, 0)) == 10
+  assert set(addrs(sent)) == {CRZ_INFO, CRZ_CTRL}
   assert all(b == 0 for _, _, b in sent)
+
+
+@pytest.mark.parametrize("bars, setting", [(1, 4), (2, 3), (3, 2), (0, 3), (4, 2)])
+def test_the_dash_is_asked_for_the_personalitys_bars(cc, cs, bars, setting):
+  """leadDistanceBars is the personality (1 closest to 3); DISTANCE_SETTING counts down from the
+  dash's four bars. Only that signal is set: the panda copies the rest from the radar."""
+  sent = []
+  for _ in range(10):
+    sent.extend(step_long(cc, cs, gap=bars, cruise_engaged=True, v_ego=10.))
+  dat = frame(sent, CRZ_CTRL)
+  assert parse_frame(CRZ_CTRL, dat)["DISTANCE_SETTING"] == setting
+  assert dat == bytes([0, 0, setting << 2, 0, 0, 0, 0, 0])
+
+
+def test_the_bars_are_asked_for_while_not_engaged(cc, cs):
+  sent = []
+  for _ in range(20):
+    sent.extend(step_long(cc, cs, long_active=False, enabled=False, cruise_engaged=False, radar_acc_active=False, gap=1))
+  assert len(frames(sent, CRZ_CTRL, 0)) == 2
+  assert not frames(sent, CRZ_INFO, 0)
 
 
 def test_request_carries_the_shaped_command(cc, cs):

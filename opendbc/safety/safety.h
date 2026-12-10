@@ -486,6 +486,46 @@ bool safety_race_build(const CANPacket_t *stock, const CANPacket_t *op, uint32_t
   return built && same;
 }
 
+static const ShadowSlot *shadow_slot_copy(void) {
+  const ShadowSlot *slot = NULL;
+  if (safety_setup.current_hooks->shadow_slot != NULL) {
+    slot = safety_setup.current_hooks->shadow_slot();
+  }
+  return slot;
+}
+
+// The current mode's shadow slot, or NULL; both copies must offer the same one.
+const ShadowSlot *safety_shadow_slot(void) {
+  current_copy = &safety_b;
+  const ShadowSlot *slot_b = shadow_slot_copy();
+  current_copy = &safety_a;
+  const ShadowSlot *slot = shadow_slot_copy();
+  const bool same = (slot == slot_b);
+  (void)safety_redundancy_check(same);
+  return same ? slot : NULL;
+}
+
+// A mode that offers a slot provides shadow_build.
+static bool shadow_build_copy(const CANPacket_t *stock, const CANPacket_t *op, uint32_t op_age_us, CANPacket_t *out) {
+  bool built = false;
+  if ((shadow_slot_copy() != NULL) && !safety.relay_malfunction) {
+    built = safety_setup.current_hooks->shadow_build(stock, op, op_age_us, out);
+  }
+  return built;
+}
+
+// Both copies decide, as for the race frame.
+bool safety_shadow_build(const CANPacket_t *stock, const CANPacket_t *op, uint32_t op_age_us, CANPacket_t *out) {
+  CANPacket_t out_b = *out;
+  current_copy = &safety_b;
+  bool built_b = shadow_build_copy(stock, op, op_age_us, &out_b);
+  current_copy = &safety_a;
+  bool built = shadow_build_copy(stock, op, op_age_us, out);
+  bool same = (built == built_b);
+  (void)safety_redundancy_check(same);
+  return built && same;
+}
+
 int safety_fwd_hook(int bus_num, int addr) {
   current_copy = &safety_b;
   int destination_bus_b = fwd_hook_copy(bus_num, addr);

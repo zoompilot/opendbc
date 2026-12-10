@@ -35,6 +35,15 @@ def create_accel_request(packer, counter, accel, stopping=False, resume_unlatchi
   return packer.make_can_msg("CRZ_INFO", 0, values)  # the packer computes CHKSUM (mazda_checksum)
 
 
+def create_gap_request(packer, bars):
+  """openpilot's distance bars for the panda's shadow slot. The live radar hears the wheel's
+  distance buttons and draws its own setting on the dash, which drives nothing under the race; the
+  panda follows each of the radar's CRZ_CTRL with a copy carrying this DISTANCE_SETTING instead
+  (mazda.h, mazda_shadow_build), so the dash shows openpilot's personality. DISTANCE_SETTING
+  counts down from the dash's four bars (stock: the wheel's DISTANCE_LESS raises the raw)."""
+  return packer.make_can_msg("CRZ_CTRL", 0, {"DISTANCE_SETTING": 5 - bars})
+
+
 def crz_info_accel(dat: bytes) -> float:
   """CRZ_INFO.ACCEL_CMD in m/s2, from raw bytes (17|13, 1/1024, -4)."""
   raw = ((dat[2] & 0x03) << 11) | (dat[3] << 3) | (dat[4] >> 5)
