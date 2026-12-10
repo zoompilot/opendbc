@@ -45,6 +45,7 @@ import json
 import os
 import re
 import sys
+from typing import Any
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GOLDEN = os.path.join(HERE, "golden_m1")
@@ -53,7 +54,7 @@ DEFAULT_SPEC = os.path.join(SPECS, "spec25")
 SPEC_DIR = os.path.abspath(os.environ.get("EPS_SPEC_DIR", DEFAULT_SPEC))
 # {golden folder: the build its streams carry, the spec folder and revision it is made from, the variable naming that
 # folder}. A new build's set is a new entry, made by this script from its own spec revision.
-GOLDEN_SETS = {
+GOLDEN_SETS: dict[str, dict[str, Any]] = {
   "golden_m1": {"build": 0x0A, "spec": "spec25", "revision": "2.5.3", "env": "EPS_SPEC253_DIR"},
   "golden_m1_b12": {"build": 0x0C, "spec": "spec26", "revision": "2.6.4", "env": "EPS_SPEC26_DIR"},
 }
