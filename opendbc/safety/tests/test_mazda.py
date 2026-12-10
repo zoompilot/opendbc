@@ -489,6 +489,87 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
       self._rx(self._radar())
     self.assertFalse(self.safety.get_relay_malfunction())
 
+  def test_stopping_2_alone_asks_for_the_hold(self):
+    self._engage()
+    self._speed(0)
+    msg = self.packer.make_can_msg_safety("CRZ_INFO", 0, {"ACCEL_CMD": -1.0, "ACC_ACTIVE": 1, "STOPPING_2": 1})
+    _, out = self._build(self._radar(accel=1.9), msg)
+    self.assertEqual((True, True, False), self._stop_bits(out))
+
+  def test_a_malformed_request_never_races(self):
+    self._engage()
+    self._moving(True)
+    op = self._accel_msg(1.0)
+    dat = bytes(op[0].data[0:8])
+    stock = self._radar()
+    self.assertTrue(self._build(stock, op)[0])
+    for name, s, o in (("op_addr", stock, make_msg(0, 0x21c, 8, dat)),
+                       ("op_len", stock, make_msg(0, 0x21b, 7, dat[:7])),
+                       ("stock_len", make_msg(0, 0x21b, 7, bytes(stock[0].data[0:7])), op),
+                       ("op_accel", stock, self._accel_msg(2.5))):
+      with self.subTest(case=name):
+        self.assertFalse(self._build(s, o)[0])
+
+  def test_no_race_without_the_race_param(self):
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, MazdaSafetyFlags.EPS_HW)
+    self.assertEqual(libsafety_py.ffi.NULL, self.safety.safety_race_slot())
+    self._engage()
+    self.assertFalse(self._build(self._radar(), self._accel_msg(1.0))[0])
+
+  def test_no_race_in_a_mode_without_a_slot(self):
+    self.safety.set_safety_hooks(CarParams.SafetyModel.noOutput, 0)
+    self.assertEqual(libsafety_py.ffi.NULL, self.safety.safety_race_slot())
+    self.assertFalse(self._build(self._radar(), self._accel_msg(1.0))[0])
+
+  def test_no_race_under_a_relay_malfunction(self):
+    self._engage()
+    self.safety.set_relay_malfunction(True)
+    self.assertFalse(self._build(self._radar(), self._accel_msg(1.0))[0])
+    self.safety.set_relay_malfunction(False)
+
+  def test_copies_that_offer_different_slots_offer_none(self):
+    self.safety.safety_b.setup.mazda_pcm_hold = True
+    self.assertEqual(libsafety_py.ffi.NULL, self.safety.safety_race_slot())
+    self.assertTrue(self.safety.safety_redundancy_fault)
+    self.setUp()  # clears the fault tearDown checks
+
+  # Parked race calibration (race_probe.py, MazdaSafetyFlags.RACE_PROBE): the race runs only parked with
+  # the radar's ACC off, where the PCM ignores the accel, and any in-range request may be sent there.
+  def _probe(self):
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, RACE | MazdaSafetyFlags.RACE_PROBE)
+    self.safety.init_tests()
+    self._speed(0)
+
+  def test_probe_slot(self):
+    self._probe()
+    slot = self.safety.safety_race_slot()
+    self.assertEqual((0x21b, 0, True), (slot.addr, slot.period_us, slot.probe))
+
+  def test_probe_races_only_parked_with_the_radar_off(self):
+    self._probe()
+    op = self._accel_msg(1.5)
+    built, out = self._build(self._radar(active=False, ctr=4), op)
+    self.assertTrue(built)
+    self.assertEqual(round(1.5 * 1024), self._accel_raw(out))
+    self.assertEqual(5, out[6] & 0xF)
+    # never the stop bits, even when openpilot's request carries them
+    _, out = self._build(self._radar(active=False), self._accel_msg(-1.0, stopping=True))
+    self.assertEqual((False, False, False), self._stop_bits(out))
+    for name, stock, msg, age_us in (("radar_on", self._radar(active=True), op, 0),
+                                     ("stale", self._radar(active=False), op, 60000),
+                                     ("out_of_range", self._radar(active=False), self._accel_msg(2.5), 0)):
+      with self.subTest(case=name):
+        self.assertFalse(self._build(stock, msg, age_us=age_us)[0])
+    self._moving(True)
+    self.assertFalse(self._build(self._radar(active=False), op)[0])
+
+  def test_probe_requests_need_no_engagement_parked(self):
+    self._probe()
+    self.assertTrue(self._tx(self._accel_msg(1.5)))
+    self.assertFalse(self._tx(self._accel_msg(2.5)))
+    self._moving(True)
+    self.assertFalse(self._tx(self._accel_msg(1.5)))
+
 
 class MazdaTjaButtonBase(common.SafetyTestBase):
   """MADS on, the TJA button declared (or not) through the sunnypilot safety param."""
