@@ -212,12 +212,10 @@ def test_scenario_reaches_every_state():
   def tx_addrs(phase):
     return {addr for r in by_phase[phase] for addr, _, _ in r["tx"]}
 
-  assert tx_addrs("boot") == {0x21c, 0x243, 0x440}  # the distance bars are asked for all the time
+  assert tx_addrs("boot") == {0x243, 0x440}
   assert 0x21b not in tx_addrs("armed_idle")
-  # the race request at 50 Hz and the distance bars at 10 Hz on the main bus: no tracks or UDS ever
-  assert all(addr not in (0x499, 0x361, 0x764) for r in by_phase.values() for rec in r for addr, _, _ in rec["tx"])
-  assert all(bus == 0 and dat in ("0000080000000000", "00000c0000000000", "0000100000000000")
-             for r in by_phase.values() for rec in r for addr, bus, dat in rec["tx"] if addr == 0x21c)
+  # the race request only, at 50 Hz on the main bus: no CRZ_CTRL, tracks or UDS ever
+  assert all(addr not in (0x21c, 0x499, 0x361, 0x764) for r in by_phase.values() for rec in r for addr, _, _ in rec["tx"])
   assert all(bus == 0 for r in by_phase.values() for rec in r for addr, bus, _ in rec["tx"] if addr == 0x21b)
   assert sum(addr == 0x21b for r in by_phase["highway_rail"] for addr, _, _ in r["tx"]) == 95
   # 10 m/s (36 km/h): climbing at the EPS's own slew (9.33 delivered counts a frame at the map's
@@ -607,7 +605,7 @@ def test_stack_reaches_every_state():
   assert any(d[0] & 0x04 for d in sent(phase(alpha, "res_releases"), 0x9d))  # RES
   assert not cs(phase(alpha, "res_releases"), "cruiseStandstill")[-1]
   assert not races(phase(alpha, "gas_override"))
-  assert all(not sent(phase(alpha, p[0]), a) for p in ALPHA_LONG_DRIVE for a in (0x499, 0x361, 0x764))
+  assert all(not sent(phase(alpha, p[0]), a) for p in ALPHA_LONG_DRIVE for a in (0x21c, 0x499, 0x361, 0x764))
   # stock long: a refusal fed back on src 192, the non-delivery alert, the lane-keep setting, the buttons
   stock = "stock_long_cx5_2022"
   assert sent(phase(stock, "lateral_before_the_panda"), 0x243, allowed=False)

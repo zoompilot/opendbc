@@ -75,9 +75,6 @@ class CarControllerParams:
 
   # The accel request to the panda's race slot, at the radar's own 50 Hz (100 Hz control frames).
   LONG_STEP = 2
-  # The distance bars for the panda's shadow slot (mazda.h, mazda_shadow_build), 10 Hz: the panda
-  # keeps the last one for a second.
-  GAP_STEP = 10
 
   # The race is lost when the PCM's 0x21F echo of the accel it accepted matches none of the race
   # frames the panda sent in the last RACE_ECHO_WINDOW_T on RACE_LOST_SHARE of the racing frames

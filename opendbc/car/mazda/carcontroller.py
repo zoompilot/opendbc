@@ -218,8 +218,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     through. The shaper starts each takeover from the radar's command. At a stop the request also
     carries the standstill bits (StandstillHold): the radar asks the body to hold only at a stop it
     planned itself, and it then owns the hold (CS.radar_hold).
-
-    The distance bars go to the panda's shadow slot all the time (mazdacan.create_gap_request).
     """
     long_active = CC.longActive and CS.radar_acc_active
     on_radar = not long_active or CS.radar_hold
@@ -240,9 +238,4 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       can_sends.append(mazdacan.create_accel_request(self.packer, self.long_counter, accel, stopping=sm.stop_bits,
                                                      resume_unlatching=sm.resume_unlatching))
       self.long_counter += 1
-    if self.frame % CarControllerParams.GAP_STEP == 0:
-      # leadDistanceBars is the personality, 1 closest to 3 farthest; the dash shows it whenever it
-      # shows bars, engaged or not
-      bars = int(np.clip(CC.hudControl.leadDistanceBars, 1, 3)) if CC.hudControl.leadDistanceBars else 2
-      can_sends.append(mazdacan.create_gap_request(self.packer, bars))
     return can_sends

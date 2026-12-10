@@ -17,8 +17,6 @@ int main(void) {
   SAFETY_UNUSED(safety_fwd_hook);
   SAFETY_UNUSED(safety_race_slot);
   SAFETY_UNUSED(safety_race_build);
-  SAFETY_UNUSED(safety_shadow_slot);
-  SAFETY_UNUSED(safety_shadow_build);
   SAFETY_UNUSED(safety_tick);
   SAFETY_UNUSED(safety_heartbeat);
   SAFETY_UNUSED(safety_heartbeat_check);
