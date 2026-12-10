@@ -268,8 +268,12 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
 // value) and accepts any other, so the radar's next frame is the one it drops. Everything but the
 // accel and openpilot's standstill bits (below) is the radar's: ACC_ACTIVE, status, and its own
 // standstill bits, so a radar cancel or hold reaches the car one frame late at most. While the
-// radar holds (STOPPING/RESUME), its accel stays too. The camera never sees these frames: the
-// panda does not forward its own.
+// radar holds (STOPPING), its accel stays too. Its release pulse (RESUME_UNLATCHING) is kept, accel
+// and all, only while openpilot's fresh request accelerates without asking to stop: that is the
+// launch the pulse belongs to. The radar also pulses at a stop it did not plan when the body
+// starts the hold openpilot asked for, with its own go accel; passed through, each pulse released
+// the body and pushed the car on toward the stop (route 1542a9aa677a0bcb/000001b6, 2026-12-10).
+// The camera never sees these frames: the panda does not forward its own.
 // Stopped and handing back, the race asks for no more than this: the PCM keeps its brake request
 // set below 2 km/h only while the accel is under -0.5 m/s2 (PX2G FUN_092fdc34, cal 0x0903B760).
 #define MAZDA_RACE_STOP_ACCEL (-614)  // -0.6 m/s2
@@ -288,12 +292,14 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
 
 static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, uint32_t op_age_us, CANPacket_t *out) {
   const bool radar_active = GET_BIT(stock, MAZDA_CRZ_INFO_ACC_ACTIVE_BIT);
-  const bool radar_hold = GET_BIT(stock, MAZDA_CRZ_INFO_STOPPING_BIT) || GET_BIT(stock, MAZDA_CRZ_INFO_STOPPING_2_BIT) ||
-                          GET_BIT(stock, MAZDA_CRZ_INFO_RESUME_BIT);
   const int op_accel = mazda_crz_info_accel(op);
   const bool op_valid = (op->addr == MAZDA_CRZ_INFO) && (GET_LEN(op) == 8U) && (GET_LEN(stock) == 8U) &&
                         !safety_max_limit_check(op_accel, MAZDA_LONG_LIMITS.max_accel, MAZDA_LONG_LIMITS.min_accel);
   const bool fresh = op_age_us < MAZDA_RACE_FRESH_US;
+  const bool op_stopping = GET_BIT(op, MAZDA_CRZ_INFO_STOPPING_BIT) || GET_BIT(op, MAZDA_CRZ_INFO_STOPPING_2_BIT);
+  const bool radar_stop = GET_BIT(stock, MAZDA_CRZ_INFO_STOPPING_BIT) || GET_BIT(stock, MAZDA_CRZ_INFO_STOPPING_2_BIT);
+  const bool radar_release = GET_BIT(stock, MAZDA_CRZ_INFO_RESUME_BIT) && fresh && !op_stopping && (op_accel > 0);
+  const bool radar_hold = radar_stop || radar_release;
   // an older request only extends the race for a while moving, and for as long as it takes stopped
   const bool extends = (op_age_us < MAZDA_RACE_HOLD_US) || !safety.vehicle_moving;
   bool race = radar_active && get_longitudinal_allowed() && op_valid && (fresh || extends);
@@ -319,7 +325,7 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
     bool resume = false;
     if (!radar_hold && !safety_setup.mazda_race_probe && (safety.vehicle_speed.max < MAZDA_RACE_STOP_BITS_SPEED)) {
       if (fresh) {
-        stopping = (GET_BIT(op, MAZDA_CRZ_INFO_STOPPING_BIT) || GET_BIT(op, MAZDA_CRZ_INFO_STOPPING_2_BIT)) && (accel <= 0);
+        stopping = op_stopping && (accel <= 0);
         resume = GET_BIT(op, MAZDA_CRZ_INFO_RESUME_BIT) && !stopping;
       } else {
         stopping = !safety.vehicle_moving;
@@ -336,6 +342,9 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
       out->data[4] = (uint8_t)((stock->data[4] & 0x1FU) | ((accel_raw << 5) & 0xE0U));
     }
     out->data[6] = (uint8_t)((stock->data[6] & 0xF0U) | ((mazda_get_counter(stock) + 1U) & 0x0FU));
+    if (!radar_hold) {
+      out->data[6] = (uint8_t)(out->data[6] & 0xBFU);  // a release pulse that is not the radar's to send
+    }
     if (stopping) {
       out->data[5] |= 0x04U;  // STOPPING
       out->data[6] |= 0x10U;  // STOPPING_2

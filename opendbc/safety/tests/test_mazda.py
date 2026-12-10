@@ -443,12 +443,53 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
   def test_the_radars_hold_keeps_its_own_bits(self):
     self._engage()
     self._speed(0)
-    for kwargs in (dict(stopping=True), dict(stopping_2=True), dict(resume=True)):
+    for kwargs in (dict(stopping=True), dict(stopping_2=True)):
       with self.subTest(**kwargs):
         stock = self._radar(accel=-1.0, ctr=2, **kwargs)
-        _, out = self._build(stock, self._accel_msg(-0.5, stopping=True, resume=not kwargs.get("resume", False)))
+        _, out = self._build(stock, self._accel_msg(-0.5, stopping=True))
         self.assertEqual(bytes(stock[0].data[0:6]), out[0:6])
         self.assertEqual(stock[0].data[6] & 0xF0, out[6] & 0xF0)
+
+  def test_the_radars_release_pulse_is_kept_only_for_a_launch(self):
+    # openpilot is launching: the pulse is the radar's answer to our release, keep it whole
+    self._engage()
+    self._speed(0)
+    stock = self._radar(accel=1.2, ctr=2, resume=True)
+    _, out = self._build(stock, self._accel_msg(0.5))
+    self.assertEqual(bytes(stock[0].data[0:6]), out[0:6])
+    self.assertEqual(stock[0].data[6] & 0xF0, out[6] & 0xF0)
+    self.assertEqual(crz_info_checksum(out), out[7])
+
+  def test_the_radars_release_pulse_never_breaks_openpilots_stop(self):
+    # the radar pulses when the body starts a hold it did not plan, with its own go accel: passed
+    # through, each pulse released the body and pushed the car on (route 1542a9aa677a0bcb/000001b6)
+    self._engage()
+    for kph in (0, 1):
+      with self.subTest(kph=kph):
+        self._speed(kph)
+        built, out = self._build(self._radar(accel=1.98, ctr=4, resume=True), self._accel_msg(-0.4, stopping=True))
+        self.assertTrue(built)
+        self.assertEqual((True, True, False), self._stop_bits(out))
+        self.assertEqual(round(-0.4 * 1024), self._accel_raw(out))
+        self.assertEqual(5, out[6] & 0xF)
+        self.assertEqual(crz_info_checksum(out), out[7])
+    # braking without the stop bits: ours, and no pulse
+    _, out = self._build(self._radar(accel=1.98, resume=True), self._accel_msg(-0.4))
+    self.assertEqual((False, False, False), self._stop_bits(out))
+    self.assertEqual(round(-0.4 * 1024), self._accel_raw(out))
+    # nor a stopped request that still reads zero
+    _, out = self._build(self._radar(accel=1.98, resume=True), self._accel_msg(0.0, stopping=True))
+    self.assertEqual((True, True, False), self._stop_bits(out))
+    self.assertEqual(0, self._accel_raw(out))
+
+  def test_the_hand_back_ignores_the_radars_release_pulse(self):
+    # openpilot went quiet at a stop: still nothing positive, still the hold
+    self._engage()
+    self._speed(0)
+    _, out = self._build(self._radar(accel=1.9, resume=True), self._accel_msg(-1.0), age_us=60000)
+    self.assertEqual((True, True, False), self._stop_bits(out))
+    self.assertEqual(-1024, self._accel_raw(out))
+    self.assertEqual(crz_info_checksum(out), out[7])
 
   def test_the_hand_back_asks_the_body_to_hold_a_standstill(self):
     # openpilot went quiet stopped: without STOPPING the body gives the stop up 2.7 s in
