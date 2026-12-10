@@ -16,10 +16,10 @@ def mazda_checksum(address: int, sig, d: bytearray) -> int:
   return crz_info_checksum(d)
 
 
-def create_accel_request(packer, counter, accel):
-  """openpilot's accel for the panda's race slot. The panda takes only ACCEL_CMD from it and
-  splices that into the live radar's next CRZ_INFO (mazda.h, mazda_race_build); the rest is a
-  well-formed engaged frame so the request reads sensibly in logs."""
+def create_accel_request(packer, counter, accel, stopping=False, resume_unlatching=False):
+  """openpilot's request for the panda's race slot. The panda takes ACCEL_CMD and the standstill
+  bits from it and puts them in the live radar's next CRZ_INFO (mazda.h, mazda_race_build); the
+  rest is a well-formed engaged frame so the request reads sensibly in logs."""
   values = {
     "ERROR_STATUS": 1,
     "STATIC_1": 0x7ff,
@@ -28,6 +28,9 @@ def create_accel_request(packer, counter, accel):
     "NEW_SIGNAL_7": 1,
     "ACC_ACTIVE": 1,
     "ACC_SET_ALLOWED": 1,
+    "STOPPING": int(stopping),
+    "STOPPING_2": int(stopping),
+    "RESUME_UNLATCHING": int(resume_unlatching),
   }
   return packer.make_can_msg("CRZ_INFO", 0, values)  # the packer computes CHKSUM (mazda_checksum)
 

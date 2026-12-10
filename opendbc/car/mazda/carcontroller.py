@@ -9,7 +9,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.mazda import eps_model, mazdacan
-from opendbc.car.mazda.longitudinal import AccelShaper
+from opendbc.car.mazda.longitudinal import AccelShaper, StandstillHold
 from opendbc.car.mazda.values import CarControllerParams, Buttons
 
 from opendbc.sunnypilot.car.mazda.icbm import IntelligentCruiseButtonManagementInterface
@@ -52,6 +52,7 @@ class DashSteerWarning:
       self.held = False
     self.lat_active_prev, self.enabled_prev, self.brake_prev = lat_active, enabled, brake_pressed
     return steer_required and lat_active and not self.held and frame >= self.quiet_until
+LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
 class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterface, MadsCarController):
@@ -75,6 +76,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.cancel_counter = 0
     self.long_counter = 0
     self.accel_shaper = AccelShaper()
+    self.standstill_hold = StandstillHold()
     self.accel_last = 0.
     self.dash_steer_warning = DashSteerWarning()
     self.dash_warning_on_bus = False
@@ -209,11 +211,13 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     return []
 
   def update_longitudinal(self, CC, CS):
-    """openpilot's accel for the panda's race slot (mazda.h, mazda_race_build).
+    """openpilot's request for the panda's race slot (mazda.h, mazda_race_build).
 
     Sent only while the radar is controlling and openpilot longitudinal is active: otherwise the
     request ages out in the panda within three radar frames and the radar's own command goes
-    through. The shaper starts each takeover from the radar's command.
+    through. The shaper starts each takeover from the radar's command. At a stop the request also
+    carries the standstill bits (StandstillHold): the radar asks the body to hold only at a stop it
+    planned itself, and it then owns the hold (CS.radar_hold).
     """
     long_active = CC.longActive and CS.radar_acc_active
     on_radar = not long_active or CS.radar_hold
@@ -221,13 +225,17 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       # The PCM is on the radar's command; ours picks up from it.
       self.accel_last = float(np.clip(CS.radar_accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)) \
                         if CS.radar_acc_active else 0.
-    accel = self.accel_shaper.update(long_active, CC.actuators.accel, self.accel_last, CS.out.standstill,
-                                     CS.out.vEgoRaw, CS.friction_braking)
+    sm = self.standstill_hold
+    sm.update(not on_radar, CC.actuators.longControlState == LongCtrlState.stopping, CS.out.standstill,
+              CC.actuators.accel, CS.body_hold, gas_pressed=CS.out.gasPressed)
+    accel = self.accel_shaper.update(long_active, CC.actuators.accel, self.accel_last, sm, CS.out.standstill,
+                                     CS.body_hold, CS.out.vEgoRaw, CS.friction_braking)
     if not on_radar:
       self.accel_last = accel
 
     can_sends = []
     if long_active and self.frame % CarControllerParams.LONG_STEP == 0:
-      can_sends.append(mazdacan.create_accel_request(self.packer, self.long_counter, accel))
+      can_sends.append(mazdacan.create_accel_request(self.packer, self.long_counter, accel, stopping=sm.stop_bits,
+                                                     resume_unlatching=sm.resume_unlatching))
       self.long_counter += 1
     return can_sends

@@ -283,8 +283,8 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
   TX_MSGS = [[0x243, 0], [0x09d, 0], [0x440, 0], [0x21b, 0]]
   SAFETY_PARAM = RACE
 
-  def _accel_msg(self, accel: float, active: bool = True):
-    values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active}
+  def _accel_msg(self, accel: float, active: bool = True, stopping: bool = False, resume: bool = False):
+    values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active, "STOPPING": stopping, "STOPPING_2": stopping, "RESUME_UNLATCHING": resume}
     return self.packer.make_can_msg_safety("CRZ_INFO", 0, values)
 
   def _radar(self, accel=-0.5, active=True, ctr=0, stopping=False, stopping_2=False, resume=False):
@@ -389,6 +389,77 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     built, out = self._build(stock, self._accel_msg(-0.5), age_us=60000)
     self.assertTrue(built)
     self.assertEqual(bytes(stock[0].data[0:6]), out[0:6])
+
+  @staticmethod
+  def _stop_bits(out):
+    return bool(out[5] & 0x04), bool(out[6] & 0x10), bool(out[6] & 0x40)
+
+  def _speed(self, kph):
+    for _ in range(6):
+      self._rx(self._speed_msg(kph))
+
+  def test_openpilots_stop_bits_go_into_the_race_frame(self):
+    # the radar asks the body to hold only at a stop it planned: openpilot's own needs the bits
+    self._engage()
+    self._speed(0)
+    built, out = self._build(self._radar(accel=1.9, ctr=7), self._accel_msg(-1.0, stopping=True))
+    self.assertTrue(built)
+    self.assertEqual((True, True, False), self._stop_bits(out))
+    self.assertEqual(-1024, self._accel_raw(out))
+    self.assertEqual(8, out[6] & 0xF)
+    self.assertEqual(crz_info_checksum(out), out[7])
+    # the release pulse
+    built, out = self._build(self._radar(accel=1.9), self._accel_msg(0.1, resume=True))
+    self.assertEqual((False, False, True), self._stop_bits(out))
+    self.assertEqual(crz_info_checksum(out), out[7])
+    # nothing asked, nothing added
+    built, out = self._build(self._radar(accel=1.9), self._accel_msg(-1.0))
+    self.assertEqual((False, False, False), self._stop_bits(out))
+
+  def test_stop_bits_only_at_a_crawl(self):
+    self._engage()
+    for kph, expected in ((0, True), (2.9, True), (3.1, False), (30, False)):
+      with self.subTest(kph=kph):
+        self._speed(kph)
+        _, out = self._build(self._radar(accel=1.9), self._accel_msg(-1.0, stopping=True))
+        self.assertEqual((expected, expected, False), self._stop_bits(out))
+        _, out = self._build(self._radar(accel=1.9), self._accel_msg(0.1, resume=True))
+        self.assertEqual((False, False, expected), self._stop_bits(out))
+        # the accel races either way
+        self.assertEqual(round(0.1 * 1024), self._accel_raw(out))
+
+  def test_stopping_never_rides_an_accelerating_request(self):
+    self._engage()
+    self._speed(0)
+    _, out = self._build(self._radar(accel=1.9), self._accel_msg(0.5, stopping=True))
+    self.assertEqual((False, False, False), self._stop_bits(out))
+    _, out = self._build(self._radar(accel=1.9), self._accel_msg(0.0, stopping=True))
+    self.assertEqual((True, True, False), self._stop_bits(out))
+    # and never together with the release pulse
+    msg = self.packer.make_can_msg_safety("CRZ_INFO", 0, {"ACCEL_CMD": -1.0, "ACC_ACTIVE": 1, "STOPPING": 1, "RESUME_UNLATCHING": 1})
+    _, out = self._build(self._radar(accel=1.9), msg)
+    self.assertEqual((True, True, False), self._stop_bits(out))
+
+  def test_the_radars_hold_keeps_its_own_bits(self):
+    self._engage()
+    self._speed(0)
+    for kwargs in (dict(stopping=True), dict(stopping_2=True), dict(resume=True)):
+      with self.subTest(**kwargs):
+        stock = self._radar(accel=-1.0, ctr=2, **kwargs)
+        _, out = self._build(stock, self._accel_msg(-0.5, stopping=True, resume=not kwargs.get("resume", False)))
+        self.assertEqual(bytes(stock[0].data[0:6]), out[0:6])
+        self.assertEqual(stock[0].data[6] & 0xF0, out[6] & 0xF0)
+
+  def test_the_hand_back_asks_the_body_to_hold_a_standstill(self):
+    # openpilot went quiet stopped: without STOPPING the body gives the stop up 2.7 s in
+    self._engage()
+    self._speed(0)
+    _, out = self._build(self._radar(accel=1.9), self._accel_msg(-1.0), age_us=60000)
+    self.assertEqual((True, True, False), self._stop_bits(out))
+    self.assertEqual(crz_info_checksum(out), out[7])
+    self._speed(2)
+    _, out = self._build(self._radar(accel=1.9), self._accel_msg(-1.0), age_us=60000)
+    self.assertEqual((False, False, False), self._stop_bits(out))
 
   def test_the_hand_back_ends_with_the_radar_or_the_driver(self):
     cases = {

@@ -20,6 +20,16 @@ RACE_ECHO_WINDOW_FRAMES = round(CarControllerParams.RACE_ECHO_WINDOW_T / DT_CTRL
 RACE_LOST_WINDOW_FRAMES = round(CarControllerParams.RACE_LOST_WINDOW_T / DT_CTRL)
 RACE_LOST_MIN_FRAMES = round(CarControllerParams.RACE_LOST_MIN_T / DT_CTRL)
 
+# EPB.HOLD_STATE once the body ECU has taken the standstill hold
+HOLD_STATE_HOLDING = 3
+
+
+def body_holds(pt) -> bool:
+  """Whether the body ECU owns the standstill hold, from the powertrain parser's values. The body
+  takes the hold whether or not Auto Hold is on, and EPB.HOLD_STATE is what stock MRCC relaxes on.
+  GEAR.BRAKE_HOLD joins it only with Auto Hold armed; on its own it still means the car is held."""
+  return pt["EPB"]["HOLD_STATE"] == HOLD_STATE_HOLDING or pt["GEAR"]["BRAKE_HOLD"] == 1
+
 
 class CarState(CarStateBase, MadsCarState, CarStateExt):
   def __init__(self, CP, CP_SP):
@@ -91,6 +101,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.cam_laneinfo_raw: bytes | None = None
     self.cam_laneinfo_stale_frames = CAM_LANEINFO_FRESH_FRAMES
     self.cam_empty_seen = False
+    # The body ECU owns the standstill brake hold.
+    self.body_hold = False
     # The DSC is braking for the cruise request, which holds the engine at fuel cut.
     self.friction_braking = False
 
@@ -177,6 +189,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
 
     can_gear = int(cp.vl["GEAR"]["GEAR"])
     ret.gearShifter = self.parse_gear_shifter(self.shifter_values.get(can_gear, None))
+    self.body_hold = body_holds(cp.vl)
     if self.CP.openpilotLongitudinalControl:
       # The PCM hands the DSC the braking (CRZ_EVENTS, 0x21F) and the DSC answers while it applies it (0x21E).
       self.friction_braking = bool(cp.vl["CRZ_EVENTS"]["BRAKE_REQUEST"]) and bool(cp.vl["NEW_MSG_33"]["BRAKE_ACTIVE"])
@@ -338,6 +351,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       ("NAV_SPEED_LIMIT", float("nan")),
       # A missing frame reads as no head-up display, so it never gates canValid.
       ("CLUSTER_DISPLAY", float("nan")),
+      # A body without the standstill hold never sends it a hold state, so it never gates canValid.
+      ("EPB", float("nan")),
     ]
     if CP.openpilotLongitudinalControl:
       # The race copies the live radar's CRZ_INFO, so it is checked like any vehicle message.

@@ -87,6 +87,68 @@ def test_radar_hold_keeps_the_radars_command(cc, cs):
   assert len(frames(sent, CRZ_INFO)) == 10
 
 
+STOPPING = LongCtrlState.stopping
+
+
+def stop_bits(dat):
+  sig = parse_frame(CRZ_INFO, dat)
+  return int(sig["STOPPING"]), int(sig["STOPPING_2"]), int(sig["RESUME_UNLATCHING"])
+
+
+def stop(cc, cs, t, **kwargs):
+  """openpilot holding its own stop for t seconds; returns the requests sent."""
+  sent = []
+  for _ in range(seconds(t)):
+    sent.extend(frames(step_long(cc, cs, accel=-1.0, long_state=STOPPING, standstill=True, cruise_engaged=True, **kwargs), CRZ_INFO))
+  return sent
+
+
+def test_own_stop_asks_the_body_to_hold(cc, cs):
+  """The radar sets STOPPING only at a stop it planned. At openpilot's own the request carries the
+  bits, or the body gives the stop up about 2.7 s in (route 00000189 t+72 and t+779)."""
+  moving = frames(step_long(cc, cs, accel=-1.0, cruise_engaged=True, v_ego=3.), CRZ_INFO)
+  assert stop_bits(moving[0]) == (0, 0, 0)
+  for dat in stop(cc, cs, 5.0)[1:]:
+    assert stop_bits(dat) == (1, 1, 0)
+  # the plan's own hold value under the bits, as stock holds raw -1024
+  assert cc.accel_last == pytest.approx(-1.0, abs=1e-6)
+
+
+def test_own_stop_relaxes_once_the_body_holds(cc, cs):
+  stop(cc, cs, 3.0)
+  held = stop(cc, cs, 1.0, body_hold=True)
+  for dat in held[1:]:
+    assert stop_bits(dat) == (0, 0, 0)
+  assert accel_cmd_raw([(CRZ_INFO, held[-1], 0)]) == -1
+
+
+def test_own_latched_hold_releases_on_one_pulse(cc, cs):
+  stop(cc, cs, 3.0)
+  stop(cc, cs, 1.0, body_hold=True)
+  sent = []
+  for _ in range(seconds(1.0)):
+    sent.extend(frames(step_long(cc, cs, accel=0.8, standstill=True, body_hold=True, cruise_engaged=True), CRZ_INFO))
+  bits = [stop_bits(d) for d in sent]
+  pulse = [b for b in bits if b[2]]
+  # 0.18 s of RESUME_UNLATCHING at 50 Hz, never together with STOPPING, and the command stays
+  # under stock's pulse ceiling while the body still holds
+  assert 8 <= len(pulse) <= 10 and all(b[:2] == (0, 0) for b in pulse)
+  assert all(accel_cmd_raw([(CRZ_INFO, d, 0)]) <= 250 for d in sent)
+
+
+def test_radar_hold_takes_the_bits_back(cc, cs):
+  stop(cc, cs, 1.0)
+  for dat in stop(cc, cs, 1.0, radar_hold=True, radar_accel=-1.0):
+    assert stop_bits(dat) == (0, 0, 0)
+  assert not cc.standstill_hold.holding
+
+
+def test_gas_at_a_held_stop_stops_the_request(cc, cs):
+  stop(cc, cs, 3.0)
+  sends = step_long(cc, cs, long_active=False, enabled=True, long_state=OFF, gas=True, standstill=True, cruise_engaged=True)
+  assert frame(sends, CRZ_INFO) is None and not cc.standstill_hold.holding
+
+
 def test_resume_presses_res_under_the_race(cc, cs):
   """The radar owns the standstill hold, so the plan's go is a RES press as on stock long."""
   sent = []

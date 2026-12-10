@@ -101,6 +101,21 @@ class CarControllerParams:
 
   CANCEL_SETTLE_T = 0.2       # s a cancel request must hold before the first press; the car answers its own inside it
 
+  # Relax the command after the body ECU takes ownership of the brake hold.
+  ACCEL_HOLD_LATCHED = -ACCEL_CMD_LSB  # m/s2, raw -1
+
+  # Match stock's ACCEL_CMD ceiling during a latched release pulse.
+  ACCEL_RESUME_PULSE_MAX = 250 * ACCEL_CMD_LSB  # m/s2, raw 250, latched releases only
+
+  # Match stock's one-frame relaxation and subsequent release ramp.
+  ACCEL_RELEASE_BAND = -260 * ACCEL_CMD_LSB  # m/s2, raw -260, the one-frame relax target at a never-latched release
+  ACCEL_RELEASE_RAMP = 25 * ACCEL_CMD_LSB * 50  # m/s3, stock's release ramp (+25 raw per 50 Hz frame)
+
+  # Permit a bounded breakaway ramp because Mazda longitudinal control has no integrator.
+  ACCEL_BREAKAWAY_MAX = 1.45  # m/s2, ceiling for the still-stopped release ramp
+  ACCEL_BREAKAWAY_OVERSHOOT = 0.75  # m/s2 above the plan the still-stopped ramp may climb
+  ACCEL_BREAKAWAY_RAMP = 2.5  # m/s3, the still-stopped climb once past stock's release frames
+
   # Positive command ceiling and build rate by speed. In town the plan already limits jerk, so the
   # build matches the 3-4 m/s3 other ports send and the ceiling only binds from 11 m/s. At highway
   # speed both follow stock MRCC (ceiling under stock's 1.05 from 14 m/s, build stock's 0.6 from

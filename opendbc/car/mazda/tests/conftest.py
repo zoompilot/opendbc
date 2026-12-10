@@ -150,7 +150,7 @@ def car_control_sp(handback=False, lead_d_rel=12.0, lead_v_rel=0.0, send_button=
 # CarState seeded without a bus
 
 def set_car_state(cs: CarState, out=None, *, friction_braking=False,
-                  radar_acc_active=True, radar_accel=0., radar_hold=False,
+                  radar_acc_active=True, radar_accel=0., radar_hold=False, body_hold=False,
                   lkas_blocked=False, lkas_effective=0, steer_startup_hold=False, lkas_allowed_speed=True, hud_fitted=True, lkas_rejected=0,
                   crz_btns_counter=0,
                   cancel_button=0, accel_button=0, decel_button=0,
@@ -174,6 +174,7 @@ def set_car_state(cs: CarState, out=None, *, friction_braking=False,
   cs.radar_acc_active = radar_acc_active
   cs.radar_accel = radar_accel
   cs.radar_hold = radar_hold
+  cs.body_hold = body_hold
   cs.lkas_blocked = lkas_blocked
   cs.lkas_effective = lkas_effective
   cs.steer_startup_hold = steer_startup_hold

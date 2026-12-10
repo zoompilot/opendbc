@@ -96,6 +96,7 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
     // sample speed: scale by 0.01 to get kph
     uint32_t speed = GET_BYTES_BE(msg, 2, 2);
     safety.vehicle_moving = speed > 10U;  // moving when speed > 0.1 kph
+    UPDATE_VEHICLE_SPEED((float)speed * 0.01f * KPH_TO_MS);
   }
 
   if (msg_matches(msg, MAZDA_STEER_TORQUE, MAZDA_MAIN)) {
@@ -265,9 +266,10 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
 // The radar's CRZ_INFO with openpilot's accel in it, sent 4 ms after the radar's frame with the
 // counter the radar uses next. The PCM rejects a repeated counter (holding the last accepted
 // value) and accepts any other, so the radar's next frame is the one it drops. Everything but the
-// accel is the radar's: ACC_ACTIVE, status, and the standstill bits, so a radar cancel or hold
-// reaches the car one frame late at most. While the radar holds (STOPPING/RESUME), its accel
-// stays too. The camera never sees these frames: the panda does not forward its own.
+// accel and openpilot's standstill bits (below) is the radar's: ACC_ACTIVE, status, and its own
+// standstill bits, so a radar cancel or hold reaches the car one frame late at most. While the
+// radar holds (STOPPING/RESUME), its accel stays too. The camera never sees these frames: the
+// panda does not forward its own.
 // Stopped and handing back, the race asks for no more than this: the PCM keeps its brake request
 // set below 2 km/h only while the accel is under -0.5 m/s2 (PX2G FUN_092fdc34, cal 0x0903B760).
 #define MAZDA_RACE_STOP_ACCEL (-614)  // -0.6 m/s2
@@ -275,6 +277,14 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
 // clamps at -3.0 above about 16 m/s and -3.8 below; 81 h of logs, 2026-12-09) and the radar's
 // emergency braking, if that rides in this field (no log has one).
 #define MAZDA_RACE_RADAR_BRAKE_ACCEL (-3584)  // -3.5 m/s2, MAZDA_LONG_LIMITS.min_accel
+// The radar asks the body to hold a stop (STOPPING) only at a stop it planned itself. At one it did
+// not, the body gives the stop up about 2.7 s in and the car drops out of cruise and creeps (route
+// 98673c0899e64dff/00000189). So openpilot's request carries the standstill bits and they go into
+// the race frame: STOPPING with a request that is not accelerating, or RESUME_UNLATCHING, the pulse
+// that releases a hold the body took. Only this slow: stock's STOPPING is all under 2 km/h. Handing
+// back at a standstill, the panda asks for the hold itself. A hold the radar asks for stays the
+// radar's, bits and accel.
+#define MAZDA_RACE_STOP_BITS_SPEED 833  // 3 km/h, in safety.vehicle_speed's mm/s
 
 static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, uint32_t op_age_us, CANPacket_t *out) {
   const bool radar_active = GET_BIT(stock, MAZDA_CRZ_INFO_ACC_ACTIVE_BIT);
@@ -305,6 +315,16 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
     if (radar_active && (radar_accel < MAZDA_RACE_RADAR_BRAKE_ACCEL)) {
       accel = safety_min_int(accel, radar_accel);
     }
+    bool stopping = false;
+    bool resume = false;
+    if (!radar_hold && !safety_setup.mazda_race_probe && (safety.vehicle_speed.max < MAZDA_RACE_STOP_BITS_SPEED)) {
+      if (fresh) {
+        stopping = (GET_BIT(op, MAZDA_CRZ_INFO_STOPPING_BIT) || GET_BIT(op, MAZDA_CRZ_INFO_STOPPING_2_BIT)) && (accel <= 0);
+        resume = GET_BIT(op, MAZDA_CRZ_INFO_RESUME_BIT) && !stopping;
+      } else {
+        stopping = !safety.vehicle_moving;
+      }
+    }
     const int accel_biased = accel + 4096;  // both inputs decode from 13 raw bits, so never negative
     const uint32_t accel_raw = (uint32_t)accel_biased;
     *out = *stock;
@@ -316,6 +336,13 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
       out->data[4] = (uint8_t)((stock->data[4] & 0x1FU) | ((accel_raw << 5) & 0xE0U));
     }
     out->data[6] = (uint8_t)((stock->data[6] & 0xF0U) | ((mazda_get_counter(stock) + 1U) & 0x0FU));
+    if (stopping) {
+      out->data[5] |= 0x04U;  // STOPPING
+      out->data[6] |= 0x10U;  // STOPPING_2
+    }
+    if (resume) {
+      out->data[6] |= 0x40U;  // RESUME_UNLATCHING
+    }
     out->data[7] = mazda_crz_info_checksum(out->data);
   }
   return race;
