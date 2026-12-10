@@ -4,6 +4,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
+from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, AngleFeedback, Cause
 from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.mazda.mads import MadsCarState
@@ -14,6 +15,12 @@ ButtonType = structs.CarState.ButtonEvent.Type
 CAM_LANEINFO_FRESH_FRAMES = int(CarControllerParams.CAM_LANEINFO_FRESH_T / DT_CTRL)
 LKAS_REARM_FRAMES = round(CarControllerParams.LKAS_REARM_T / DT_CTRL)
 LKAS_REARM_FAULT_FRAMES = round(CarControllerParams.LKAS_REARM_FAULT_T / DT_CTRL)
+# The angle EPS could not be put in DRIVE for this long while lateral is active: steerFaultTemporary
+ANGLE_UNAVAILABLE_ALERT_FRAMES = round(CarControllerParams.ANGLE_UNAVAILABLE_ALERT_T / DT_CTRL)
+ANGLE_REF_PENDING_ALERT_FRAMES = round(CarControllerParams.ANGLE_REF_PENDING_ALERT_T / DT_CTRL)
+ANGLE_STOCK_GATE_FRAMES = round(CarControllerParams.ANGLE_STOCK_GATE_T / DT_CTRL)
+ANGLE_STOCK_OVERRIDE_FRAMES = round(CarControllerParams.ANGLE_STOCK_OVERRIDE_T / DT_CTRL)
+ANGLE_OWN_FRAME_FRAMES = round(CarControllerParams.ANGLE_OWN_FRAME_T / DT_CTRL)
 STEER_REFUSED_ALERT_FRAMES = round(CarControllerParams.STEER_REFUSED_ALERT_T / DT_CTRL)
 # The race frames the panda sent this long ago still explain the PCM's echo (values.RACE_ECHO_*).
 RACE_ECHO_WINDOW_FRAMES = round(CarControllerParams.RACE_ECHO_WINDOW_T / DT_CTRL)
@@ -113,6 +120,31 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # The DSC is braking for the cruise request, which holds the engine at fuel cut.
     self.friction_braking = False
 
+    # The angle EPS (angle.py): its 0x6B2 / 0x6B3 telemetry (layout 4), fed raw by the interface and
+    # decoded there, every 0x6B3 page included (angle_fb.pages, angle_fb.cal_id), the DRIVE frames the
+    # panda refused, and how long the controller has wanted DRIVE and could not send it.
+    self.angle_eps = bool(CP.flags & MazdaFlags.ANGLE_EPS)
+    self.angle_fb = AngleFeedback()
+    self.angle_drive_rejected = 0
+    self.angle_unavailable_frames = 0
+    self.angle_own_frames = 0        # openpilot's own 0x243 the panda returned (src 128) in the latest CAN batch (interface)
+    self.angle_own_age = ANGLE_OWN_FRAME_FRAMES   # frames since the last of them
+    self.angle_unpressed_frames = ANGLE_STOCK_OVERRIDE_FRAMES  # frames since steeringPressed (none yet)
+    self.angle_inhibit_origin_speed: float | None = None  # vEgoRaw where the stock inhibit (0x241 block / STOCK_INHIBIT) began
+    self.angle_inhibit_frames = 0    # frames since it began, or since the last steeringPressed in it
+    self.angle_inhibit_road_frames = 0  # frames in a row of it at the alert speed or above, not pressed
+    self.angle_pressed = False       # steeringPressed with the angle EPS's hysteresis
+    self.angle_press_on_frames = 0
+    self.angle_press_off_frames = 0
+    self.angle_auth_clipped = False   # the EPS's authority table has limited the steering for about 0.5 s (AUTH_CLIP)
+    # The angle path's steerFaultTemporary and its class, for openpilot's alert choice (rev 2.5 item 6): the feedback's
+    # cause while the angle path raises the fault (Cause.NONE when it raises none), and whether that fault may be shown
+    # silently. Only the self-clearing causes (angle.SELF_CLEARING_CAUSES), with no other source of steerFaultTemporary
+    # this frame, for less than ANGLE_REF_PENDING_ALERT_T of not-ready: anything else must be shown as a fault.
+    self.angle_fault_cause = Cause.NONE
+    self.angle_fault_self_clearing = False
+    self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
+
   @property
   def cam_laneinfo_live(self) -> bool:
     return self.cam_laneinfo_raw is not None and self.cam_laneinfo_stale_frames < CAM_LANEINFO_FRESH_FRAMES
@@ -140,6 +172,17 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     lost = len(self.race_misses) >= RACE_LOST_MIN_FRAMES and \
            sum(self.race_misses) >= CarControllerParams.RACE_LOST_SHARE * len(self.race_misses)
     return events["CRUISE_INHIBIT"] == 1 or lost
+
+  def update_angle_pressed(self, torque: float) -> bool:
+    """steeringPressed on the angle EPS, with hysteresis in level and time (values.py ANGLE_PRESS_*)."""
+    p = CarControllerParams
+    self.angle_press_on_frames = self.angle_press_on_frames + 1 if torque > p.ANGLE_PRESS_ON else 0
+    self.angle_press_off_frames = self.angle_press_off_frames + 1 if torque < p.ANGLE_PRESS_OFF else 0
+    if not self.angle_pressed and self.angle_press_on_frames >= round(p.ANGLE_PRESS_ON_T / DT_CTRL):
+      self.angle_pressed = True
+    elif self.angle_pressed and self.angle_press_off_frames >= round(p.ANGLE_PRESS_OFF_T / DT_CTRL):
+      self.angle_pressed = False
+    return self.angle_pressed
 
   def update_lkas_arming(self, lkas_setting_invalid: bool) -> None:
     # Armed on the setting's return (self.lkas_setting_invalid is still last frame's) until the EPS
@@ -211,6 +254,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.steeringAngleDeg = cp.vl["STEER"]["STEER_ANGLE"]
     ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD, 5)
+    if self.angle_eps:
+      ret.steeringPressed = self.update_angle_pressed(abs(ret.steeringTorque))
 
     ret.steeringTorqueEps = cp.vl["STEER_TORQUE"]["STEER_TORQUE_MOTOR"]
     ret.steeringRateDeg = cp.vl["STEER_RATE"]["STEER_ANGLE_RATE"]
@@ -232,6 +277,20 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.lkas_track_state = cp.vl["STEER_RATE"]["LKAS_TRACK_STATE"] == 1
     # Count the torque requests the panda turned away; a refused zero carries nothing.
     self.lkas_rejected = sum(1 for v in can_parsers[Bus.loopback].vl_all["CAM_LKAS"]["LKAS_REQUEST"] if v != 0)
+    if self.angle_eps:
+      # angle frames carry zero torque, so lkas_rejected never counts them: count the refused DRIVE frames
+      lkas = can_parsers[Bus.loopback].vl_all["CAM_LKAS"]
+      self.angle_drive_rejected = sum(1 for marker, mode in zip(lkas["ANG_MARKER"], lkas["ANG_MODE"], strict=True)
+                                      if marker == MARKER and mode == MODE_DRIVE)
+      # 0x082 as parsed: openpilot's measured angle (carState steeringAngleDeg, as on the torque path), the panda's
+      # measurement, the sender's STANDBY target and the reference check's input. The EPS closes its loop in THETA's
+      # frame, which moves with each latched reference; the sender adds the offset estimate to the plan (angle.py
+      # REF_MEAS_*), so paramsd learns its angle offset on a frame that does not step at every EPS run
+      self.sas_deg = ret.steeringAngleDeg
+      self.angle_fb.update(self.sas_deg, ret.steeringTorque, speed_kph=self.eps_speed * CV.MS_TO_KPH,
+                           wheel_speed_kph=ret.vEgoRaw * CV.MS_TO_KPH)
+      self.angle_auth_clipped = self.angle_fb.auth_clipped
+
     if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # LKAS is enabled at 52kph going up and disabled at 45kph going down
       # wait for LKAS_BLOCK signal to clear when going up since it lags behind the speed sometimes
@@ -307,6 +366,67 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # cost MADS its lateral on the older EPS just as it comes back.
     if self.lkas_arming and self.lkas_arming_frames < LKAS_REARM_FAULT_FRAMES:
       ret.steerFaultTemporary = False
+    if self.angle_eps:
+      # The EPS side of the angle path is not ready while openpilot's frames reach it: no or stale telemetry, not ARMED,
+      # reference not latched, an EPS fault, its speed not trusted or not agreeing, or the reference check pending. Judged
+      # on the bus alone, never on CC.latActive: controlsd clears latActive on this very fault, so a fault counted on
+      # latActive switched itself off (fault_loop.py). openpilot's frames reach the EPS whenever the panda lets openpilot
+      # own 0x243 (cruise or MADS lateral engaged), latActive or not: a frame the panda returned (src 128) is the proof.
+      # A STANDBY openpilot sends by choice (blinker pause, latActive off) finds the EPS ready, so it never counts.
+      # Not counted while the stock LKAS gate keeps the EPS silent by design (a stop and the engage debounce after it,
+      # however long it is, a driver override), nor below the torque path's refusal alert speed. The sender's own
+      # drops (panda refused, the EPS not steering on DRIVE, TGT_CLAMP) retry by themselves and are causes, not this fault.
+      self.angle_own_age = 0 if self.angle_own_frames else min(self.angle_own_age + 1, ANGLE_OWN_FRAME_FRAMES)
+      self.angle_unpressed_frames = 0 if ret.steeringPressed else min(self.angle_unpressed_frames + 1, ANGLE_STOCK_OVERRIDE_FRAMES)
+      # the stock gate as the bus shows it (0x241 LKAS_BLOCK: stock state 6 or not, nothing more; the telemetry's
+      # STOCK_INHIBIT), never a model of its timing: after a stop the debounce is the calibration's seed_n ticks (25 to 750,
+      # revision 2.5) or stock's 750, and only the EPS knows which. As the torque path's old undelivered alert did, an inhibit
+      # that began below ANGLE_INHIBIT_ORIGIN_SPEED is the standby from a stop and counts only once it has lasted
+      # ANGLE_STOCK_GATE_T at road speed; one that began rolling (a driver override, the camera's fields: always stock's 3 s)
+      # counts once it outlasts that debounce.
+      # LKAS_BLOCK is read with TRACK_STATE as the torque path reads it (update_lkas_state): both follow the stock state
+      # machine unchanged in angle mode (protocol_m1.md 2.7), so a block with TRACK_STATE clear is states 4, 5 or the fault
+      # state 7, the EPS engaged but refusing (or faulted), not its standby, and it opens the window. The M1 frame's byte 2
+      # is 0, so 4 and 5 last at most the one tick of the gate's state 4 while openpilot's frames reach the EPS
+      standby = self.lkas_blocked and (self.lkas_track_state or self.lkas_setting_invalid)
+      inhibit = standby or self.angle_fb.stock_inhibit
+      if not inhibit:
+        self.angle_inhibit_origin_speed, self.angle_inhibit_frames = None, 0
+      elif self.angle_inhibit_origin_speed is None:
+        self.angle_inhibit_origin_speed, self.angle_inhibit_frames = ret.vEgoRaw, 0
+      else:
+        self.angle_inhibit_frames = 0 if ret.steeringPressed else min(self.angle_inhibit_frames + 1, ANGLE_STOCK_GATE_FRAMES)
+      # The upper bound on one from a stop: ANGLE_STOCK_GATE_T in a row at the alert speed or above, no steeringPressed. The
+      # gate's debounce runs at 1 km/h or more and restarts only below it or on an override, so it has been running at
+      # least that long by then and stock's 3.0 s (or the seed's less) is over: steering silently unavailable at speed.
+      road = inhibit and ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED and not ret.steeringPressed
+      self.angle_inhibit_road_frames = min(self.angle_inhibit_road_frames + 1, ANGLE_STOCK_GATE_FRAMES) if road else 0
+      from_stop = inhibit and self.angle_inhibit_origin_speed < CarControllerParams.ANGLE_INHIBIT_ORIGIN_SPEED
+      stock_inhibit = inhibit and (self.angle_inhibit_road_frames < ANGLE_STOCK_GATE_FRAMES if from_stop else
+                                   self.angle_inhibit_frames < ANGLE_STOCK_GATE_FRAMES)
+      owned = self.angle_own_age < ANGLE_OWN_FRAME_FRAMES
+      stock_gate_open = not stock_inhibit and self.angle_unpressed_frames >= ANGLE_STOCK_OVERRIDE_FRAMES
+      # The car's own lane keep switched off, or re-arming after it came back, is the driver's setting, not a fault: the
+      # EPS stays in stock standby by design and stockLkasOff / the re-arm says so. Not counted, as the torque path never
+      # raises its refusal for it (update_lkas_state); the re-arm only for the torque path's LKAS_REARM_FAULT_T.
+      lkas_setting_off = ret.invalidLkasSetting or (self.lkas_arming and self.lkas_arming_frames < LKAS_REARM_FAULT_FRAMES)
+      counting = owned and stock_gate_open and not self.angle_fb.ready and not lkas_setting_off
+      self.angle_unavailable_frames = min(self.angle_unavailable_frames + 1, 10000) if counting else 0
+      # (the reference check's estimate and the measured angle's slew take about 1.5 s after each new run: the alert
+      # waits longer while that is all that is missing)
+      alert_frames = ANGLE_REF_PENDING_ALERT_FRAMES if self.angle_fb.ref_pending else ANGLE_UNAVAILABLE_ALERT_FRAMES
+      other_fault = ret.steerFaultTemporary
+      # openpilot's reference check refuses DRIVE (angle.RefCheck): the EPS's latched offset is too large, or
+      # THETA and 0x082 disagreed; or one of the sender's monitors does (the wheel did not reach the target, 0x082
+      # against the yaw rate, the sender's own frame). At once and at any speed; it clears when the check does.
+      monitor = self.angle_fb.ref_blocked or self.angle_fb.monitor_blocked
+      angle_fault = ((self.angle_unavailable_frames >= alert_frames and
+                      ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED) or monitor)
+      ret.steerFaultTemporary |= angle_fault
+      self.angle_fault_cause = self.angle_fb.cause if angle_fault else Cause.NONE
+      self.angle_fault_self_clearing = (angle_fault and not other_fault and not monitor and
+                                        self.angle_fault_cause in SELF_CLEARING_CAUSES and
+                                        self.angle_unavailable_frames < ANGLE_REF_PENDING_ALERT_FRAMES)
 
     self.acc_active_last = ret.cruiseState.enabled
 
@@ -318,6 +438,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.cam_laneinfo = cp_cam.vl["CAM_LANEINFO"]
     # The EPS's own fault; the camera's ERR_BIT_1 follows it (docs/zoompilot/mazda-lateral.md).
     ret.steerFaultPermanent = cp.vl["STEER_RATE"]["LKAS_FAULT"] == 1
+    if self.angle_eps:
+      # a build or layout this code does not speak, or a calibration the EPS refuses: never DRIVE
+      ret.steerFaultPermanent |= self.angle_fb.permanent_fault
 
     # Decode distance, set-speed, resume, cancel, and main-button events.
     prev_distance_button = self.distance_button

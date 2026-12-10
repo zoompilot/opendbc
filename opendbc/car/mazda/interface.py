@@ -7,8 +7,11 @@ from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.mazdacan import crz_info_accel
 from opendbc.car.mazda.radar_interface import RadarInterface
-from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, DENSO_PCM_PREFIXES, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
-  TORQUE_TUNES, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
+from opendbc.car.mazda.angle import ANGLE_MODEL_BODIES, ANGLE_MODEL_PLATFORM, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
+from opendbc.car.mazda.angle import MIN_STEER_SPEED as ANGLE_MIN_STEER_SPEED, STEER_ACTUATOR_DELAY as ANGLE_STEER_ACTUATOR_DELAY, \
+  STEER_LIMIT_TIMER as ANGLE_STEER_LIMIT_TIMER
+from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, DENSO_PCM_PREFIXES, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
+  STEER_TO_ZERO_PLATFORMS, TORQUE_TUNES, CAR, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
@@ -56,17 +59,29 @@ class CarInterface(CarInterfaceBase):
       ret.minSteerSpeed = LKAS_LIMITS.DISABLE_SPEED * CV.KPH_TO_MS
       ret.flags |= MazdaFlags.LEGACY_FW_EPS.value
 
-    # A modified EPS image reports '+' separators. The angle EPS is the stock unit to stock frames
-    # (values.py, ANGLE_EPS_FW); what any other modified image does with them is unknown here.
-    if any(b'+' in fw and fw not in ANGLE_EPS_FW for fw in eps_fw):
-      carlog.error({"event": "mazdaModifiedEps", "hint": "dashcamOnly: modified EPS firmware not supported",
-                    "eps_fw": sorted(fw.decode(errors="replace") for fw in eps_fw)})
-      ret.dashcamOnly = True
+    # A modified EPS image reports '+' separators. The angle EPS steers by angle on any Mazda; any other
+    # modified image is dashcam only: its torque behaviour is unknown here (angle.py, ANGLE_EPS_FW).
+    if any(b'+' in fw for fw in eps_fw):
+      if not eps_fw.isdisjoint(ANGLE_EPS_FW):
+        ret.flags |= MazdaFlags.ANGLE_EPS.value
+        ret.steerControlType = structs.CarParams.SteerControlType.angle
+        if str(candidate) in ANGLE_MODEL_BODIES:
+          # the panda row's vehicle model, on the CX-5 bodies it was built for
+          model = CAR[ANGLE_MODEL_PLATFORM].config.specs
+          ret.wheelbase, ret.steerRatio = model.wheelbase, model.steerRatio
+          ret.centerToFront = model.wheelbase * model.centerToFrontRatio
+          ret.tireStiffnessFactor = model.tireStiffnessFactor
+        ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.ANGLE.value
+      else:
+        carlog.error({"event": "mazdaModifiedEps", "hint": "dashcamOnly: modified EPS firmware not supported on this platform",
+                      "eps_fw": sorted(fw.decode(errors="replace") for fw in eps_fw)})
+        ret.dashcamOnly = True
 
     # Alpha long races the live radar's CRZ_INFO (mazda.h, mazda_race_build): the radar keeps
     # engagement, the dash, the standstill hold and the camera's AEB inputs, and openpilot keeps its
     # tracks. Offered wherever the platform has an MRCC radar. The EPS gate stays: a stock older EPS
-    # cuts lateral below 45 kph, so stop-and-go would run unsteered.
+    # cuts lateral below 45 kph, so stop-and-go would run unsteered. The angle EPS is a steer-to-zero
+    # unit in either steering mode, so the race runs under angle steering too.
     ret.alphaLongitudinalAvailable = steer_to_zero and (Bus.radar in DBC[candidate] or g46l_radar)
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
     if ret.openpilotLongitudinalControl:
@@ -88,11 +103,16 @@ class CarInterface(CarInterfaceBase):
     if 0x477 in fingerprint[0]:
       ret.flags |= MazdaFlags.HAS_BSM.value
 
-    # lagd starts from this plus 0.2 s; CX-5 drives learn 0.30-0.34 s.
-    ret.steerActuatorDelay = 0.14
-    ret.steerLimitTimer = 0.8
-
-    CarInterface.configure_torque_tune(candidate, ret.lateralTuning)
+    if ret.flags & MazdaFlags.ANGLE_EPS:
+      # the angle loop runs in the EPS: no torque tune, its own delay and saturation timer (angle.py)
+      ret.steerActuatorDelay = ANGLE_STEER_ACTUATOR_DELAY
+      ret.steerLimitTimer = ANGLE_STEER_LIMIT_TIMER
+      ret.minSteerSpeed = ANGLE_MIN_STEER_SPEED
+    else:
+      # lagd starts from this plus 0.2 s; CX-5 drives learn 0.30-0.34 s.
+      ret.steerActuatorDelay = 0.14
+      ret.steerLimitTimer = 0.8
+      CarInterface.configure_torque_tune(candidate, ret.lateralTuning)
 
     ret.centerToFront = ret.wheelbase * 0.41
 
@@ -126,13 +146,26 @@ class CarInterface(CarInterfaceBase):
       can_packets = [can_packets]
     raw, received = self.CS.cam_laneinfo_raw, False
     race_accels = []
+    angle_fb = self.CS.angle_fb if self.CS.angle_eps else None
+    own = 0
     for _t, frames in can_packets:
+      if angle_fb is not None:
+        # the newest CAN batch time: the clock AngleFeedback ages the telemetry on
+        angle_fb.now_ns = max(angle_fb.now_ns, _t)
       for addr, dat, src in frames:
         if addr == 0x440 and src == 2 and len(dat) == 8:
           raw, received = bytes(dat), True
         elif addr == 0x21B and src == 128 and len(dat) == 8:
           race_accels.append(crz_info_accel(bytes(dat)))
+        # the angle EPS's telemetry, checked frame by frame (angle.AngleFeedback): kept out of the parser.
+        # 0x082 too, in the same arrival order, so THETA pairs with the wheel angle around it (RefCheck)
+        elif angle_fb is not None and src == 0 and addr in (FB_FAST_ADDR, FB_SLOW_ADDR, SAS_ADDR):
+          angle_fb.add_frame(addr, bytes(dat), _t)
+        # openpilot's own M1 frames the panda sent (returned, src 128): openpilot owns 0x243 (carstate's no-DRIVE fault)
+        elif angle_fb is not None and src == 128 and addr == LKAS_ADDR and len(dat) == 8 and decode_m1(dat)["marker"] == MARKER:
+          own += 1
     self.CS.race_frames_this_update = race_accels
     self.CS.cam_laneinfo_raw = raw
+    self.CS.angle_own_frames = own
     self.CS.cam_laneinfo_stale_frames = 0 if received else self.CS.cam_laneinfo_stale_frames + 1
     return super().update(can_packets)

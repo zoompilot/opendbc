@@ -221,3 +221,29 @@ class TestMatchFwToCarVinFallback:
           car_fw(Ecu.transmission, 0x7e1, UNKNOWN_TRANS_FW)]
     for vin in (make_vin('7MM', 'VA', 'P'), VIN_UNKNOWN, 'JM3KF2L50NI000042', make_vin('JM0', 'TC', 'A')):
       assert match_fw_to_car(fw, vin)[1] == set(), vin
+
+
+class TestSwappedAngleEps:
+  """The angle EPS swapped into another body (owner, 2026-12-07): it fingerprints the body as the stock donor does,
+  and the body then steers by angle with its own specs."""
+  ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
+
+  def _params(self, platform, fw):
+    from opendbc.car import structs
+    from opendbc.car.mazda.interface import CarInterface
+    return CarInterface.get_params(platform, {0: {}, 1: {}, 2: {}}, fw, False, False, False), structs
+
+  def test_export_swap_fallback_takes_the_angle_eps(self):
+    live = {(0x7e0, None): {CX9_2021_ENGINE}, (0x730, None): {self.ANGLE_FW}, (0x760, None): {UNKNOWN_ABS_FW}}
+    assert match_fw_to_car_fuzzy(live, OCEANIA_VIN, FW_VERSIONS) == {CAR.MAZDA_CX9_2021}
+    CP, structs = self._params(CAR.MAZDA_CX9_2021, swap_fw(eps=self.ANGLE_FW, engine=CX9_2021_ENGINE))
+    assert CP.steerControlType == structs.CarParams.SteerControlType.angle and not CP.dashcamOnly
+    assert CP.wheelbase == pytest.approx(CAR.MAZDA_CX9_2021.config.specs.wheelbase)
+
+  @pytest.mark.parametrize("vin,platform", [(make_vin('JM3', 'KE', 'G'), CAR.MAZDA_CX5_KE),
+                                            (make_vin('JM3', 'KF', 'M'), CAR.MAZDA_CX5)])
+  def test_a_vin_decoded_body_with_the_angle_eps_steers_by_angle(self, vin, platform):
+    exact, matches = match_fw_to_car(swap_fw(eps=self.ANGLE_FW), vin)
+    assert matches == {platform}
+    CP, structs = self._params(platform, swap_fw(eps=self.ANGLE_FW))
+    assert CP.steerControlType == structs.CarParams.SteerControlType.angle and not CP.dashcamOnly

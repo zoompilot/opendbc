@@ -15,7 +15,9 @@ from opendbc.car import Bus, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda.fingerprints import FW_VERSIONS
+from opendbc.sunnypilot.car.mazda.angle_mode import ANGLE_MODE_PARAM, car_fw_for_params
 from opendbc.car.mazda.tests.conftest import CAM_LKAS, CAM_LANEINFO, car_fw, car_interface, car_params, eps_fw, radar_fw
+from opendbc.car.mazda import angle as m1
 from opendbc.car.mazda.values import ANGLE_EPS_FW, CAR, DBC, FW_QUERY_CONFIG, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
   STEER_TO_ZERO_PLATFORMS, MazdaFlags, MazdaSafetyFlags
 
@@ -47,7 +49,7 @@ EPS_PROJECTIONS = {
   "cx5_no_fw": (CAR.MAZDA_CX5, None, False, False),
   "cx5_swapped_eps": (CAR.MAZDA_CX5, SWAPPED_EPS_FW, True, True),
   "cx5_legacy_fw": (CAR.MAZDA_CX5, LEGACY_FW_EPS, False, False),
-  # the angle EPS is the stock KSD5-C to stock frames: the same setup, in its own body and swapped
+  # the angle EPS is a steer-to-zero unit whichever way it steers: the same projection, in its own body and swapped
   "cx5_2022_angle_eps": (CAR.MAZDA_CX5_2022, ANGLE_FW, True, True),
   "cx5_angle_eps": (CAR.MAZDA_CX5, ANGLE_FW, True, True),
   "cx9_2021": (CAR.MAZDA_CX9_2021, None, False, False),
@@ -81,11 +83,14 @@ class TestMazdaEps:
     candidate, fw, steer_to_zero, alpha_offered = EPS_PROJECTIONS[name]
     CP = car_params(candidate, car_fw=eps_fw(fw) if fw else None, alpha_long=alpha_long)
     assert not CP.dashcamOnly
-    assert CP.steerActuatorDelay == pytest.approx(0.14, abs=5e-8)
+    angle_eps = fw in ANGLE_EPS_FW
+    assert CP.steerActuatorDelay == pytest.approx(m1.STEER_ACTUATOR_DELAY if angle_eps else 0.14, abs=5e-8)
+    assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.ANGLE.value) == angle_eps
     assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.EPS_HW.value
     assert bool(CP.flags & MazdaFlags.STEER_TO_ZERO_EPS) == steer_to_zero
     assert bool(CP.flags & MazdaFlags.LEGACY_FW_EPS) == (not steer_to_zero)
-    assert CP.minSteerSpeed == (0 if steer_to_zero else pytest.approx(MIN_STEER_SPEED_STOCK_EPS, abs=5e-8))
+    expected_min_speed = m1.MIN_STEER_SPEED if angle_eps else (0 if steer_to_zero else MIN_STEER_SPEED_STOCK_EPS)
+    assert CP.minSteerSpeed == pytest.approx(expected_min_speed, abs=5e-8)
     assert CP.alphaLongitudinalAvailable == alpha_offered
     assert CP.openpilotLongitudinalControl == (alpha_long and alpha_offered)
     assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE.value) == CP.openpilotLongitudinalControl
@@ -125,11 +130,24 @@ class TestMazdaEps:
     CP = CarInterface.get_params(candidate, gen_empty_fingerprint(), [], alpha_long=False, is_release=False, docs=True)
     assert not CP.dashcamOnly
 
-  def test_the_angle_eps_is_set_up_as_the_stock_unit_it_was_built_from(self):
+  @pytest.mark.parametrize("candidate", [CAR.MAZDA_CX5_2022, CAR.MAZDA_CX5])
+  def test_the_angle_eps_steers_by_angle_with_the_race(self, candidate):
+    # angle mode on: angle steering and the race together, the race's hold and the angle bit side by side
     assert ANGLE_EPS_FW == {ANGLE_FW} and ANGLE_EPS_FW < STEER_TO_ZERO_EPS_FW
     assert FW_QUERY_CONFIG.fw_version_regex is not None and re.fullmatch(FW_QUERY_CONFIG.fw_version_regex, ANGLE_FW)
     for alpha_long in (False, True):
-      angle = car_params(CAR.MAZDA_CX5_2022, car_fw=eps_fw(ANGLE_FW), alpha_long=alpha_long)
+      CP = car_params(candidate, car_fw=eps_fw(ANGLE_FW), alpha_long=alpha_long)
+      assert CP.steerControlType == structs.CarParams.SteerControlType.angle
+      assert CP.flags & MazdaFlags.ANGLE_EPS
+      param = CP.safetyConfigs[0].safetyParam
+      assert param & MazdaSafetyFlags.ANGLE.value
+      assert bool(param & MazdaSafetyFlags.RADAR_RACE.value) == alpha_long
+      assert CP.openpilotLongitudinalControl == alpha_long
+
+  def test_the_angle_eps_in_torque_mode_is_the_stock_unit_it_was_built_from(self):
+    for alpha_long in (False, True):
+      fw = car_fw_for_params(eps_fw(ANGLE_FW), {ANGLE_MODE_PARAM: "0"})
+      angle = car_params(CAR.MAZDA_CX5_2022, car_fw=fw, alpha_long=alpha_long)
       stock = car_params(CAR.MAZDA_CX5_2022, car_fw=eps_fw(SWAPPED_EPS_FW), alpha_long=alpha_long)
       assert angle.steerControlType == structs.CarParams.SteerControlType.torque
       assert angle.to_dict() == stock.to_dict()

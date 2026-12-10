@@ -99,6 +99,41 @@ class CarControllerParams:
   LKAS_REARM_T = 3.0           # no lift of the block counts before this
   LKAS_REARM_FAULT_T = 4.0     # the block it raises is not a fault for this long
 
+  # The angle EPS not ready this long while openpilot's frames reach it, at road speed, is steerFaultTemporary.
+  ANGLE_UNAVAILABLE_ALERT_T = 1.0
+  # while the EPS is ready and only the reference check's still-wheel estimate (or the measured angle's slew
+  # to it) is pending, the same alert waits this long: about 1.5 s is normal after each new run
+  ANGLE_REF_PENDING_ALERT_T = 5.0
+  ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's refusal alert speed (STEER_REFUSED_ALERT_MIN_SPEED)
+  # The stock LKAS state the angle loop runs in (state 6) is left below 0.5 km/h of the EPS's own 0x202 speed and entered
+  # again only after a debounce at 1.0 km/h or more (KSD5 0x4AD52 / 0x4AC66, ROM 0x56438 = 750 ticks, 3.0 s; a 1.5 s
+  # driver override also drops it to that gate) [read in the EPS listing, eps_angle verify/standstill; owner logs:
+  # LKAS_BLOCK clears a median 3.04 s after 1 km/h in 386 starts]. Revision 2.5's engage seed shortens that debounce
+  # after a stop to the calibration's seed_n ticks (25 to 750; 125 = 0.5 s on cal_fd_r5 and cal_target_r5) when its
+  # conditions hold; a driver override, the camera's fields and the first engagement after ignition keep stock's 3.0 s.
+  # Through it the EPS reports STOCK_INHIBIT, then nothing once stock's fade ends, as designed, so the no-DRIVE fault
+  # waits it out, judged on the bus and not on a model of the timing: 0x241 LKAS_BLOCK (stock state not 6) or the
+  # telemetry's STOCK_INHIBIT, as the torque path's old non-delivery alert judged a block: one that began below
+  # ANGLE_INHIBIT_ORIGIN_SPEED is the standby from a stop and counts only after ANGLE_STOCK_GATE_T in a row at
+  # ANGLE_UNAVAILABLE_ALERT_MIN_SPEED or above without steeringPressed (the debounce, whatever N is, is over by then); one
+  # that began rolling counts after ANGLE_STOCK_GATE_T from its onset or from the last steeringPressed (stock's 3.0 s
+  # always applies there); and no steeringPressed for ANGLE_STOCK_OVERRIDE_T.
+  ANGLE_STOCK_GATE_T = 3.5
+  ANGLE_INHIBIT_ORIGIN_SPEED = 1.0  # m/s; the torque path's STEER_UNDELIVERED_ALERT_ORIGIN_SPEED until it moved to TRACK_STATE
+  ANGLE_STOCK_OVERRIDE_T = 5.0
+  # steeringPressed on the angle EPS (report-only: the EPS's override law owns the wheel; openpilot reads it for its
+  # own logic, lane-change nudges, saturation). Hysteresis from 0x240 statistics (eps_angle override/tables dist_runs.md,
+  # dev routes, the law input in 0x240 counts): hands-off with the EPS steering, runs over 15 counts come 27 times an
+  # hour and last at most 104 ticks (0.42 s), over 10 at most 107 (0.43 s); a driver steering stays over 15 for 1.5 s
+  # at p99 of its runs. So: pressed after ANGLE_PRESS_ON_T over ANGLE_PRESS_ON, released after ANGLE_PRESS_OFF_T under
+  # ANGLE_PRESS_OFF. The torque path's 5-frame debounce at 15 would have reported those hands-off runs as presses.
+  ANGLE_PRESS_ON = 15
+  ANGLE_PRESS_ON_T = 0.5
+  ANGLE_PRESS_OFF = 10
+  ANGLE_PRESS_OFF_T = 0.2
+  # openpilot's own frames count as reaching the EPS while the panda returned one (src 128) in this long
+  ANGLE_OWN_FRAME_T = 0.1
+
   CANCEL_SETTLE_T = 0.2       # s a cancel request must hold before the first press; the car answers its own inside it
 
   # Relax the command after the body ECU takes ownership of the brake hold.
@@ -207,6 +242,9 @@ class MazdaFlags(IntFlag):
   # it, older logs carry it.
   HAS_BSM = 32
 
+  # The KSD5 EPS with the in-EPS angle loop (wire protocol M1, angle.py): openpilot steers by angle.
+  ANGLE_EPS = 128
+
 
 class MazdaSafetyFlags(IntFlag):
   # 1 was radar-teardown longitudinal until the radar race replaced it: do not reuse it.
@@ -223,6 +261,9 @@ class MazdaSafetyFlags(IntFlag):
   PCM_HOLD = 16
   # Parked race calibration (race_probe.py): races only with the radar's ACC off and the car stopped.
   RACE_PROBE = 32
+  # The angle EPS (MazdaFlags.ANGLE_EPS): 0x243 carries M1 angle frames only, checked against the
+  # CX-5 2022 vehicle model and gated on the EPS's fresh 0x6B2. It was 8 until the radar race took 8.
+  ANGLE = 64
 
 
 class WMI(StrEnum):
@@ -309,14 +350,15 @@ TORQUE_TUNES = {
 STEER_TO_ZERO_EPS_FW = {
   b'K0A1-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # CX-8 2023 (Japan)
   b'KBST-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
-  b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # the angle EPS (ANGLE_EPS_FW)
+  b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # the angle EPS: KSD5-3210X-C plus the angle loop
   b'KSD5-3210X-C-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }
 
-# KSD5-3210X-C with the in-EPS angle loop added: a modified image reports '+' for every F188 separator.
-# Sent stock frames it behaves as the image it was built from, and this branch only sends those, so it
-# is set up as that unit: torque steering, the stock tune and panda limits. Any other '+' image is
-# dashcam only.
+# The in-EPS angle loop on KSD5-3210X-C, wire protocol M1 (angle.py). One byte of the image turns every
+# F188 separator into '+'. F188 does not tell the builds apart: the run-time check is the (BUILD, CAL_ID)
+# pair on the 0x6B3 IDENT page and LAYOUT 4 on every 0x6B3. Angle mode runs for an EPS on this list on any
+# Mazda (angle.ANGLE_MODEL_BODIES); with angle mode off it steers by torque as the stock KSD5-C. Any other
+# '+' EPS is dashcam only.
 ANGLE_EPS_FW = {
   b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }

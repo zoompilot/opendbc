@@ -148,6 +148,10 @@ BO_ 579 CAM_LKAS: 8 XXX
  SG_ ERR_BIT_2 : 30|1@0+ (1,0) [0|1] "" XXX
  SG_ ANGLE_ENABLED : 52|1@0+ (1,0) [0|1] "" XXX
  SG_ STEERING_ANGLE : 33|12@0+ (1,-2048) [-2048|2047] "" XXX
+ SG_ ANG_MARKER : 29|4@0+ (1,0) [0|15] "" XXX
+ SG_ ANG_MODE : 25|2@0+ (1,0) [0|3] "" XXX
+ SG_ ANG_RSVD : 39|4@0+ (1,0) [0|15] "" XXX
+ SG_ ANG_TARGET : 35|14@0- (0.1,0) [-819.2|819.1] "deg" XXX
 
 BO_ 580 CAM_DISTANCE: 8 XXX
  SG_ S1 : 0|8@1+ (1,0) [0|127] "" XXX
@@ -789,6 +793,46 @@ BO_ 1248 MOB4: 8 XXX
 
 BO_ 1177 RADAR_499_STATIC: 8 XXX
 
+BO_ 1714 EPS_ANGLE_FB: 8 XXX
+ SG_ THETA : 7|16@0- (0.0625,0) [-2048|2047.9375] "deg" XXX
+ SG_ REF : 23|16@0- (0.1,0) [-3276.8|3276.7] "deg" XXX
+ SG_ RATE : 39|12@0- (0.498,0) [-1019.904|1019.406] "deg/s" XXX
+ SG_ RUNNING : 43|1@0+ (1,0) [0|1] "" XXX
+ SG_ REF_LATCHED : 42|1@0+ (1,0) [0|1] "" XXX
+ SG_ ARMED : 41|1@0+ (1,0) [0|1] "" XXX
+ SG_ FAULT : 40|1@0+ (1,0) [0|1] "" XXX
+ SG_ REASON : 55|4@0+ (1,0) [0|15] "" XXX
+ SG_ CTR : 51|4@0+ (1,0) [0|15] "" XXX
+ SG_ CHECKSUM : 63|8@0+ (1,0) [0|255] "" XXX
+
+BO_ 1715 EPS_ANGLE_STATUS: 8 XXX
+ SG_ LAYOUT : 7|4@0+ (1,0) [0|15] "" XXX
+ SG_ CTR : 3|4@0+ (1,0) [0|15] "" XXX
+ SG_ PAGE M : 15|3@0+ (1,0) [0|7] "" XXX
+ SG_ TGT_CLAMP : 12|1@0+ (1,0) [0|1] "" XXX
+ SG_ AUTH_CLIP : 11|1@0+ (1,0) [0|1] "" XXX
+ SG_ STOCK_CLIP : 10|1@0+ (1,0) [0|1] "" XXX
+ SG_ RL_ACTIVE : 9|1@0+ (1,0) [0|1] "" XXX
+ SG_ D_SAT : 8|1@0+ (1,0) [0|1] "" XXX
+ SG_ SLOT : 23|16@0- (1,0) [-32768|32767] "" XXX
+ SG_ BUILD m0 : 39|8@0+ (1,0) [0|255] "" XXX
+ SG_ CAL_ID m0 : 47|16@0+ (1,0) [0|65535] "" XXX
+ SG_ AUTH m1 : 39|8@0+ (1,0) [0|255] "" XXX
+ SG_ LAW_LATCHED m1 : 47|1@0+ (1,0) [0|1] "" XXX
+ SG_ LAW_GL m1 : 46|7@0+ (1,0) [0|127] "" XXX
+ SG_ DRIVER m1 : 55|8@0- (1,0) [-128|127] "" XXX
+ SG_ I_TERM m2 : 39|12@0- (1,0) [-2048|2047] "" XXX
+ SG_ D_PRE m2 : 43|12@0- (1,0) [-2048|2047] "" XXX
+ SG_ MOTOR m3 : 39|16@0- (1,0) [-32768|32767] "" XXX
+ SG_ SHAPER_CLAMP m3 : 48|1@0+ (1,0) [0|1] "" XXX
+ SG_ TBAR m4 : 39|16@0- (1,0) [-32768|32767] "" XXX
+ SG_ SEEDS m4 : 55|8@0+ (1,0) [0|255] "" XXX
+ SG_ SPD_BAD m5 : 39|1@0+ (1,0) [0|1] "" XXX
+ SG_ SPD_SUBST m5 : 38|1@0+ (1,0) [0|1] "" XXX
+ SG_ SPD_TARGET m5 : 35|10@0+ (0.5,0) [0|300] "kph" XXX
+ SG_ SPD_USED m5 : 41|10@0+ (0.5,0) [0|300] "kph" XXX
+ SG_ CHECKSUM : 63|8@0+ (1,0) [0|255] "" XXX
+
 
 
 
@@ -802,6 +846,36 @@ CM_ SG_ 540 RADAR_LEAD_RELATIVE_DISTANCE "stop-and-go phase: 1 cruise, 2 follow,
 CM_ SG_ 605 PED_BRAKE "3: no brake, 4: brake";
 CM_ SG_ 605 BRAKE_WARNING "Flashing brake warning and audible alert for potential forward collision";
 CM_ SG_ 579 STEERING_ANGLE "steering angle aligns with 0.022 factor and -45.06 offset";
+CM_ SG_ 579 ANG_MARKER "EPS angle mode M1: 5 marks an angle frame (LKAS_REQUEST held at 0x800). Overlaps BIT_1, which the torque frames set (marker 8)";
+CM_ SG_ 579 ANG_MODE "EPS angle mode M1: 1 STANDBY, 2 DRIVE; 0 and 3 are protocol errors";
+CM_ SG_ 579 ANG_RSVD "EPS angle mode M1: reserved, 0";
+CM_ SG_ 579 ANG_TARGET "EPS angle mode M1: target steering angle, sign and zero of 0x082 STEER_ANGLE. Its low 12 bits overlap STEERING_ANGLE";
+CM_ BO_ 1714 "EPS angle mode M1 feedback, layout 4, every 3rd EPS tick, only while the EPS is in angle mode on the stock LKAS output path; absence is normal. CHECKSUM = ~(bytes 0-6 + 0x06 + 0xB2)";
+CM_ SG_ 1714 THETA "EPS angle relative to its latched reference, sign of 0x082; 0 until REF_LATCHED";
+CM_ SG_ 1714 REF "shaped reference of the EPS loop, sign of 0x082";
+CM_ SG_ 1714 RUNNING "the EPS is steering (REASON 0)";
+CM_ SG_ 1714 ARMED "a DRIVE frame would be acted on now: a good STANDBY since the last exit, no latched fault, calibration valid. Layout 1 had CLAMP here";
+CM_ SG_ 1714 REASON "0 STEERING, 1 NO_REQUEST, 2 MODE_SWITCH_PENDING, 3 PROTOCOL, 4 JUMP, 5 STALE, 6 ANGLE_INVALID, 7 AUTHORITY_ZERO, 8 STOCK_INHIBIT, 9 ANGLE_MISMATCH, 10 CAL_INVALID, 11 SPEED_INVALID, 12 CALL_GAP (revision 2.4; always COUNTER 0, page IDENT, ARMED 0 since 2.5), 13 STATE_FAULT (revision 2.4)";
+CM_ SG_ 1714 COUNTER "0 on the first frames of a run (after power-up, a stock-mode tick or a call gap; one or more, never counted), then 1..15, next = c % 15 + 1";
+CM_ BO_ 1715 "EPS angle mode M1 status, layout 4, on the same EPS tick as 1714, paged on PAGE: LOOP, MOTOR, TBAR, LAW, LOOP, MOTOR, SPEED, IDENT; a run starts with one or more IDENT. CHECKSUM = ~(bytes 0-6 + 0x06 + 0xB3)";
+CM_ SG_ 1715 LAYOUT "telemetry layout, 4";
+CM_ SG_ 1715 COUNTER "same value as the 1714 of the same EPS tick";
+CM_ SG_ 1715 PAGE "0 IDENT, 1 LAW, 2 LOOP, 3 MOTOR, 4 TBAR, 5 SPEED";
+CM_ SG_ 1715 SLOT "torque slot written this tick, native EPS sign (opposite of 0x082), for logging only";
+CM_ SG_ 1715 BUILD "EPS angle firmware build, 0x0C = revision 2.6.x, 0x0B = revision 2.5.4, 0x0A = revision 2.5.3, 0x09 = revision 2.5.2, 0x08 = revision 2.5.1, 0x07 = revision 2.5 (0x06 = revision 2.4, 0x05 = revision 2.3, 0x04 = revision 2.2, 0x03 = revision 2.1, 0x02 = revision 2)";
+CM_ SG_ 1715 AUTH_CLIP "layout 4: the loop output saturated on the authority table A(v), which was below both d_max and the stock limit (layout 3 had SHAPER_CLAMP here)";
+CM_ SG_ 1715 CAL_ID "CRC-16/CCITT-FALSE of the EPS calibration block";
+CM_ SG_ 1715 DRIVER "driver torque, 0x240 counts, sign of 0x082";
+CM_ SG_ 1715 I_TERM "integrator term, output units, sign of 0x082";
+CM_ SG_ 1715 D_PRE "loop output before saturation, output units, sign of 0x082";
+CM_ SG_ 1715 MOTOR "0xFFF850DE at cave entry, native EPS sign, output units";
+CM_ SG_ 1715 SHAPER_CLAMP "layout 4: the shaper is braking into, or sits on, the clamp edge (diagnostic only)";
+CM_ SG_ 1715 TBAR "-0xFFF8500C, sign of 0x082, 25.6 per 0x240 count";
+CM_ SG_ 1715 SEEDS "revision 2.5: low byte of the engage-seed routine's write count since its block was initialised (0 if it never seeded)";
+CM_ SG_ 1715 SPD_BAD "the EPS does not trust its speed this tick (0xFFF8A168): it gates to zero, reason 11";
+CM_ SG_ 1715 SPD_SUBST "SPD_BAD with the 100 km/h substitute in SPD_TARGET";
+CM_ SG_ 1715 SPD_TARGET "the EPS speed before its slew (0xFFF8A13A)";
+CM_ SG_ 1715 SPD_USED "the speed the EPS indexed its rows with this tick (0xFFF8A13E)";
 CM_ SG_ 863 SPEED_SIGN "speed limit in MPH";
 CM_ SG_ 863 SPEED_SIGN_UNIT "0: no limit displayed, 1: limit displayed in MPH, 2: limit displayed in km/h";
 CM_ SG_ 863 SPEED_SIGN_CAM "1: The speed limit is recognized by the camera. 0: speed limit is map based or is not available";
@@ -835,3 +909,4 @@ VAL_ 540 RADAR_HAS_LEAD 0 "NO LEAD" 1 "HAS LEAD" ;
 VAL_ 540 RADAR_LEAD_RELATIVE_DISTANCE 0 "NO LEAD" 1 "FARTHEST" 2 "4" 3 "3" 4 "2" 5 "NEAREST" ;
 VAL_ 1143 LEFT_BS_STATUS 0 "No object detected" 1 "Object detected in left blindspot" 2 "Object detected in left blindspot with blinker - warning"
 VAL_ 1143 RIGHT_BS_STATUS 0 "No object detected" 1 "Object detected in right blindspot" 2 "Object detected in right blindspot with blinker - warning"
+VAL_ 1714 REASON 0 "STEERING" 1 "NO_REQUEST" 2 "MODE_SWITCH_PENDING" 3 "PROTOCOL" 4 "JUMP" 5 "STALE" 6 "ANGLE_INVALID" 7 "AUTHORITY_ZERO" 8 "STOCK_INHIBIT" 9 "ANGLE_MISMATCH" 10 "CAL_INVALID" 11 "SPEED_INVALID" 12 "CALL_GAP" 13 "STATE_FAULT" ;
