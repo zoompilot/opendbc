@@ -214,6 +214,60 @@ def test_latched_release_pulses_immediately_and_runs_its_length():
   assert not sm.resume_unlatching, "pulse outran its length"
 
 
+def test_radars_hold_stands_ours_by():
+  sm = StandstillHold()
+  # a stop the radar planned: its STOPPING is on the wire, so ours adds no bits and no pulse
+  drive(sm, 1, stopping=True)
+  assert sm.stop_bits
+  for _ in range(300):
+    drive(sm, 1, stopping=True, standstill=True, radar_hold=True)
+    assert not sm.holding and not sm.stop_bits and not sm.resume_unlatching and not sm.car_has_hold
+
+
+def test_stop_stays_held_when_the_radar_lets_go():
+  sm = StandstillHold()
+  drive(sm, 300, stopping=True, standstill=True, radar_hold=True)
+  # the body has the stop and the radar relaxes: ours takes over already relaxed
+  drive(sm, 1, stopping=True, standstill=True, body_hold=True)
+  assert sm.holding and sm.car_has_hold and not sm.stop_bits
+  # the radar gives up a stop nobody latched: ours asks the body for it at once
+  sm = StandstillHold()
+  drive(sm, 300, stopping=True, standstill=True, radar_hold=True)
+  drive(sm, 1, stopping=True, standstill=True)
+  assert sm.holding and sm.stop_bits
+
+
+@pytest.mark.parametrize("plan_accel", [GENTLE, FIRM])
+def test_plan_already_moving_when_the_radar_lets_go_is_not_held_again(plan_accel):
+  sm = StandstillHold()
+  drive(sm, 300, stopping=True, standstill=True, radar_hold=True)
+  # the lead moves off: the plan asks to go while the radar still holds, then the radar releases.
+  # The debounce ran through the radar's hold, so no STOPPING follows the radar's own release
+  drive(sm, RELEASE_DEBOUNCE_FRAMES, standstill=True, radar_hold=True, plan_accel=plan_accel)
+  for _ in range(100):
+    drive(sm, 1, standstill=True, plan_accel=plan_accel)
+    assert not sm.holding and not sm.stop_bits and not sm.resume_unlatching
+
+
+def test_plan_starting_to_move_as_the_radar_lets_go_is_debounced():
+  sm = StandstillHold()
+  drive(sm, 300, stopping=True, standstill=True, radar_hold=True)
+  # no head start: the usual debounce, from the plan's first positive frame
+  drive(sm, RELEASE_DEBOUNCE_FRAMES - 1, standstill=True, plan_accel=GENTLE)
+  assert sm.holding and sm.stop_bits
+  drive(sm, 1, standstill=True, plan_accel=GENTLE)
+  assert not sm.holding and sm.just_released
+
+
+def test_arrival_blip_under_the_radars_hold_is_no_head_start():
+  sm = StandstillHold()
+  # the plan's arrival blip (under RELEASE_ACCEL, inside the settle window) while the radar holds
+  drive(sm, 1, stopping=True, radar_hold=True)
+  drive(sm, RELEASE_SETTLE_FRAMES - 1, standstill=True, radar_hold=True, plan_accel=RELEASE_ACCEL - 0.05)
+  drive(sm, 1, standstill=True, plan_accel=RELEASE_ACCEL - 0.05)
+  assert sm.holding and sm.stop_bits
+
+
 def test_long_disengage_resets():
   sm = StandstillHold()
   drive(sm, 1, stopping=True)

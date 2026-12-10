@@ -272,7 +272,7 @@ class SimCar:
     self.packer = CANPacker(DBC_NAME)
     self.state = dict(v=0., gear=P, brake=True, gas=0, driver_torque=0, armed=False, active=False, crz_speed=0., button=None,
                       laneinfo=IDLE_LANEINFO, lkas_block=False, lkas_track=False, lane_keep=True, hold=False, speed_sign=0,
-                      radar_accel=0., radar_hold=False)
+                      radar_accel=0., radar_hold=False, radar_resume=False)
     self.frame = 0
     self.eps_request = 0
     self.eps = EpsModel()
@@ -315,7 +315,7 @@ class SimCar:
       "CRZ_BTNS": {"CTR": self.btn_counter, **IDLE_BUTTONS, **BUTTONS[s["button"]]},
       "CRZ_CTRL": {"CRZ_AVAILABLE": s["armed"] or s["active"], "CRZ_ACTIVE": s["active"]},
       "CRZ_INFO": {"COUNTER": f // 2 % 16, "ACC_ACTIVE": s["active"], "ACCEL_CMD": -1.0 if hold else s["radar_accel"],
-                   "STOPPING": hold, "STOPPING_2": hold},
+                   "STOPPING": hold, "STOPPING_2": hold, "RESUME_UNLATCHING": s["active"] and s["radar_resume"]},
       "CAM_LKAS": {"CTR": f // 2 % 16, "BIT_1": 1},
       "CAM_EMPTY": {"STATUS": 0x7f}, "CAM_PEDESTRIAN": {},
       "CAM_SETTINGS": {"LKAS_INERVENTION_ON1": s["lane_keep"]},
@@ -626,6 +626,55 @@ def test_stack_reaches_every_state():
   assert any(d[:3] == b"\x00\x81\xfe" for d in sent(phase(tja, "tja_press_arms_mrcc"), 0x9d))
   assert any(d[4] & 0x20 for d in sent(phase(tja, "white_wheel"), 0x440))
   assert all(cs(phase(tja, "white_wheel"), "pandaLateral"))
+
+
+def test_radars_release_pulse_does_not_restart_the_hold():
+  """Route f0ffadc70bb6477d/00000003 t+965 and t+1061 (2025 CX-5, PW8G): a stop the radar planned,
+  the body latched and the radar relaxed. openpilot's RESUME_UNLATCHING released the body and the
+  radar answered with a pulse of its own. That pulse read as the radar's hold, StandstillHold
+  restarted at a standstill and sent STOPPING for a debounce; each time it dropped, the radar
+  pulsed again, its launch accel went through with the pulse, and the loop ran every 120 ms until
+  the car rolled. The body and radar here do what the log shows them doing."""
+  car = dict(hold=True, radar_resume_until=-1, radar_pulses=0, released_at=None, stopping=False)
+
+  def launch(i, sim):
+    f = sim.frame
+    # the radar's launch ramp starts four of its frames into its pulse and climbs 1.75 m/s3 to its peak
+    radar_accel = 0. if car["released_at"] is None else min(max(0.0175 * (f - car["released_at"] - 8), 0.), 1.97)
+    return {"hold": car["hold"], "radar_resume": f < car["radar_resume_until"], "radar_accel": radar_accel,
+            "accel": min(0.02 + 0.006 * i, 0.8)}
+
+  stop = dict(ENGAGED_LONG, lead_visible=True, lead_d_rel=5., long_state=LongCtrlState.stopping, accel=-1.0)
+  phases = _boot(150) + [
+    ("radar_stops", 150, dict(stop, radar_hold=True), None),
+    ("body_latched", 150, dict(stop, radar_hold=False, hold=True), None),
+    ("launch", 150, dict(ENGAGED_LONG, lead_visible=True, lead_d_rel=5.), launch),
+  ]
+  races = []
+  for rec in run_stack(stack_interface(CAR.MAZDA_CX5_2022, alpha_long=True), phases):
+    if rec["phase"] != "launch":
+      continue
+    for dat in map(bytes.fromhex, rec["race"]):
+      stopping, resume = bool(dat[5] & 0x04 or dat[6] & 0x10), bool(dat[6] & 0x40)
+      # the slot answers the radar frame of the control frame before
+      races.append((stopping, resume, crz_info_accel(dat), rec["frame"] - 1 < car["radar_resume_until"]))
+      if car["hold"] and resume:
+        # the body lets go on the pulse (HOLD_STATE 3 -> 5 -> 2) and the radar answers with 8 frames of its own
+        car.update(hold=False, released_at=rec["frame"], radar_resume_until=rec["frame"] + 18, radar_pulses=1)
+      elif car["stopping"] and not stopping and not car["hold"]:
+        # STOPPING dropped against a released body: HOLD_STATE blips to 5 and the radar pulses one frame
+        car.update(radar_resume_until=rec["frame"] + 4, radar_pulses=car["radar_pulses"] + 1)
+      car["stopping"] = stopping
+
+  released = next(i for i, r in enumerate(races) if r[1])
+  assert not any(stopping for stopping, *_ in races[released:]), "STOPPING sent into the launch"
+  assert car["radar_pulses"] == 1
+  # one pulse of ours, in stock's 9 frames, and a command that only climbs from the relaxed hold
+  assert sum(resume for _, resume, _, radar in races if not radar) <= 9
+  ours = [accel for _, _, accel, radar in races[released:] if not radar]
+  assert min(ours) > -0.01 and all(b >= a - 1e-6 for a, b in zip(ours, ours[1:], strict=False))
+  # the radar's accel rides only its one pulse, inside stock's range for one
+  assert max(accel for _, _, accel, radar in races[released:] if radar) <= 0.35
 
 
 if __name__ == "__main__":

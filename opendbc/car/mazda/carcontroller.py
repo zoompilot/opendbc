@@ -217,7 +217,10 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     request ages out in the panda within three radar frames and the radar's own command goes
     through. The shaper starts each takeover from the radar's command. At a stop the request also
     carries the standstill bits (StandstillHold): the radar asks the body to hold only at a stop it
-    planned itself, and it then owns the hold (CS.radar_hold).
+    planned itself, and it then owns the hold (CS.radar_hold). The radar's release pulse is not a
+    hold. It answers our own release with one, and treating that as the radar taking the stop back
+    restarted StandstillHold at a standstill, which held again and sent STOPPING into the launch
+    (route f0ffadc70bb6477d/00000003 t+965 and t+1061).
     """
     long_active = CC.longActive and CS.radar_acc_active
     on_radar = not long_active or CS.radar_hold
@@ -226,8 +229,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       self.accel_last = float(np.clip(CS.radar_accel, CarControllerParams.ACCEL_MIN, CarControllerParams.ACCEL_MAX)) \
                         if CS.radar_acc_active else 0.
     sm = self.standstill_hold
-    sm.update(not on_radar, CC.actuators.longControlState == LongCtrlState.stopping, CS.out.standstill,
-              CC.actuators.accel, CS.body_hold, gas_pressed=CS.out.gasPressed)
+    sm.update(long_active, CC.actuators.longControlState == LongCtrlState.stopping, CS.out.standstill,
+              CC.actuators.accel, CS.body_hold, gas_pressed=CS.out.gasPressed, radar_hold=CS.radar_hold)
     accel = self.accel_shaper.update(long_active, CC.actuators.accel, self.accel_last, sm, CS.out.standstill,
                                      CS.body_hold, CS.out.vEgoRaw, CS.friction_braking)
     if not on_radar:

@@ -91,7 +91,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.cruise_available = False
     self.cruise_enabled = False
     # The live radar's CRZ_INFO under the radar race: the command it would send, whether it is
-    # controlling, and whether it holds the car at a standstill (the panda then keeps its command).
+    # controlling, and whether it asks the body to hold the car at a standstill (the panda then
+    # keeps its command and bits). Its RESUME_UNLATCHING pulse is a release, not a hold: the radar
+    # answers openpilot's own release with one, and openpilot's release has to run on through it
+    # (route f0ffadc70bb6477d/00000003, 2026-12-09).
     self.radar_accel = 0.
     self.radar_acc_active = False
     self.radar_hold = False
@@ -122,7 +125,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     info = cp.vl["CRZ_INFO"]
     self.radar_accel = info["ACCEL_CMD"]
     self.radar_acc_active = info["ACC_ACTIVE"] == 1
-    self.radar_hold = any(info[s] == 1 for s in ("STOPPING", "STOPPING_2", "RESUME_UNLATCHING"))
+    self.radar_hold = any(info[s] == 1 for s in ("STOPPING", "STOPPING_2"))
 
     self.race_accels.append(self.race_frames_this_update)
 

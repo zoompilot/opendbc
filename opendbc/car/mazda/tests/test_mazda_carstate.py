@@ -229,8 +229,14 @@ class TestCruiseStandstill:
 
   def test_race_reports_the_radars_hold(self):
     assert not self.standstill(True)
-    for bit in ("STOPPING", "STOPPING_2", "RESUME_UNLATCHING"):
+    for bit in ("STOPPING", "STOPPING_2"):
       assert self.standstill(True, **{bit: 1}), bit
+
+  def test_radars_release_pulse_is_not_a_hold(self):
+    """The radar answers openpilot's release of a held stop with its own RESUME_UNLATCHING pulse.
+    Read as a hold, that restarted openpilot's standstill logic mid-launch, which asked the body
+    to hold again (route f0ffadc70bb6477d/00000003 t+965)."""
+    assert not self.standstill(True, RESUME_UNLATCHING=1)
 
 
 class TestRaceMonitor:

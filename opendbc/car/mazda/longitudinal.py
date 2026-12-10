@@ -44,6 +44,11 @@ class StandstillHold:
   hold at a stop it did not plan, and without STOPPING the body gives the stop up about 2.7 s in
   and the car drops out of cruise (route 98673c0899e64dff/00000189, 2026-12-09). So openpilot's
   request carries the stop bits and the panda puts them in the race frame (mazda_race_build).
+
+  At a stop the radar did plan, its STOPPING owns the hold (radar_hold) and this one stands by:
+  no bits, no pulse, only the plan's release debounce keeps running. The stop is then held or
+  released on the frame the radar lets go, instead of being held again for a fresh debounce
+  while the plan already asks to move.
   """
 
   def __init__(self):
@@ -61,7 +66,7 @@ class StandstillHold:
     self.standstill_frames = 0
 
   def update(self, long_engaged: bool, stopping: bool, standstill: bool,
-             plan_accel: float, body_hold: bool, gas_pressed: bool) -> None:
+             plan_accel: float, body_hold: bool, gas_pressed: bool, radar_hold: bool = False) -> None:
     self.just_released = False
     if not long_engaged:
       self._reset()
@@ -74,11 +79,18 @@ class StandstillHold:
     # pulse, where the full debounce outlasts the pulse so a second release cannot fire within it.
     # Driver throttle releases the hold immediately.
     settling = self.standstill_frames <= RELEASE_SETTLE_FRAMES
-    release_accel = RELEASE_ACCEL if was_holding and settling else 0.
+    # Arriving under the radar's hold settles like arriving under our own.
+    release_accel = RELEASE_ACCEL if (was_holding or radar_hold) and settling else 0.
     firm = plan_accel > RELEASE_FIRM_ACCEL and self.unlatch_frames == 0
     step = RELEASE_DEBOUNCE_FRAMES // RELEASE_FIRM_FRAMES if firm else 1
     self.release_frames = self.release_frames + step if plan_accel > release_accel else 0
     plan_wants_go = self.release_frames >= RELEASE_DEBOUNCE_FRAMES
+    if radar_hold:
+      # The radar's hold: its bits and command are on the wire, and ending it is the radar's.
+      standstill_frames, release_frames = self.standstill_frames, self.release_frames
+      self._reset()
+      self.standstill_frames, self.release_frames = standstill_frames, release_frames
+      return
     # Keep STOPPING off once the plan or driver requests acceleration.
     release = gas_pressed or plan_wants_go
     self.holding = not release and (stopping or standstill)
