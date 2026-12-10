@@ -29,6 +29,14 @@ RELEASE_FIRM_FRAMES = int(0.05 / DT_CTRL)
 # 00000100 t+613). Keying this off longControlState instead releases on three arrival blips.
 RELEASE_SETTLE_FRAMES = int(1.0 / DT_CTRL)
 RELEASE_ACCEL = 0.25  # m/s^2
+# Under this the stop is the body's to make, as stock MRCC makes it: its radar raises STOPPING at
+# 0.49-0.55 m/s. openpilot's own stopping state starts at 0.3 m/s, and below about that the PCM
+# cannot brake a crawl, so the car coasted at 0.3 m/s on -1.0 until the body took the hold
+# (route 7c735af5fce56485/00000224 t+922). Under it a braking plan holds, and a hold already
+# asserted stays until the plan or driver asks to move: openpilot leaving its stopping state
+# while still rolling dropped STOPPING, the body let go (HOLD_STATE 5) and the car crept on
+# (00000224 t+925.7, 0000025e t+1881.8).
+STOP_SPEED = 0.5  # m/s
 # The still-stopped breakaway ramp gives up after this.
 BREAKAWAY_FRAMES = int(3.0 / DT_CTRL)
 # Stock's release ramp holds for this long; every stock release pulse falls inside it.
@@ -44,6 +52,9 @@ class StandstillHold:
   hold at a stop it did not plan, and without STOPPING the body gives the stop up about 2.7 s in
   and the car drops out of cruise (route 98673c0899e64dff/00000189, 2026-12-09). So openpilot's
   request carries the stop bits and the panda puts them in the race frame (mazda_race_build).
+
+  Below STOP_SPEED the stop is committed: a braking plan holds, and a hold already asserted stays
+  through openpilot's state flapping until the plan or the driver asks to move.
 
   At a stop the radar did plan, its STOPPING owns the hold (radar_hold) and this one stands by:
   no bits, no pulse, only the plan's release debounce keeps running. The stop is then held or
@@ -66,7 +77,7 @@ class StandstillHold:
     self.standstill_frames = 0
 
   def update(self, long_engaged: bool, stopping: bool, standstill: bool,
-             plan_accel: float, body_hold: bool, gas_pressed: bool, radar_hold: bool = False) -> None:
+             plan_accel: float, body_hold: bool, gas_pressed: bool, v_ego: float, radar_hold: bool = False) -> None:
     self.just_released = False
     if not long_engaged:
       self._reset()
@@ -93,7 +104,8 @@ class StandstillHold:
       return
     # Keep STOPPING off once the plan or driver requests acceleration.
     release = gas_pressed or plan_wants_go
-    self.holding = not release and (stopping or standstill)
+    committed = v_ego < STOP_SPEED and (was_holding or plan_accel < 0.)
+    self.holding = not release and (stopping or standstill or committed)
 
     if self.unlatch_frames > 0:
       self.unlatch_frames -= 1

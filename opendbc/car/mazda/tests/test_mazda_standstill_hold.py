@@ -12,7 +12,7 @@ import pytest
 from opendbc.car import DT_CTRL
 from opendbc.car.mazda.longitudinal import (RELEASE_ACCEL, RELEASE_DEBOUNCE_FRAMES, RELEASE_FIRM_ACCEL, RELEASE_FIRM_FRAMES,
                                             RELEASE_SETTLE_FRAMES, RESUME_REPULSE_FRAMES, RESUME_UNLATCH_LATCHED_FRAMES,
-                                            StandstillHold)
+                                            STOP_SPEED, StandstillHold)
 
 # Positive plans under and over the firm threshold: the full debounce, and its shortcut.
 GENTLE = RELEASE_FIRM_ACCEL - 0.1
@@ -23,6 +23,8 @@ def drive(sm, frames, **kwargs):
   defaults = dict(long_engaged=True, stopping=False, standstill=False, plan_accel=-1.0,
                   body_hold=False, gas_pressed=False)
   defaults.update(kwargs)
+  # stopped, or rolling above the stop speed, unless a test says otherwise
+  defaults.setdefault('v_ego', 0. if defaults['standstill'] else 1.)
   for _ in range(frames):
     sm.update(**defaults)
   return sm
@@ -268,6 +270,50 @@ def test_arrival_blip_under_the_radars_hold_is_no_head_start():
   assert sm.holding and sm.stop_bits
 
 
+def test_a_braking_crawl_is_held():
+  sm = StandstillHold()
+  # route 7c735af5fce56485/00000224 t+919: the plan brakes at 0.31 m/s from pid, never stopping,
+  # and the PCM cannot slow a crawl. Under the stop speed the body makes the stop
+  drive(sm, 1, plan_accel=-0.11, v_ego=STOP_SPEED - 0.19)
+  assert sm.holding and sm.stop_bits
+  # above it the PCM can still brake, and the stop bits stay off
+  sm = StandstillHold()
+  drive(sm, 1, plan_accel=-1.0, v_ego=STOP_SPEED + 0.05)
+  assert not sm.holding and not sm.stop_bits
+  # a crawl the plan is not braking is not a stop
+  drive(sm, 1, plan_accel=0., v_ego=STOP_SPEED - 0.2)
+  assert not sm.holding
+
+
+def test_leaving_the_stopping_state_while_rolling_keeps_the_hold():
+  sm = StandstillHold()
+  # route 7c735af5fce56485/0000025e t+1881.75: openpilot drops from stopping to pid at 0.29 m/s
+  # with the plan still braking. STOPPING went with it, the body let go and the car crept
+  drive(sm, 1, stopping=True, plan_accel=-1.0, v_ego=0.29)
+  assert sm.holding
+  drive(sm, 50, plan_accel=-0.2, v_ego=0.29)
+  assert sm.holding and sm.stop_bits
+  # a small positive drift while rolling is the arrival blip, not a request to move
+  drive(sm, 50, plan_accel=RELEASE_ACCEL - 0.05, v_ego=0.29)
+  assert sm.holding and sm.stop_bits
+
+
+def test_a_rolling_hold_opens_for_a_launch():
+  sm = StandstillHold()
+  drive(sm, 1, stopping=True, plan_accel=-1.0, v_ego=0.3)
+  drive(sm, RELEASE_DEBOUNCE_FRAMES, plan_accel=RELEASE_ACCEL + 0.02, v_ego=0.3)
+  assert not sm.holding and not sm.stop_bits
+  # rolling, there is nothing latched to unlatch
+  assert not sm.resume_unlatching
+
+
+def test_a_committed_hold_ends_above_the_stop_speed():
+  sm = StandstillHold()
+  drive(sm, 1, stopping=True, plan_accel=-1.0, v_ego=0.3)
+  drive(sm, 1, plan_accel=-0.1, v_ego=STOP_SPEED + 0.01)
+  assert not sm.holding and not sm.stop_bits
+
+
 def test_long_disengage_resets():
   sm = StandstillHold()
   drive(sm, 1, stopping=True)
@@ -325,7 +371,7 @@ def test_plan_flap_below_the_debounce_never_releases():
   for i in range(600):
     accel = 0.3 if (i // 10) % 2 == 0 else -1.0  # 0.1 s swings, below the 0.2 s debounce
     sm.update(long_engaged=True, stopping=accel < 0, standstill=True, plan_accel=accel,
-              body_hold=False, gas_pressed=False)
+              body_hold=False, gas_pressed=False, v_ego=0.)
     assert not (sm.stop_bits and sm.resume_unlatching), "stop bits and pulse on one frame"
     assert not sm.resume_unlatching, "a sub-debounce flap fired a release pulse"
   assert sm.holding
@@ -346,7 +392,7 @@ def test_slow_flap_never_mixes_stop_bits_with_the_pulse(body_hold):
   for i in range(1200):
     accel = 0.3 if (i // swing) % 2 == 0 else -1.0
     sm.update(long_engaged=True, stopping=accel < 0, standstill=True, plan_accel=accel,
-              body_hold=body_hold, gas_pressed=False)
+              body_hold=body_hold, gas_pressed=False, v_ego=0.)
     assert not (sm.stop_bits and sm.resume_unlatching), "stop bits and pulse on one frame"
     pulses += int(sm.resume_unlatching and not prev_unlatch)
     prev_unlatch = sm.resume_unlatching
@@ -385,7 +431,8 @@ def test_missed_pulse_is_retried_exactly_once():
   def run(frames):
     prev = sm.resume_unlatching
     for _ in range(frames):
-      sm.update(long_engaged=True, stopping=False, standstill=True, plan_accel=0.5, body_hold=True, gas_pressed=False)
+      sm.update(long_engaged=True, stopping=False, standstill=True, plan_accel=0.5, body_hold=True, gas_pressed=False,
+                v_ego=0.)
       pulses[0] += sm.resume_unlatching and not prev
       prev = sm.resume_unlatching
   run(RESUME_REPULSE_FRAMES - 2)
