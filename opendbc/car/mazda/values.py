@@ -329,6 +329,9 @@ STEER_TO_ZERO_PLATFORMS = frozenset({CAR.MAZDA_CX5_2022, CAR.MAZDA_CX8_2023})
 # Engine (PCM) parts known to be Denso, which check every CRZ_INFO as it arrives: the race needs no
 # bus hold on them (MazdaSafetyFlags.PCM_HOLD). Only PW8G is confirmed (its plaintext image); every
 # other part gets the hold, which costs a Denso only bus time.
+# PCMs the race has been driven on, each with 99.8 % or more of the PCM's echoes ours and no freeze:
+# PW8G-188K2- without the hold, PX2G-188K2-H and PX2D-188K2-H with it (PX2D: 78 min, route
+# 1542a9aa677a0bcb/000001b6). PX2G-188K2-F froze without the hold and is undriven with it.
 DENSO_PCM_PREFIXES = (b'PW8G-',)
 
 G46L_RADAR_FW = {
