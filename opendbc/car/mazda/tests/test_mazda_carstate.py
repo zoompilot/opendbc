@@ -766,3 +766,16 @@ class TestDistanceButtons:
     ret = self._press(CI, 0, 1, 2)
     assert CI.CS.distance_more_button == 1
     assert not any(be.type == structs.CarState.ButtonEvent.Type.gapAdjustCruise and be.pressed for be in ret.buttonEvents)
+
+  @pytest.mark.parametrize("setting, bars", [(0, 0), (1, 4), (2, 3), (3, 2), (4, 1), (5, 0)])
+  def test_the_radars_distance_setting_is_read_as_dash_bars(self, setting, bars):
+    CI = car_interface(alpha_long=True)
+    for i in range(2):
+      feed(CI, i, packer().make_can_msg("CRZ_CTRL", 0, {"DISTANCE_SETTING": setting}))
+    assert CI.CS.gap_bars == bars
+
+  def test_no_bars_on_stock_longitudinal(self):
+    CI = car_interface(alpha_long=False)
+    for i in range(2):
+      feed(CI, i, packer().make_can_msg("CRZ_CTRL", 0, {"DISTANCE_SETTING": 2}))
+    assert CI.CS.gap_bars == 0

@@ -77,6 +77,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # The wheel's second distance button (farther). Upstream has one gapAdjustCruise type that
     # cycles the personality one way; card publishes this level so the fork can step the other.
     self.distance_more_button = 0
+    # The live radar's own distance setting under the radar race, in dash bars (1 closest to 4), 0
+    # while it shows none. The radar hears the wheel's distance buttons itself, so the dash is the
+    # one setting and openpilot's personality follows it (card publishes this).
+    self.gap_bars = 0
     self.accel_button = 0
     self.decel_button = 0
     self.cancel_button = 0
@@ -250,6 +254,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # CRZ_AVAILABLE represents adaptive-cruise availability, not the main switch.
     self.cruise_available = cp.vl["CRZ_CTRL"]["CRZ_AVAILABLE"] == 1
     self.cruise_enabled = cp.vl["CRZ_CTRL"]["CRZ_ACTIVE"] == 1
+    if self.CP.openpilotLongitudinalControl:
+      # DISTANCE_SETTING counts down from the dash's four bars
+      distance_setting = int(cp.vl["CRZ_CTRL"]["DISTANCE_SETTING"])
+      self.gap_bars = 5 - distance_setting if 1 <= distance_setting <= 4 else 0
     ret.cruiseState.available = self.cruise_available
     ret.cruiseState.enabled = self.cruise_enabled
     # Under the radar race the radar holds the car at a stop and openpilot's RES press releases it,
