@@ -9,6 +9,7 @@ race share. The stock hex values below come from real radar traffic.
 """
 import pytest
 
+from opendbc.can.dbc import DBC, SignalType
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.values import Buttons
 from opendbc.car.mazda.tests.conftest import CAM_LANEINFO, car_params, hands_code, parse_frame
@@ -108,3 +109,11 @@ def test_accel_request_encoding_and_checksum(packer):
     assert dat[7] == crz_info_reference_checksum(dat)
     assert dat[6] & 0x0f == raw % 16
     assert dat[4] & 0x02, "ACC_ACTIVE"
+
+
+def test_only_crz_info_has_a_checked_counter():
+  # the parser checks the increments of any mazda_2017 signal named COUNTER: a new one makes its message go
+  # invalid on the car unless it counts by one. Counters that do not (the angle EPS's restart counters) are CTR.
+  dbc = DBC("mazda_2017")
+  counters = {(m.name, s.name) for m in dbc.msgs.values() for s in m.sigs.values() if s.type == SignalType.COUNTER}
+  assert counters == {("CRZ_INFO", "COUNTER")}

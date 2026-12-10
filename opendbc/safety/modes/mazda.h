@@ -23,7 +23,6 @@
 #define MAZDA_ANGLE_FB      0x6B2U  // the angle EPS's feedback
 #define MAZDA_ANGLE_STATUS  0x6B3U  // the angle EPS's layout, build and loop status, paged
 
-
 // CAN bus numbers
 #define MAZDA_MAIN 0
 #define MAZDA_CAM  2
@@ -42,8 +41,7 @@
 // Parked calibration of the race (race_probe.py): the race runs only while the radar's ACC is off
 // and the car is stopped, where the PCM ignores the accel, and the panda takes probe overrides.
 #define MAZDA_PARAM_RACE_PROBE 32U
-// The angle EPS (MazdaSafetyFlags.ANGLE): 0x243 carries M1 angle frames only. It was 8 before the
-// radar race took 8; firmware and car side always ship together, so nothing reads the old value.
+// The angle EPS (MazdaSafetyFlags.ANGLE): 0x243 carries M1 angle frames only.
 #define MAZDA_PARAM_ANGLE 64U
 
 // The M1 angle frame on 0x243 (zoompilot-research eps_angle/spec22/protocol_m1.md, opendbc car/mazda/angle.py)
@@ -288,13 +286,13 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
     uint32_t speed = GET_BYTES_BE(msg, 2, 2);
     safety.vehicle_moving = speed > 10U;  // moving when speed > 0.1 kph
     UPDATE_VEHICLE_SPEED((float)speed * 0.01f * KPH_TO_MS);
-  }
-
-  if (safety_setup.mazda_angle) {
-    if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {
+    if (safety_setup.mazda_angle) {
       safety.mazda_angle_speed_ts = safety_ts;
       safety.mazda_angle_speed_seen = true;
     }
+  }
+
+  if (safety_setup.mazda_angle) {
     // a second speed source (the ABS's wheel speeds, as Tesla's ESP_B): the angle limits are read at ENGINE_DATA's
     // speed, which a lower value would loosen; more than 2 m/s apart ends controls. Mean of the four, 0.01 kph - 100.
     if (msg_matches(msg, MAZDA_WHEEL_SPEEDS, MAZDA_MAIN)) {

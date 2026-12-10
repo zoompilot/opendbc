@@ -27,7 +27,7 @@ import sys
 
 from opendbc.can import CANPacker
 from opendbc.car.mazda import mazdacan
-from opendbc.car.mazda.values import CAR, MazdaFlags
+from opendbc.car.mazda.values import CAR, MazdaFlags, MazdaSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
 
@@ -35,7 +35,8 @@ FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mazda_angle_
 
 # the torque configurations a stock EPS runs: upstream's, every gen1 EPS, and alpha long (the radar race,
 # without and with the PCM hold)
-TORQUE_PARAMS = (0, 2, 10, 26)
+TORQUE_PARAMS = (0, MazdaSafetyFlags.EPS_HW, MazdaSafetyFlags.EPS_HW | MazdaSafetyFlags.RADAR_RACE,
+                 MazdaSafetyFlags.EPS_HW | MazdaSafetyFlags.RADAR_RACE | MazdaSafetyFlags.PCM_HOLD)
 # the range walk: 10 counts a frame
 WALK_STEP = 10
 

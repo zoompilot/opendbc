@@ -262,7 +262,7 @@ class MazdaSafetyFlags(IntFlag):
   # Parked race calibration (race_probe.py): races only with the radar's ACC off and the car stopped.
   RACE_PROBE = 32
   # The angle EPS (MazdaFlags.ANGLE_EPS): 0x243 carries M1 angle frames only, checked against the
-  # CX-5 2022 vehicle model and gated on the EPS's fresh 0x6B2. It was 8 until the radar race took 8.
+  # CX-5 2022 vehicle model and gated on the EPS's fresh 0x6B2.
   ANGLE = 64
 
 

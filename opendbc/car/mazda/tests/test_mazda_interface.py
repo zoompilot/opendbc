@@ -14,12 +14,12 @@ import pytest
 from opendbc.car import Bus, structs
 from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.mazda.fingerprints import FW_VERSIONS
-from opendbc.sunnypilot.car.mazda.angle_mode import ANGLE_MODE_PARAM, car_fw_for_params
-from opendbc.car.mazda.tests.conftest import CAM_LKAS, CAM_LANEINFO, car_fw, car_interface, car_params, eps_fw, radar_fw
 from opendbc.car.mazda import angle as m1
+from opendbc.car.mazda.fingerprints import FW_VERSIONS
+from opendbc.car.mazda.tests.conftest import CAM_LKAS, CAM_LANEINFO, car_fw, car_interface, car_params, eps_fw, radar_fw
 from opendbc.car.mazda.values import ANGLE_EPS_FW, CAR, DBC, FW_QUERY_CONFIG, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
   STEER_TO_ZERO_PLATFORMS, MazdaFlags, MazdaSafetyFlags
+from opendbc.sunnypilot.car.mazda.angle_mode import ANGLE_MODE_PARAM, car_fw_for_params
 
 Ecu = structs.CarParams.Ecu
 
@@ -133,8 +133,6 @@ class TestMazdaEps:
   @pytest.mark.parametrize("candidate", [CAR.MAZDA_CX5_2022, CAR.MAZDA_CX5])
   def test_the_angle_eps_steers_by_angle_with_the_race(self, candidate):
     # angle mode on: angle steering and the race together, the race's hold and the angle bit side by side
-    assert ANGLE_EPS_FW == {ANGLE_FW} and ANGLE_EPS_FW < STEER_TO_ZERO_EPS_FW
-    assert FW_QUERY_CONFIG.fw_version_regex is not None and re.fullmatch(FW_QUERY_CONFIG.fw_version_regex, ANGLE_FW)
     for alpha_long in (False, True):
       CP = car_params(candidate, car_fw=eps_fw(ANGLE_FW), alpha_long=alpha_long)
       assert CP.steerControlType == structs.CarParams.SteerControlType.angle
@@ -145,6 +143,8 @@ class TestMazdaEps:
       assert CP.openpilotLongitudinalControl == alpha_long
 
   def test_the_angle_eps_in_torque_mode_is_the_stock_unit_it_was_built_from(self):
+    assert ANGLE_EPS_FW == {ANGLE_FW} and ANGLE_EPS_FW < STEER_TO_ZERO_EPS_FW
+    assert FW_QUERY_CONFIG.fw_version_regex is not None and re.fullmatch(FW_QUERY_CONFIG.fw_version_regex, ANGLE_FW)
     for alpha_long in (False, True):
       fw = car_fw_for_params(eps_fw(ANGLE_FW), {ANGLE_MODE_PARAM: "0"})
       angle = car_params(CAR.MAZDA_CX5_2022, car_fw=fw, alpha_long=alpha_long)

@@ -240,8 +240,9 @@ MUTANTS = [
    "if (msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {\n    int desired_torque"),
   ("torque_cfg_runs_angle_rules", M, "if (safety_setup.mazda_angle && msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {\n    // only M1",
    "if (msg_matches(msg, MAZDA_LKAS, MAZDA_MAIN)) {\n    // only M1"),
-  ("angle_inputs_in_torque_cfg", M, "  if (safety_setup.mazda_angle) {\n    if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {",
-   "  if (true) {\n    if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {"),
+  # (the torque configs' rx checks hold neither 0x082 nor 0x215, so the angle block's own guard is unobservable there)
+  ("angle_inputs_in_torque_cfg", M, "    if (safety_setup.mazda_angle) {\n      safety.mazda_angle_speed_ts",
+   "    if (true) {\n      safety.mazda_angle_speed_ts"),
   # the torque path's own ceiling, which the torque-unchanged sweep must see (2a47e33b28: 1650 -> 1320)
   ("torque_ceiling_1650", M, ".max_torque = MAZDA_EPS_PLATEAU,", ".max_torque = 1650,"),
   ("param_bit", M, "#define MAZDA_PARAM_ANGLE 64U", "#define MAZDA_PARAM_ANGLE 4U"),

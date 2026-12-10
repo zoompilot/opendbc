@@ -1236,12 +1236,11 @@ class TestMazdaAngleLongSafety(unittest.TestCase):
   def test_race_builds_with_angle(self):
     packer = CANPackerSafety("mazda_2017")
     self.safety.set_controls_allowed(True)
-    radar = packer.make_can_msg_safety("CRZ_INFO", 0, {"ACCEL_CMD": -0.5, "ACC_ACTIVE": 1, "COUNTER": 3, "ACC_SET_ALLOWED": 1})
-    op = packer.make_can_msg_safety("CRZ_INFO", 0, {"ACCEL_CMD": 0.75, "ACC_ACTIVE": 1})
+    op = tm.race_accel_msg(packer, 0.75)
     self.assertTrue(self.safety.safety_tx_hook(op))
-    out = libsafety_py.ffi.new('CANPacket_t *')
-    self.assertTrue(self.safety.safety_race_build(radar, op, 0, out))
-    self.assertEqual(4, out[0].data[6] & 0xF)
+    built, dat = tm.race_build(self.safety, tm.race_radar_msg(packer, ctr=3), op)
+    self.assertTrue(built)
+    self.assertEqual(4, dat[6] & 0xF)
 
   def test_angle_rules_apply(self):
     def rx(addr, dat):

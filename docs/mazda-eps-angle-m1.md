@@ -17,7 +17,7 @@ controller's state machine, the telemetry interlock, openpilot's own reference c
 |---|---|
 | `opendbc/dbc/mazda_2017.dbc` | `CAM_LKAS` (0x243): `ANG_MARKER`, `ANG_MODE`, `ANG_RSVD`, `ANG_TARGET`, overlaid on the existing bits. New `EPS_ANGLE_FB` (0x6B2, bit 41 `ARMED`) and `EPS_ANGLE_STATUS` (0x6B3, layout 4, multiplexed on `PAGE`, bit 11 `AUTH_CLIP`, page 3 `SHAPER_CLAMP` (48), page 5 `SPD_BAD`, `SPD_SUBST`, `SPD_TARGET`, `SPD_USED`). Every existing signal decodes as before. |
 | `opendbc/car/mazda/angle.py` (new) | M1 constants, the 0x243 and telemetry checksums, layout 4 decoders (every 0x6B3 page), `AngleFeedback` (the telemetry interlock, the EPS's speed, AUTH_CLIP), `RefCheck` (THETA against 0x082), `AngleSender` (STANDBY / DRIVE, the limits, the 250 deg/s cap, the EPS's clamp, the re-sync under override) and `Cause` (why DRIVE is not available). |
-| `opendbc/car/mazda/values.py` | `MazdaFlags.ANGLE_EPS = 128`, `MazdaSafetyFlags.ANGLE = 64` (8 until the radar race took it), `ANGLE_EPS_FW`, FW regex admits `+`, the angle image added to `STEER_TO_ZERO_EPS_FW`, the alert timing in `CarControllerParams`. |
+| `opendbc/car/mazda/values.py` | `MazdaFlags.ANGLE_EPS = 128`, `MazdaSafetyFlags.ANGLE = 64`, `ANGLE_EPS_FW`, FW regex admits `+`, the angle image added to `STEER_TO_ZERO_EPS_FW`, the alert timing in `CarControllerParams`. |
 | `opendbc/car/mazda/fingerprints.py` | `KSD5+3210X+C+00` on the CX-5 2022 EPS list. |
 | `opendbc/car/mazda/interface.py` | Detection and CarParams wiring; raw 0x6B2 / 0x6B3 go to `AngleFeedback`, not the CANParser, and so does 0x082 (also parsed as before), in arrival order. |
 | `opendbc/car/mazda/mazdacan.py` | `create_angle_control(packer, frame, mode, target)`. |

@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import os
+import re
 import unittest
 
 from opendbc.car.mazda.mazdacan import crz_info_accel, crz_info_checksum
@@ -10,6 +12,18 @@ import opendbc.safety.tests.common as common
 from opendbc.safety.tests.common import CANPackerSafety, make_msg
 
 RACE = MazdaSafetyFlags.RADAR_RACE | MazdaSafetyFlags.EPS_HW
+# safety params no longer read, which a new flag must not take: an older car side may still send them
+RETIRED_PARAMS = (1, 4)
+
+
+class TestMazdaSafetyParams(unittest.TestCase):
+  def test_flags_match_the_safety_model(self):
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "modes", "mazda.h")) as f:
+      defines = {m[1]: int(m[2]) for m in re.finditer(r"#define MAZDA_PARAM_(\w+) (\d+)U", f.read()) if not m[1].startswith("SP_")}
+    self.assertEqual({f.name: f.value for f in MazdaSafetyFlags}, defines)
+    values = list(defines.values()) + list(RETIRED_PARAMS)
+    self.assertTrue(all(v & (v - 1) == 0 for v in values), "one bit each")
+    self.assertEqual(len(values), len(set(values)), "no two flags or a retired bit share a value")
 
 
 class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTest):
@@ -276,6 +290,25 @@ class TestMazdaEpsSafety(TestMazdaSafety):
         self._set_prev_torque(800)
         self.assertFalse(self._tx(self._torque_cmd_msg(801)))
 
+def race_accel_msg(packer, accel: float, active: bool = True, stopping: bool = False, resume: bool = False):
+  """openpilot's CRZ_INFO: only the accel request the race splices in."""
+  values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active, "STOPPING": stopping, "STOPPING_2": stopping, "RESUME_UNLATCHING": resume}
+  return packer.make_can_msg_safety("CRZ_INFO", 0, values)
+
+
+def race_radar_msg(packer, accel=-0.5, active=True, ctr=0, stopping=False, stopping_2=False, resume=False):
+  """The radar's own CRZ_INFO; the packer computes its checksum (mazdacan.mazda_checksum)."""
+  values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active, "COUNTER": ctr, "STOPPING": stopping, "STOPPING_2": stopping_2,
+            "RESUME_UNLATCHING": resume, "ACC_SET_ALLOWED": 1}
+  return packer.make_can_msg_safety("CRZ_INFO", 0, values)
+
+
+def race_build(safety, stock, op, age_us=0):
+  out = libsafety_py.ffi.new('CANPacket_t *')
+  built = safety.safety_race_build(stock, op, age_us, out)
+  return built, bytes(out[0].data[0:8])
+
+
 class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafetyTest):
   """Radar-race longitudinal: the radar stays alive and owns engagement through CRZ_CTRL; the
   panda splices openpilot's accel into the radar's next CRZ_INFO (mazda_race_build)."""
@@ -284,19 +317,13 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
   SAFETY_PARAM = RACE
 
   def _accel_msg(self, accel: float, active: bool = True, stopping: bool = False, resume: bool = False):
-    values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active, "STOPPING": stopping, "STOPPING_2": stopping, "RESUME_UNLATCHING": resume}
-    return self.packer.make_can_msg_safety("CRZ_INFO", 0, values)
+    return race_accel_msg(self.packer, accel, active, stopping, resume)
 
-  def _radar(self, accel=-0.5, active=True, ctr=0, stopping=False, stopping_2=False, resume=False):
-    values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active, "COUNTER": ctr, "STOPPING": stopping, "STOPPING_2": stopping_2,
-              "RESUME_UNLATCHING": resume, "ACC_SET_ALLOWED": 1}
-    # the packer computes the radar's checksum (mazdacan.mazda_checksum)
-    return self.packer.make_can_msg_safety("CRZ_INFO", 0, values)
+  def _radar(self, **kwargs):
+    return race_radar_msg(self.packer, **kwargs)
 
   def _build(self, stock, op, age_us=0):
-    out = libsafety_py.ffi.new('CANPacket_t *')
-    built = self.safety.safety_race_build(stock, op, age_us, out)
-    return built, bytes(out[0].data[0:8])
+    return race_build(self.safety, stock, op, age_us)
 
   @staticmethod
   def _accel_raw(dat):
