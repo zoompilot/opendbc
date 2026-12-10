@@ -230,7 +230,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                         if CS.radar_acc_active else 0.
     sm = self.standstill_hold
     sm.update(long_active, CC.actuators.longControlState == LongCtrlState.stopping, CS.out.standstill,
-              CC.actuators.accel, CS.body_hold, gas_pressed=CS.out.gasPressed, radar_hold=CS.radar_hold)
+              CC.actuators.accel, CS.body_hold, gas_pressed=CS.out.gasPressed, v_ego=CS.out.vEgo,
+              radar_hold=CS.radar_hold)
     accel = self.accel_shaper.update(long_active, CC.actuators.accel, self.accel_last, sm, CS.out.standstill,
                                      CS.body_hold, CS.out.vEgoRaw, CS.friction_braking)
     if not on_radar:
