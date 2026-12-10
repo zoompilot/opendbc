@@ -294,7 +294,16 @@ TORQUE_TUNES = {
 STEER_TO_ZERO_EPS_FW = {
   b'K0A1-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # CX-8 2023 (Japan)
   b'KBST-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
+  b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # the angle EPS (ANGLE_EPS_FW)
   b'KSD5-3210X-C-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
+}
+
+# KSD5-3210X-C with the in-EPS angle loop added: a modified image reports '+' for every F188 separator.
+# Sent stock frames it behaves as the image it was built from, and this branch only sends those, so it
+# is set up as that unit: torque steering, the stock tune and panda limits. Any other '+' image is
+# dashcam only.
+ANGLE_EPS_FW = {
+  b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }
 
 # Platforms that ship the steer-to-zero EPS from the factory: what an unread EPS falls back to.
@@ -365,7 +374,8 @@ def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str
   return {str(c) for c in candidates}
 
 FW_QUERY_CONFIG = FwQueryConfig(
-  fw_version_regex=br"[A-Z0-9-]{11,16}\x00{8,13}",
+  # '+' separators mark a modified EPS image (ANGLE_EPS_FW)
+  fw_version_regex=br"[A-Z0-9+-]{11,16}\x00{8,13}",
   requests=[
     # TODO: check data to ensure ABS does not skip ISO-TP frames on bus 0
     Request(

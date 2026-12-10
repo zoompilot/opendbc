@@ -7,6 +7,8 @@ See the LICENSE.md file in the root directory for more details.
 CarInterface.get_params: what follows the EPS, what stays keyed on the model, the G46L
 radar, and the interface's CAM_LANEINFO latch.
 """
+import re
+
 import pytest
 
 from opendbc.car import Bus, structs
@@ -14,8 +16,8 @@ from opendbc.car.can_definitions import CanData
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda.fingerprints import FW_VERSIONS
 from opendbc.car.mazda.tests.conftest import CAM_LKAS, CAM_LANEINFO, car_fw, car_interface, car_params, eps_fw, radar_fw
-from opendbc.car.mazda.values import CAR, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, STEER_TO_ZERO_PLATFORMS, \
-  MazdaFlags, MazdaSafetyFlags
+from opendbc.car.mazda.values import ANGLE_EPS_FW, CAR, DBC, FW_QUERY_CONFIG, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
+  STEER_TO_ZERO_PLATFORMS, MazdaFlags, MazdaSafetyFlags
 
 Ecu = structs.CarParams.Ecu
 
@@ -25,6 +27,9 @@ STOCK_CX5_EPS_FW = b'K319-3210X-A-00' + b'\x00' * 9
 # The 2022 EPS hardware on firmware that keeps the 45 kph floor (THACO CX-5 2023), and a revision listed nowhere
 LEGACY_FW_EPS = b'K319-3210X-B-00' + b'\x00' * 9
 UNLISTED_EPS_FW = b'KSD5-3210X-D-00' + b'\x00' * 9
+# KSD5-3210X-C with the in-EPS angle loop, and a modified image the port does not know
+ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
+UNKNOWN_MODIFIED_EPS_FW = b'KSD5+3210X+D+00' + b'\x00' * 9
 
 MIN_STEER_SPEED_STOCK_EPS = LKAS_LIMITS.DISABLE_SPEED * CV.KPH_TO_MS
 
@@ -42,6 +47,9 @@ EPS_PROJECTIONS = {
   "cx5_no_fw": (CAR.MAZDA_CX5, None, False, False),
   "cx5_swapped_eps": (CAR.MAZDA_CX5, SWAPPED_EPS_FW, True, True),
   "cx5_legacy_fw": (CAR.MAZDA_CX5, LEGACY_FW_EPS, False, False),
+  # the angle EPS is the stock KSD5-C to stock frames: the same setup, in its own body and swapped
+  "cx5_2022_angle_eps": (CAR.MAZDA_CX5_2022, ANGLE_FW, True, True),
+  "cx5_angle_eps": (CAR.MAZDA_CX5, ANGLE_FW, True, True),
   "cx9_2021": (CAR.MAZDA_CX9_2021, None, False, False),
   "cx9_2021_stock_eps": (CAR.MAZDA_CX9_2021, b'TC3M-3210X-A-00' + b'\x00' * 9, False, False),
   "cx9": (CAR.MAZDA_CX9, None, False, False),
@@ -116,6 +124,18 @@ class TestMazdaEps:
     from opendbc.car.mazda.interface import CarInterface
     CP = CarInterface.get_params(candidate, gen_empty_fingerprint(), [], alpha_long=False, is_release=False, docs=True)
     assert not CP.dashcamOnly
+
+  def test_the_angle_eps_is_set_up_as_the_stock_unit_it_was_built_from(self):
+    assert ANGLE_EPS_FW == {ANGLE_FW} and ANGLE_EPS_FW < STEER_TO_ZERO_EPS_FW
+    assert FW_QUERY_CONFIG.fw_version_regex is not None and re.fullmatch(FW_QUERY_CONFIG.fw_version_regex, ANGLE_FW)
+    for alpha_long in (False, True):
+      angle = car_params(CAR.MAZDA_CX5_2022, car_fw=eps_fw(ANGLE_FW), alpha_long=alpha_long)
+      stock = car_params(CAR.MAZDA_CX5_2022, car_fw=eps_fw(SWAPPED_EPS_FW), alpha_long=alpha_long)
+      assert angle.steerControlType == structs.CarParams.SteerControlType.torque
+      assert angle.to_dict() == stock.to_dict()
+
+  def test_an_unknown_modified_eps_is_dashcam_only(self):
+    assert car_params(CAR.MAZDA_CX5_2022, car_fw=eps_fw(UNKNOWN_MODIFIED_EPS_FW)).dashcamOnly
 
   def test_legacy_firmware_is_listed_for_the_2022_body_only(self):
     assert LEGACY_FW_EPS in FW_VERSIONS[CAR.MAZDA_CX5_2022][(Ecu.eps, 0x730, None)]
