@@ -92,9 +92,9 @@ class CarControllerParams:
   # command, else stale. The race is lost on RACE_RADAR_TAKEN echo frames (50 Hz) of the radar's
   # command in RACE_RADAR_TAKEN_WINDOW_T, two of the PCM's samples, or on stale echoes for RACE_FREEZE_T (the
   # PX2G-188K2-F freeze, route 21d103861daeed11/163; PXFG-188K2-C reads stale for up to 0.2 s).
-  # 17 race drives on five PCMs took the radar's command only under gas, at cruise-off and as the
-  # race starts, so neither is counted until RACE_SETTLE_T after the gas or the race's start: the
-  # PCM's override is in play under gas, and the echo trails the race by up to 110 ms.
+  # 17 race drives on five PCMs took the radar's command only under gas (when the panda still
+  # stopped racing for a press), at cruise-off and as the race starts, so nothing is counted until
+  # RACE_SETTLE_T after the race's start: the echo trails it by up to 110 ms.
   RACE_ECHO_TOL = 0.1             # m/s2
   RACE_ECHO_WINDOW_T = 0.15       # s
   RACE_RADAR_TAKEN = 5            # echo frames
