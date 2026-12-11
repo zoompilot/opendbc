@@ -340,7 +340,7 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
   }
 
   if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {
-    const uint32_t gas = ((uint32_t)msg->data[4] << 4) | ((uint32_t)msg->data[5] >> 4);
+    const uint32_t gas = GET_BYTES_BE(msg, 4, 2) >> 4;
     safety.gas_pressed = safety.gas_pressed ? (gas >= MAZDA_GAS_PRESSED_HOLD) : (gas > MAZDA_GAS_PRESSED_ON);
   }
 
@@ -532,12 +532,12 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   // happens only while controls are allowed (mazda_race_allowed).
   if (msg_matches(msg, MAZDA_CRZ_INFO, MAZDA_MAIN)) {
     const int accel = mazda_crz_info_accel(msg);
-    const bool in_range = !safety_max_limit_check(accel, MAZDA_LONG_LIMITS.max_accel, MAZDA_LONG_LIMITS.min_accel);
     // parked calibration: any request in range, since only frames the radar marks inactive race
     // (mazda_race_build), and the PCM executes none of those
-    const bool probe = safety_setup.mazda_race_probe && !safety.vehicle_moving && in_range;
-    const bool active = mazda_race_allowed() && in_range;
-    if (!probe && !active && (accel != MAZDA_LONG_LIMITS.inactive_accel)) {
+    const bool probe = safety_setup.mazda_race_probe && !safety.vehicle_moving;
+    const bool allowed = (mazda_race_allowed() || probe) &&
+                         !safety_max_limit_check(accel, MAZDA_LONG_LIMITS.max_accel, MAZDA_LONG_LIMITS.min_accel);
+    if (!allowed && (accel != MAZDA_LONG_LIMITS.inactive_accel)) {
       tx = false;
     }
   }

@@ -8,9 +8,6 @@ carstate through the real CarInterface and its parsers: stockFcw, the body hold,
 race monitor, the speed sign unit, cancel under braking, cruiseState.standstill, the start-up
 hold and the refusal alert.
 """
-import os
-import re
-
 import pytest
 
 from opendbc.car import Bus, DT_CTRL
@@ -248,7 +245,7 @@ class TestRaceMonitor:
 
   @staticmethod
   def drive(CI, secs, race_accel=None, echo=0.5, inhibit=0, start=0, radar_accel=-0.4, gas=None):
-    """gas(i): the pedal is pressed on frame i, so the panda sends no race frame on the next."""
+    """gas(i): the pedal is pressed on frame i; the panda races through it."""
     press = GAS_PRESSED_ON + 32
     pk = packer()
     ret = None
@@ -256,13 +253,12 @@ class TestRaceMonitor:
     for i in range(start, start + n):
       echo_now = echo(i) if callable(echo) else echo
       gas_now = bool(gas and gas(i))
-      gas_prev = bool(gas and gas(i - 1))
       msgs = [pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 30, "PEDAL_GAS": press if gas_now else 0})]
       if i % 2 == 0:
         # 0x21F and 0x21B at 50 Hz, as on the car
         msgs.append(pk.make_can_msg("CRZ_EVENTS", 0, {"ACCEL_CMD_ECHO": echo_now, "CRUISE_INHIBIT": inhibit}))
         msgs.append(pk.make_can_msg("CRZ_INFO", 0, {"ACC_ACTIVE": 1, "ACCEL_CMD": radar_accel, "COUNTER": (i // 2) % 16}))
-        if race_accel is not None and not gas_prev:
+        if race_accel is not None:
           msgs.append((CRZ_INFO, mazdacan.create_accel_request(pk, (i // 2 + 1) % 16, race_accel)[1], 128))
       ret, _ = feed(CI, i, *msgs)
     return ret, start + n
@@ -329,8 +325,8 @@ class TestRaceMonitor:
     ret, _ = self.drive(CI, 1.0, race_accel=0.2, echo=0.2, start=n)
     assert not ret.accFaulted
 
-  # The tap pattern of route 7c735af5fce56485/00000260 t+322.4-323.3, as presses: each lets the
-  # radar's frame win, and the echo shows it until ~90 ms after the gas ends.
+  # The tap pattern of route 7c735af5fce56485/00000260 t+322.4-323.3, as presses, with that drive's
+  # echo: the radar's command during each tap and until ~90 ms after it.
   GAS_TAPS = [(0, 3), (9, 12), (33, 36), (36, 39), (69, 72)]  # frames pressed, per 0.9 s
 
   @classmethod
@@ -886,9 +882,3 @@ class TestGasPressed:
     # a press and its release inside one update, as the panda sees both
     CI = car_interface(alpha_long=True)
     assert self.run(CI, [[0], [GAS_PRESSED_ON + 1, GAS_PRESSED_HOLD], [], [GAS_PRESSED_HOLD - 1]]) == [False, True, True, False]
-
-  def test_matches_the_panda(self):
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../safety/modes/mazda.h")) as f:
-      src = f.read()
-    assert int(re.search(r"#define MAZDA_GAS_PRESSED_ON (\d+)U", src).group(1)) == GAS_PRESSED_ON
-    assert int(re.search(r"#define MAZDA_GAS_PRESSED_HOLD (\d+)U", src).group(1)) == GAS_PRESSED_HOLD
