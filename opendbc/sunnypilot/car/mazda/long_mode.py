@@ -6,11 +6,11 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 from opendbc.car import Bus, structs
-from opendbc.car.mazda.values import DBC, MazdaFlags, MazdaSafetyFlags, race_safety_param
+from opendbc.car.mazda.values import DBC, MazdaFlags, MazdaSafetyFlags, race_pcm, race_safety_param
 
 # The driver's choice of how alpha long takes the car, read at car start: the radar teardown (RADAR_MODE_TEARDOWN,
 # the interface's default), which silences the radar over UDS and stands in for it, or the radar race
-# (RADAR_MODE_RACE), still being proven, and offered only on the PCM classes it has been driven on (MazdaFlags.RACE_PCM).
+# (RADAR_MODE_RACE), still being proven, and offered only on the PCM classes it has been driven on (values.race_pcm).
 RADAR_MODE_PARAM = "MazdaRadarMode"
 RADAR_MODE_TEARDOWN = 0
 RADAR_MODE_RACE = 1
@@ -24,8 +24,14 @@ def race_chosen(params_dict: dict[str, str]) -> bool:
     return False
 
 
+def engine_fw(CP: structs.CarParams) -> list[bytes]:
+  return [fw.fwVersion for fw in CP.carFw if fw.ecu == 'engine']
+
+
 def race_offered(CP: structs.CarParams) -> bool:
-  return CP.brand == "mazda" and CP.alphaLongitudinalAvailable and bool(CP.flags & MazdaFlags.RACE_PCM)
+  """From the engine part in carFw, not a flag, so the settings show it from a CarParams any build cached: right
+  after an install, before the car starts."""
+  return CP.brand == "mazda" and CP.alphaLongitudinalAvailable and race_pcm(engine_fw(CP))
 
 
 def apply_long_mode(CP: structs.CarParams, params_dict: dict[str, str]) -> None:
@@ -37,7 +43,6 @@ def apply_long_mode(CP: structs.CarParams, params_dict: dict[str, str]) -> None:
     return
   CP.flags &= ~MazdaFlags.RADAR_TEARDOWN.value
   safety = CP.safetyConfigs[0]
-  engine_fw = [fw.fwVersion for fw in CP.carFw if fw.ecu == 'engine']
-  safety.safetyParam = (safety.safetyParam & ~MazdaSafetyFlags.LONG.value) | race_safety_param(engine_fw)
+  safety.safetyParam = (safety.safetyParam & ~MazdaSafetyFlags.LONG.value) | race_safety_param(engine_fw(CP))
   # the live radar's tracks, as the interface's radar verdict has them
   CP.radarUnavailable = Bus.radar not in DBC[CP.carFingerprint] or bool(CP.flags & MazdaFlags.G46L_RADAR)

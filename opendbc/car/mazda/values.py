@@ -262,8 +262,8 @@ class MazdaFlags(IntFlag):
   # Alpha long by radar teardown, the default: the radar is put in its programming session over UDS and
   # openpilot stands in for it (radar_session.py). Cleared where the driver picks the race (long_mode.py).
   RADAR_TEARDOWN = 256
-  # The engine is a PCM class the radar race has been driven on (RACE_PCM_PREFIXES): only these may race.
-  RACE_PCM = 512
+  # 512 was RACE_PCM until 2026-12: race_offered reads the engine part from carFw instead, since a cached
+  # CarParams from before the flag hid the radar method until the next car start. Do not reuse it.
 
 
 class MazdaSafetyFlags(IntFlag):

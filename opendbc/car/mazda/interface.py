@@ -10,7 +10,7 @@ from opendbc.car.mazda.radar_interface import RadarInterface
 from opendbc.car.mazda.angle import ANGLE_MODEL_BODIES, ANGLE_MODEL_PLATFORM, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
 from opendbc.car.mazda.angle import MIN_STEER_SPEED as ANGLE_MIN_STEER_SPEED, STEER_ACTUATOR_DELAY as ANGLE_STEER_ACTUATOR_DELAY, \
   STEER_LIMIT_TIMER as ANGLE_STEER_LIMIT_TIMER
-from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, race_pcm, \
+from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
   STEER_TO_ZERO_PLATFORMS, TORQUE_TUNES, CAR, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -84,15 +84,12 @@ class CarInterface(CarInterfaceBase):
 
     # Alpha long by radar teardown: the radar is silenced over UDS (radar_session.py) and openpilot
     # stands in for it, so there are no radar tracks. Offered wherever the platform has an MRCC radar.
-    # On a PCM the race has been driven on (RACE_PCM) the driver may pick the race instead
+    # On a PCM the race has been driven on (values.race_pcm) the driver may pick the race instead
     # (opendbc/sunnypilot/car/mazda/long_mode.py). The EPS gate stays: a stock older EPS cuts lateral
     # below 45 kph, so stop-and-go would run unsteered. The angle EPS is a steer-to-zero unit in either
     # steering mode, so both modes run under angle steering too.
     ret.alphaLongitudinalAvailable = steer_to_zero and (Bus.radar in DBC[candidate] or g46l_radar)
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
-    engine_fw = [fw.fwVersion for fw in car_fw if fw.ecu == 'engine']
-    if race_pcm(engine_fw):
-      ret.flags |= MazdaFlags.RACE_PCM.value
     if ret.openpilotLongitudinalControl:
       ret.flags |= MazdaFlags.RADAR_TEARDOWN.value
       ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.LONG.value

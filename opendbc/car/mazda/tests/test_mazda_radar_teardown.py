@@ -12,7 +12,7 @@ controller puts on both sides of the harness.
 import pytest
 
 from opendbc.can import CANParser
-from opendbc.car import Bus, DT_CTRL
+from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.tests.conftest import (CRZ_CTRL, CRZ_INFO, DBC_NAME, RADAR_STATIC, car_interface, car_params, frames, packer, pcm_fw,
@@ -438,6 +438,13 @@ class TestLongModeToggle:
   ])
   def test_race_offered_only_on_the_two_pcm_classes(self, fw, offered):
     assert race_pcm(fw) == offered
+
+  def test_race_offered_from_the_engine_part_alone(self):
+    # a CarParams cached by any earlier build: the settings show the radar method before the car starts
+    CP = structs.CarParams(brand="mazda", alphaLongitudinalAvailable=True, carFw=[pcm_fw()])
+    assert race_offered(CP)
+    CP.carFw = [pcm_fw(b'PYFB-188K2-A\x00\x00')]
+    assert not race_offered(CP)
 
   def test_any_other_pcm_runs_the_teardown_whatever_the_param(self):
     CP = car_params(alpha_long=True, car_fw=[pcm_fw(b'PYFB-188K2-A\x00\x00')])
