@@ -7,7 +7,7 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, Cause, HandsOn
 from opendbc.car.mazda.angle_legacy import LegacyAngleFeedback
 from opendbc.car.mazda.radar_session import RadarSessionManager
-from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags
+from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags, radar_teardown
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.mazda.mads import MadsCarState
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -132,7 +132,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # in for it, so cruise state comes from PEDALS and engagement waits on a guard that the radar is
     # really gone. The controller's radar session, shared by CarInterface: read where the last
     # control frame left it.
-    self.radar_teardown = bool(CP.flags & MazdaFlags.RADAR_TEARDOWN) and CP.openpilotLongitudinalControl
+    self.radar_teardown = radar_teardown(CP)
     self.radar_session = RadarSessionManager()
     self.cruise_enabled_blocked = True
     self.stock_radar_silent_frames = 0
@@ -631,7 +631,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # A body without the standstill hold never sends it a hold state, so it never gates canValid.
       ("EPB", float("nan")),
     ]
-    if CP.openpilotLongitudinalControl and CP.flags & MazdaFlags.RADAR_TEARDOWN:
+    if radar_teardown(CP):
       # Do not require liveness for frames intentionally absent after radar teardown.
       pt_messages.append(("CRZ_INFO", float("nan")))
       pt_messages.append(("RADAR_UDS_RESPONSE", float("nan")))

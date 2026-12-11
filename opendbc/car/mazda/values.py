@@ -260,9 +260,8 @@ class MazdaFlags(IntFlag):
   # The KSD5 EPS with the in-EPS angle loop (wire protocol M1, angle.py): openpilot steers by angle.
   ANGLE_EPS = 128
 
-  # Alpha long by radar teardown instead of the radar race: the radar is put in its programming
-  # session over UDS and openpilot stands in for it (radar_session.py). The driver's choice
-  # (opendbc/sunnypilot/car/mazda/long_mode.py).
+  # Alpha long by radar teardown, the default: the radar is put in its programming session over UDS and
+  # openpilot stands in for it (radar_session.py). Cleared where the driver picks the race (long_mode.py).
   RADAR_TEARDOWN = 256
   # The engine is a PCM class the radar race has been driven on (RACE_PCM_PREFIXES): only these may race.
   RACE_PCM = 512
@@ -408,6 +407,18 @@ RACE_PCM_PREFIXES = (b'PW8G-', b'PX2')
 def race_pcm(engine_fw: list[bytes]) -> bool:
   """Every engine part reads as PW8G-* or PX2*-*."""
   return bool(engine_fw) and all(fw.startswith(RACE_PCM_PREFIXES) and fw[4:5] == b'-' for fw in engine_fw)
+
+
+def race_safety_param(engine_fw: list[bytes]) -> int:
+  """The race's safety bits: hold the bus over the PCM's reads unless it is a Denso part, which checks every
+  frame. An unknown or unread PCM gets the hold, which costs a Denso only bus time."""
+  hold = not engine_fw or not all(fw.startswith(DENSO_PCM_PREFIXES) for fw in engine_fw)
+  return MazdaSafetyFlags.RADAR_RACE.value | (MazdaSafetyFlags.PCM_HOLD.value if hold else 0)
+
+
+def radar_teardown(CP) -> bool:
+  """Alpha long by radar teardown: set only together with openpilot longitudinal."""
+  return bool(CP.flags & MazdaFlags.RADAR_TEARDOWN)
 
 G46L_RADAR_FW = {
   b'G46L-67XA1-C',

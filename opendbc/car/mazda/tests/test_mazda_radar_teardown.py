@@ -15,10 +15,10 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, DT_CTRL
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carstate import CarState
-from opendbc.car.mazda.tests.conftest import (Ecu, CRZ_CTRL, CRZ_INFO, DBC_NAME, RADAR_STATIC, car_fw, car_interface, car_params, frames, packer,
+from opendbc.car.mazda.tests.conftest import (CRZ_CTRL, CRZ_INFO, DBC_NAME, RADAR_STATIC, car_interface, car_params, frames, packer, pcm_fw,
                                               parse_frame, step, step_teardown)
 from opendbc.car.mazda.values import CarControllerParams, MazdaFlags, MazdaSafetyFlags, race_pcm
-from opendbc.sunnypilot.car.mazda.long_mode import RADAR_MODE_PARAM, RADAR_MODE_RACE, apply_long_mode, race_offered, radar_teardown_on
+from opendbc.sunnypilot.car.mazda.long_mode import RADAR_MODE_PARAM, RADAR_MODE_RACE, apply_long_mode, race_chosen, race_offered
 from opendbc.sunnypilot.car.stock_ecu import StockEcuState
 
 MAIN_OFF_DEBOUNCE_SAMPLES = CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES
@@ -404,14 +404,20 @@ class TestMainOffDebounce:
 class TestLongModeToggle:
   """The driver's choice, read at car start: the teardown is the default and stock longitudinal never changes."""
 
-  @pytest.mark.parametrize("value, on", [(None, True), (0, True), (1, False), ("1", False), ("0", True), (2, True), ("x", True)])
-  def test_param_values(self, value, on):
-    assert radar_teardown_on({} if value is None else {RADAR_MODE_PARAM: value}) == on
+  @pytest.mark.parametrize("value, race", [(None, False), (0, False), (1, True), ("1", True), ("0", False), (2, False), ("x", False)])
+  def test_param_values(self, value, race):
+    assert race_chosen({} if value is None else {RADAR_MODE_PARAM: value}) == race
 
   def test_teardown_by_default(self):
-    CP = car_params(alpha_long=True)
+    # the interface builds the teardown; only a chosen race changes it
+    CP = car_params(alpha_long=True, teardown=True)
     apply_long_mode(CP, {})
     assert CP.flags & MazdaFlags.RADAR_TEARDOWN
+
+  @pytest.mark.parametrize("pcm, hold", [(b'PW8G-188K2-A\x00\x00', False), (b'PX2G-188K2-H\x00\x00', True)])
+  def test_race_holds_the_bus_unless_denso(self, pcm, hold):
+    CP = car_params(alpha_long=True, car_fw=[pcm_fw(pcm)])
+    assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.PCM_HOLD) == hold
 
   def test_race_when_chosen(self):
     CP = car_params(alpha_long=True)
@@ -434,7 +440,7 @@ class TestLongModeToggle:
     assert race_pcm(fw) == offered
 
   def test_any_other_pcm_runs_the_teardown_whatever_the_param(self):
-    CP = car_params(alpha_long=True, car_fw=[car_fw(Ecu.engine, 0x7e0, b'PYFB-188K2-A\x00\x00')])
+    CP = car_params(alpha_long=True, car_fw=[pcm_fw(b'PYFB-188K2-A\x00\x00')])
     assert not race_offered(CP)
     apply_long_mode(CP, {RADAR_MODE_PARAM: RADAR_MODE_RACE})
     assert CP.flags & MazdaFlags.RADAR_TEARDOWN

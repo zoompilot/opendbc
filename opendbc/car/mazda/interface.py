@@ -10,7 +10,7 @@ from opendbc.car.mazda.radar_interface import RadarInterface
 from opendbc.car.mazda.angle import ANGLE_MODEL_BODIES, ANGLE_MODEL_PLATFORM, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
 from opendbc.car.mazda.angle import MIN_STEER_SPEED as ANGLE_MIN_STEER_SPEED, STEER_ACTUATOR_DELAY as ANGLE_STEER_ACTUATOR_DELAY, \
   STEER_LIMIT_TIMER as ANGLE_STEER_LIMIT_TIMER
-from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, DENSO_PCM_PREFIXES, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, race_pcm, \
+from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, race_pcm, \
   STEER_TO_ZERO_PLATFORMS, TORQUE_TUNES, CAR, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -82,22 +82,21 @@ class CarInterface(CarInterfaceBase):
                       "eps_fw": sorted(fw.decode(errors="replace") for fw in eps_fw)})
         ret.dashcamOnly = True
 
-    # Alpha long races the live radar's CRZ_INFO (mazda.h, mazda_race_build): the radar keeps
-    # engagement, the dash, the standstill hold and the camera's AEB inputs, and openpilot keeps its
-    # tracks. Offered wherever the platform has an MRCC radar. The EPS gate stays: a stock older EPS
-    # cuts lateral below 45 kph, so stop-and-go would run unsteered. The angle EPS is a steer-to-zero
-    # unit in either steering mode, so the race runs under angle steering too.
+    # Alpha long by radar teardown: the radar is silenced over UDS (radar_session.py) and openpilot
+    # stands in for it, so there are no radar tracks. Offered wherever the platform has an MRCC radar.
+    # On a PCM the race has been driven on (RACE_PCM) the driver may pick the race instead
+    # (opendbc/sunnypilot/car/mazda/long_mode.py). The EPS gate stays: a stock older EPS cuts lateral
+    # below 45 kph, so stop-and-go would run unsteered. The angle EPS is a steer-to-zero unit in either
+    # steering mode, so both modes run under angle steering too.
     ret.alphaLongitudinalAvailable = steer_to_zero and (Bus.radar in DBC[candidate] or g46l_radar)
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
     engine_fw = [fw.fwVersion for fw in car_fw if fw.ecu == 'engine']
     if race_pcm(engine_fw):
       ret.flags |= MazdaFlags.RACE_PCM.value
     if ret.openpilotLongitudinalControl:
-      ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.RADAR_RACE.value
-      # Hold the bus over the PCM's reads unless it is a Denso part, which checks every frame: an
-      # unknown or unread PCM gets the hold, which costs a Denso only bus time.
-      if not engine_fw or not all(fw.startswith(DENSO_PCM_PREFIXES) for fw in engine_fw):
-        ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.PCM_HOLD.value
+      ret.flags |= MazdaFlags.RADAR_TEARDOWN.value
+      ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.LONG.value
+      ret.radarUnavailable = True
       # Stock MRCC owns engagement and the setpoint; openpilot owns the accel number.
       ret.pcmCruise = True
       ret.stopAccel = -1.0  # stock MRCC standstill command, raw -1024

@@ -11,7 +11,7 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.mazda import angle_legacy, eps_model, mazdacan
 from opendbc.car.mazda.longitudinal import AccelShaper, LeadIcon, StandstillHold
 from opendbc.car.mazda.radar_session import RadarSessionManager, RadarSessionState
-from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags
+from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags, radar_teardown
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
 from opendbc.sunnypilot.car.mazda.icbm import IntelligentCruiseButtonManagementInterface
@@ -81,11 +81,11 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.cancel_counter = 0
     self.long_counter = 0
     self.accel_shaper = AccelShaper()
-    self.standstill_hold = StandstillHold(commit_stop=not (CP.flags & MazdaFlags.RADAR_TEARDOWN))
+    self.standstill_hold = StandstillHold(commit_stop=not radar_teardown(CP))
     self.accel_last = 0.
     self.dash_steer_warning = DashSteerWarning()
     # Radar teardown (MazdaFlags.RADAR_TEARDOWN): the radar's UDS session and the frames that stand in for it.
-    self.radar_teardown = bool(CP.flags & MazdaFlags.RADAR_TEARDOWN) and CP.openpilotLongitudinalControl
+    self.radar_teardown = radar_teardown(CP)
     self.g46l = bool(CP.flags & MazdaFlags.G46L_RADAR)
     self.radar_counter = 0
     self.radar_session = RadarSessionManager()
