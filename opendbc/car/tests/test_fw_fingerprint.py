@@ -93,7 +93,11 @@ class TestFwFingerprint(unittest.TestCase):
       # Assert no match if there are not enough unique ECUs
       unique_ecus = {(f.address, f.subAddress) for f in fw}
       if len(unique_ecus) < 2:
-        assert len(matches) == 0, car_model
+        # zoompilot: Mazda falls back to the engine alone, every engine version being unique to one platform
+        if brand == 'mazda' and ecu_name == Ecu.engine:
+          assert matches == {car_model}, car_model
+        else:
+          assert len(matches) == 0, car_model
       # There won't always be a match due to shared FW, but if there is it should be correct
       elif len(matches):
         self.assertFingerprints(matches, car_model)
