@@ -43,6 +43,27 @@ BREAKAWAY_FRAMES = int(3.0 / DT_CTRL)
 RELEASE_SHAPE_FRAMES = int(0.2 / DT_CTRL)
 # Frames the brake release may hold the command above the plan.
 BRAKE_RELEASE_FRAMES = int(CarControllerParams.ACCEL_BRAKE_RELEASE_T / DT_CTRL)
+# Radar teardown's dash lead icon: leadVisible toggles 2.3 times a minute while moving, half its runs
+# under 0.6 s, mostly on a marginal lead past 100 m. Showing it after 0.5 s and dropping it after
+# 1.0 s leaves under one change a minute (routes 25e-2c1, 4a3fe2b0e8aec968/0000006e).
+LEAD_SHOW_FRAMES = int(0.5 / DT_CTRL)
+LEAD_HIDE_FRAMES = int(1.0 / DT_CTRL)
+
+
+class LeadIcon:
+  """The dash lead icon under the radar teardown: leadVisible once it has held long enough to stop it flickering."""
+
+  def __init__(self):
+    self.shown = False
+    self.frames = 0
+
+  def update(self, lead_visible: bool) -> bool:
+    self.frames = self.frames + 1 if lead_visible != self.shown else 0
+    if self.frames >= (LEAD_SHOW_FRAMES if lead_visible else LEAD_HIDE_FRAMES):
+      self.shown = lead_visible
+      self.frames = 0
+    return self.shown
+
 
 class StandstillHold:
   """Hold the car until the plan or driver requests movement.
@@ -130,6 +151,11 @@ class StandstillHold:
 
     # Body ownership is valid only while the controller still requests a hold.
     self.car_has_hold = self.holding and standstill and body_hold
+
+  @property
+  def acc_active_2(self) -> bool:
+    # Radar teardown's CRZ_CTRL: stock clears ACC_ACTIVE_2 when the command relaxes.
+    return not self.car_has_hold
 
   @property
   def stop_bits(self) -> bool:

@@ -1,11 +1,12 @@
 from collections import deque
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, DT_CTRL, create_button_events, structs
+from opendbc.car import Bus, DT_CTRL, create_button_events, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, Cause, HandsOn
 from opendbc.car.mazda.angle_legacy import LegacyAngleFeedback
+from opendbc.car.mazda.radar_session import RadarSessionManager
 from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.mazda.mads import MadsCarState
@@ -29,6 +30,14 @@ RACE_RADAR_TAKEN_WINDOW_FRAMES = round(CarControllerParams.RACE_RADAR_TAKEN_WIND
 RACE_FREEZE_FRAMES = round(CarControllerParams.RACE_FREEZE_T / DT_CTRL)
 RACE_SETTLE_FRAMES = round(CarControllerParams.RACE_SETTLE_T / DT_CTRL)
 RACE_LIVE_FRAMES = 3
+# Radar teardown (MazdaFlags.RADAR_TEARDOWN).
+FSC_SETTLE_FRAMES = int(CarControllerParams.FSC_SETTLE_T / DT_CTRL)
+STOCK_RADAR_ALIVE_FRAMES = int(CarControllerParams.STOCK_RADAR_ALIVE_T / DT_CTRL)
+STOCK_RADAR_GUARD_FRAMES = round(CarControllerParams.STOCK_RADAR_GUARD_T / DT_CTRL)
+STOCK_RADAR_ACK_GUARD_FRAMES = round(CarControllerParams.STOCK_RADAR_ACK_GUARD_T / DT_CTRL)
+# Bus witnesses: vehicle messages whose silence means the bus is gone, not the radar, over the
+# CANParser's own ten-period validity window. {message: (signal, fresh frames)}
+MAIN_CAN_WITNESSES = {"PEDALS": ("ACC_ACTIVE", round(0.2 / DT_CTRL)), "ENGINE_DATA": ("SPEED", round(0.1 / DT_CTRL))}
 
 # EPB.HOLD_STATE once the body ECU has taken the standstill hold
 HOLD_STATE_HOLDING = 3
@@ -118,6 +127,28 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.race_echo_stale = False
     self.race_stale_frames = 0
     self.race_settled_frames = 0
+
+    # Radar teardown (MazdaFlags.RADAR_TEARDOWN): the radar is silenced over UDS and openpilot stands
+    # in for it, so cruise state comes from PEDALS and engagement waits on a guard that the radar is
+    # really gone. The controller's radar session, shared by CarInterface: read where the last
+    # control frame left it.
+    self.radar_teardown = bool(CP.flags & MazdaFlags.RADAR_TEARDOWN) and CP.openpilotLongitudinalControl
+    self.radar_session = RadarSessionManager()
+    self.cruise_enabled_blocked = True
+    self.stock_radar_silent_frames = 0
+    self.stock_radar_seen = False
+    self.main_can_silent_frames = {name: fresh for name, (_, fresh) in MAIN_CAN_WITNESSES.items()}
+    self.radar_bus_healthy = False
+    self.radar_owned = False  # the silence guard passed on an owned radar: the engagement gate
+    self.radar_was_silenced = False
+    self.main_off_samples = 0
+    self.radar_session_refused = False
+    # The radar acknowledged this episode's programming request: it is in its bootloader.
+    self.radar_programming_acked = False
+    self.fsc_settled_frames = 0
+    # The camera's high-beam request (0x440 BIT2), relayed to CRZ_CTRL by the stock radar and, under
+    # the teardown, by the controller.
+    self.hbc_request = False
     # The camera's last CAM_LANEINFO payload and its staleness, latched by the interface.
     self.cam_laneinfo_raw: bytes | None = None
     self.cam_laneinfo_stale_frames = CAM_LANEINFO_FRESH_FRAMES
@@ -155,6 +186,94 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
   @property
   def cam_laneinfo_live(self) -> bool:
     return self.cam_laneinfo_raw is not None and self.cam_laneinfo_stale_frames < CAM_LANEINFO_FRESH_FRAMES
+
+  @property
+  def fsc_settled(self) -> bool:
+    return self.fsc_settled_frames >= FSC_SETTLE_FRAMES
+
+  @property
+  def stock_radar_alive(self) -> bool:
+    return self.stock_radar_seen and self.stock_radar_silent_frames < STOCK_RADAR_ALIVE_FRAMES
+
+  @property
+  def stock_radar_gone(self) -> bool:
+    # This silence duration establishes radar ownership rather than a dropped frame. A radar
+    # that acknowledged our programming request has left its application, so a shorter one does.
+    guard = STOCK_RADAR_ACK_GUARD_FRAMES if self.radar_programming_acked else STOCK_RADAR_GUARD_FRAMES
+    return self.radar_bus_healthy and self.stock_radar_silent_frames >= guard
+
+  def update_teardown(self, ret, cp, cp_cam, cam_laneinfo_fresh: bool) -> None:
+    """Cruise state under the radar teardown, from PEDALS: the radar's CRZ_CTRL is gone (ours is not
+    read back). Main follows arming and falls after MAIN_OFF_DEBOUNCE_SAMPLES both-low samples, brake
+    or no brake, counted per sample so the panda's acc_main_on falls on the same one."""
+    pedals = cp.vl_all["PEDALS"]
+    for off, active in zip(pedals["ACC_OFF"], pedals["ACC_ACTIVE"], strict=True):
+      if off or active:
+        self.cruise_available = True
+        self.main_off_samples = 0
+      else:
+        self.main_off_samples = min(self.main_off_samples + 1, CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES)
+        if self.main_off_samples >= CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES:
+          self.cruise_available = False
+    self.cruise_enabled = cp.vl["PEDALS"]["ACC_ACTIVE"] == 1
+
+    # Block engagement until stock radar ownership is clear. Radar traffic after a completed
+    # teardown is a fault and triggers the alpha-long recovery path.
+    self.radar_bus_healthy = True
+    for name, (signal, fresh) in MAIN_CAN_WITNESSES.items():
+      silent = 0 if len(cp.vl_all[name][signal]) > 0 else min(self.main_can_silent_frames[name] + 1, fresh)
+      self.main_can_silent_frames[name] = silent
+      self.radar_bus_healthy &= silent < fresh
+    if len(cp.vl_all["CRZ_INFO"]["COUNTER"]) > 0:
+      self.stock_radar_seen = True
+      self.stock_radar_silent_frames = 0
+      # stock traffic after an acknowledgement voids it; the full guard applies again
+      self.radar_programming_acked = False
+    elif self.radar_bus_healthy:
+      self.stock_radar_silent_frames += 1
+    else:
+      # A missing vehicle bus is not proof of a silenced radar. Restart the observation
+      # guard on recovery instead of adopting an outage accumulated while disconnected.
+      self.stock_radar_silent_frames = STOCK_RADAR_ALIVE_FRAMES
+
+    # Validate single-frame session refusals; firmware-query ISO-TP fragments and unrelated
+    # service replies must not change session state.
+    resp = cp.vl_all["RADAR_UDS_RESPONSE"]
+    self.radar_session_refused = False
+    for pci, sid, sub, nrc in zip(resp["PCI"], resp["SID"], resp["SUB"], resp["NRC"], strict=True):
+      if pci == 3 and sid == 0x7F and sub == uds.SERVICE_TYPE.DIAGNOSTIC_SESSION_CONTROL and nrc != 0x78:
+        self.radar_session_refused = True
+      elif pci == 6 and sid == uds.SERVICE_TYPE.DIAGNOSTIC_SESSION_CONTROL + 0x40 and sub == uds.SESSION_TYPE.PROGRAMMING:
+        self.radar_programming_acked = True
+    # an acknowledgement counts only for the request this episode sent
+    self.radar_programming_acked &= self.radar_session.programming_sent
+    # Ownership is established by the silence guard and then held on the controller's claim:
+    # the radar stays in its diagnostic session through a bus blip, so recovery does not
+    # re-run the guard. Stock traffic ends the claim on the alive window either way.
+    session = self.radar_session
+    silenced = session.control_active and not self.stock_radar_alive and (self.stock_radar_gone or self.radar_was_silenced)
+    ret.accFaulted = session.handback_failed or (self.radar_was_silenced and self.stock_radar_alive and not session.handback_active)
+    self.radar_was_silenced |= silenced
+    self.radar_owned = silenced
+
+    # available follows PEDALS arming from the first frame; the radar guard gates enabled only,
+    # and a live stock engagement passes through idle once before it is adopted.
+    if not silenced:
+      self.cruise_enabled_blocked = True
+    elif not self.cruise_enabled:
+      self.cruise_enabled_blocked = False
+
+    ret.cruiseState.available = self.cruise_available
+    ret.cruiseState.enabled = self.cruise_enabled and not self.cruise_enabled_blocked
+    # PEDALS.STANDSTILL means wheels stopped, not ACC hold. Reporting it under openpilot
+    # longitudinal would keep LongControl from leaving its stopping state.
+    ret.cruiseState.standstill = False
+
+    # The FSC teardown gate requires fresh, settled CAM_LANEINFO without ERR_BIT. BIT2 is
+    # excluded: it is the auto high-beam arming bit and stays set for as long as HBC is armed.
+    laneinfo = cp_cam.vl["CAM_LANEINFO"]
+    settled = cam_laneinfo_fresh and not (laneinfo["NO_ERR_BIT"] or laneinfo["ERR_BIT"])
+    self.fsc_settled_frames = self.fsc_settled_frames + 1 if settled else 0
 
   def update_race(self, cp, gas_pressed: bool) -> bool:
     """The live radar's CRZ_INFO, and whether the PCM still takes the race frames (values.RACE_*):
@@ -327,22 +446,25 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.stockFcw = (self.cam_empty_seen and cam_empty["STATUS"] != 0x7F) or \
                    ped["PED_WARNING"] == 1 or ped["BRAKE_WARNING"] == 1
 
-    # CRZ_AVAILABLE represents adaptive-cruise availability, not the main switch.
-    self.cruise_available = cp.vl["CRZ_CTRL"]["CRZ_AVAILABLE"] == 1
-    self.cruise_enabled = cp.vl["CRZ_CTRL"]["CRZ_ACTIVE"] == 1
-    if self.CP.openpilotLongitudinalControl:
-      # DISTANCE_SETTING counts down from the dash's four bars
-      distance_setting = int(cp.vl["CRZ_CTRL"]["DISTANCE_SETTING"])
-      self.gap_bars = 5 - distance_setting if 1 <= distance_setting <= 4 else 0
-    ret.cruiseState.available = self.cruise_available
-    ret.cruiseState.enabled = self.cruise_enabled
-    # Under the radar race the radar holds the car at a stop and openpilot's RES press releases it,
-    # so the hold is the cruise standstill. PEDALS.STANDSTILL means wheels stopped, not ACC hold.
-    if self.CP.openpilotLongitudinalControl:
-      ret.accFaulted = self.update_race(cp, ret.gasPressed)
-      ret.cruiseState.standstill = self.radar_hold and ret.standstill
+    if self.radar_teardown:
+      self.update_teardown(ret, cp, cp_cam, cam_laneinfo_fresh)
     else:
-      ret.cruiseState.standstill = cp.vl["PEDALS"]["STANDSTILL"] == 1
+      # CRZ_AVAILABLE represents adaptive-cruise availability, not the main switch.
+      self.cruise_available = cp.vl["CRZ_CTRL"]["CRZ_AVAILABLE"] == 1
+      self.cruise_enabled = cp.vl["CRZ_CTRL"]["CRZ_ACTIVE"] == 1
+      if self.CP.openpilotLongitudinalControl:
+        # DISTANCE_SETTING counts down from the dash's four bars
+        distance_setting = int(cp.vl["CRZ_CTRL"]["DISTANCE_SETTING"])
+        self.gap_bars = 5 - distance_setting if 1 <= distance_setting <= 4 else 0
+      ret.cruiseState.available = self.cruise_available
+      ret.cruiseState.enabled = self.cruise_enabled
+      # Under the radar race the radar holds the car at a stop and openpilot's RES press releases it,
+      # so the hold is the cruise standstill. PEDALS.STANDSTILL means wheels stopped, not ACC hold.
+      if self.CP.openpilotLongitudinalControl:
+        ret.accFaulted = self.update_race(cp, ret.gasPressed)
+        ret.cruiseState.standstill = self.radar_hold and ret.standstill
+      else:
+        ret.cruiseState.standstill = cp.vl["PEDALS"]["STANDSTILL"] == 1
     # CRZ_SPEED is the held speed; an Oceania cluster displays it over-read, so the dash number the
     # buttons step and ICBM reads is published separately (MazdaFlagsSP.OCEANIA_CLUSTER).
     ret.cruiseState.speed = cp.vl["CRZ_EVENTS"]["CRZ_SPEED"] * CV.KPH_TO_MS
@@ -456,6 +578,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # camera signals
     self.cam_lkas = cp_cam.vl["CAM_LKAS"]
     self.cam_laneinfo = cp_cam.vl["CAM_LANEINFO"]
+    self.hbc_request = cam_laneinfo_fresh and self.cam_laneinfo["BIT2"] == 1
     # The EPS's own fault; the camera's ERR_BIT_1 follows it (docs/zoompilot/mazda-lateral.md).
     ret.steerFaultPermanent = cp.vl["STEER_RATE"]["LKAS_FAULT"] == 1
     if self.angle_eps:
@@ -508,9 +631,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # A body without the standstill hold never sends it a hold state, so it never gates canValid.
       ("EPB", float("nan")),
     ]
-    if CP.openpilotLongitudinalControl:
+    if CP.openpilotLongitudinalControl and CP.flags & MazdaFlags.RADAR_TEARDOWN:
+      # Do not require liveness for frames intentionally absent after radar teardown.
+      pt_messages.append(("CRZ_INFO", float("nan")))
+      pt_messages.append(("RADAR_UDS_RESPONSE", float("nan")))
+    elif CP.openpilotLongitudinalControl:
       # The race copies the live radar's CRZ_INFO, so it is checked like any vehicle message.
       pt_messages.append(("CRZ_INFO", 50))
+    if CP.openpilotLongitudinalControl:
       # The DSC's cruise-brake status only shapes the brake release, so it never gates canValid.
       pt_messages.append(("NEW_MSG_33", float("nan")))
     cam_messages = [

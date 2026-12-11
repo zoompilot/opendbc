@@ -17,9 +17,11 @@ from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.mazda import angle_legacy
 from opendbc.car.mazda.carcontroller import CarController
-from opendbc.car.mazda.carstate import CarState, CAM_LANEINFO_FRESH_FRAMES
+from opendbc.car.mazda.carstate import CarState, CAM_LANEINFO_FRESH_FRAMES, FSC_SETTLE_FRAMES, STOCK_RADAR_ALIVE_FRAMES, \
+  STOCK_RADAR_GUARD_FRAMES
 from opendbc.car.mazda.interface import CarInterface
 from opendbc.car.mazda.values import CAR, CarControllerParams
+from opendbc.sunnypilot.car.mazda.long_mode import RADAR_TEARDOWN_PARAM, apply_long_mode
 
 DBC_NAME = "mazda_2017"
 
@@ -35,6 +37,12 @@ CRZ_INFO = 0x21b
 CRZ_CTRL = 0x21c
 CAM_LKAS = 0x243
 CAM_LANEINFO = 0x440
+# radar teardown
+RADAR_STATIC = 0x499
+RADAR_UDS = 0x764
+SESSION_PROG_DAT = bytes([0x02, 0x10, 0x02, 0, 0, 0, 0, 0])
+SESSION_DFLT_DAT = bytes([0x02, 0x10, 0x01, 0, 0, 0, 0, 0])
+TESTER_PRESENT_DAT = bytes([0x02, 0x3e, 0x80, 0, 0, 0, 0, 0])
 
 MSG_NAMES = {
   CRZ_BTNS: "CRZ_BTNS",
@@ -65,9 +73,12 @@ def radar_fw(version: bytes) -> structs.CarParams.CarFw:
   return car_fw(Ecu.fwdRadar, 0x764, version)
 
 
-def car_params(candidate=CAR.MAZDA_CX5_2022, alpha_long=False, car_fw=None) -> structs.CarParams:
-  return CarInterface.get_params(candidate, gen_empty_fingerprint(), car_fw or [],
-                                 alpha_long=alpha_long, is_release=False, docs=False)
+def car_params(candidate=CAR.MAZDA_CX5_2022, alpha_long=False, car_fw=None, teardown=False) -> structs.CarParams:
+  CP = CarInterface.get_params(candidate, gen_empty_fingerprint(), car_fw or [],
+                               alpha_long=alpha_long, is_release=False, docs=False)
+  # the driver's choice of the radar teardown, as setup_interfaces applies it before the interface is built
+  apply_long_mode(CP, {RADAR_TEARDOWN_PARAM: "1" if teardown else "0"})
+  return CP
 
 
 def car_params_sp(CP, candidate=CAR.MAZDA_CX5_2022, alpha_long=False, car_fw=None) -> structs.CarParamsSP:
@@ -84,14 +95,14 @@ def controller_params(candidate=CAR.MAZDA_CX5_2022, car_fw=None) -> CarControlle
   return CarControllerParams(car_params(candidate, car_fw=car_fw))
 
 
-def car_interface(alpha_long=True, candidate=CAR.MAZDA_CX5_2022, car_fw=None) -> CarInterface:
-  CP = car_params(candidate, alpha_long=alpha_long, car_fw=car_fw)
+def car_interface(alpha_long=True, candidate=CAR.MAZDA_CX5_2022, car_fw=None, teardown=False) -> CarInterface:
+  CP = car_params(candidate, alpha_long=alpha_long, car_fw=car_fw, teardown=teardown)
   CP_SP = car_params_sp(CP, candidate, alpha_long=alpha_long, car_fw=car_fw)
   return CarInterface(CP, CP_SP)
 
 
-def car_controller(alpha_long=True, candidate=CAR.MAZDA_CX5_2022) -> CarController:
-  CP = car_params(candidate, alpha_long=alpha_long)
+def car_controller(alpha_long=True, candidate=CAR.MAZDA_CX5_2022, teardown=False) -> CarController:
+  CP = car_params(candidate, alpha_long=alpha_long, teardown=teardown)
   CP_SP = car_params_sp(CP, candidate, alpha_long=alpha_long)
   assert CP.openpilotLongitudinalControl == alpha_long
   return CarController({Bus.pt: DBC_NAME}, CP, CP_SP)
@@ -203,10 +214,35 @@ def mazda_car_state(CP, CP_SP, **kwargs) -> CarState:
   return set_car_state(cs, **kwargs)
 
 
+def set_teardown_state(cs: CarState, out=None, *, stock_radar_alive=False, stock_radar_gone=None, fsc_settled=True,
+                       radar_was_silenced=False, radar_session_refused=False, radar_bus_healthy=True, hbc_request=False,
+                       **kwargs) -> CarState:
+  """set_car_state plus the radar teardown's fields. The stock-radar and FSC properties are derived from
+  their frame counters, so those are what get seeded: a silent radar reads as gone (guard-long silence)
+  unless a test is about the gap between the two windows."""
+  set_car_state(cs, out, **kwargs)
+  cs.stock_radar_seen = True
+  cs.radar_bus_healthy = radar_bus_healthy
+  if stock_radar_gone is None:
+    stock_radar_gone = not stock_radar_alive
+  if stock_radar_alive:
+    cs.stock_radar_silent_frames = 0
+  elif stock_radar_gone:
+    cs.stock_radar_silent_frames = STOCK_RADAR_GUARD_FRAMES
+  else:
+    cs.stock_radar_silent_frames = STOCK_RADAR_ALIVE_FRAMES
+  cs.fsc_settled_frames = FSC_SETTLE_FRAMES if fsc_settled else 0
+  cs.radar_was_silenced = radar_was_silenced
+  cs.radar_session_refused = radar_session_refused
+  cs.hbc_request = hbc_request
+  return cs
+
+
 _CC_KEYS = set(inspect.signature(car_control).parameters)
 _CC_SP_KEYS = set(inspect.signature(car_control_sp).parameters)
 _OUT_KEYS = set(inspect.signature(car_state).parameters)
-_CS_KEYS = set(inspect.signature(set_car_state).parameters) - {"cs", "out", "out_kwargs"}
+_CS_KEYS = (set(inspect.signature(set_car_state).parameters) | set(inspect.signature(set_teardown_state).parameters)) - \
+  {"cs", "out", "out_kwargs", "kwargs"}
 
 
 def split_inputs(kwargs):
@@ -229,6 +265,15 @@ def step(cc: CarController, cs: CarState, **kwargs):
   cc_kw, cc_sp_kw, cs_kw = split_inputs(kwargs)
   set_car_state(cs, **cs_kw)
   return cc.update(car_control(**cc_kw), car_control_sp(**cc_sp_kw), cs, 0)
+
+
+def step_teardown(cc: CarController, cs: CarState, **kwargs):
+  """One radar-teardown update_teardown() frame, advancing the controller's frame counter."""
+  cc_kw, cc_sp_kw, cs_kw = split_inputs(kwargs)
+  set_teardown_state(cs, **cs_kw)
+  sends = cc.update_teardown(car_control(**cc_kw), car_control_sp(**cc_sp_kw), cs)
+  cc.frame += 1
+  return sends
 
 
 def step_long(cc: CarController, cs: CarState, **kwargs):
@@ -297,6 +342,17 @@ def no_plausibility(monkeypatch):
 def cc() -> CarController:
   """An alpha-long CX-5 2022 controller."""
   return car_controller(alpha_long=True)
+
+
+@pytest.fixture
+def teardown_cc() -> CarController:
+  """An alpha-long CX-5 2022 controller on the radar teardown."""
+  return car_controller(alpha_long=True, teardown=True)
+
+
+@pytest.fixture
+def teardown_cs(teardown_cc) -> CarState:
+  return mazda_car_state(teardown_cc.CP, teardown_cc.CP_SP)
 
 
 @pytest.fixture

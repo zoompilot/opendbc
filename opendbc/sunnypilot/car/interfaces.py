@@ -26,6 +26,7 @@ from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_trac
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 from opendbc.sunnypilot.car.mazda.angle_mode import car_fw_for_params as mazda_car_fw_for_params
+from opendbc.sunnypilot.car.mazda.long_mode import apply_long_mode as mazda_apply_long_mode
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP, MazdaSafetyFlagsSP
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
@@ -236,6 +237,8 @@ def _initialize_mazda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
     if int(params_dict.get("MazdaTjaButton", 0)) == 1:
       CP_SP.flags |= MazdaFlagsSP.TJA_BUTTON.value
       CP_SP.safetyParam |= MazdaSafetyFlagsSP.TJA_BUTTON
+    # alpha long by radar teardown instead of the radar race, when the driver chose it
+    mazda_apply_long_mode(CP, params_dict)
     # the angle EPS's trial switches: the plan lead is on unless the param says off (a missing param is on), the low-speed
     # hold off unless it says on
     if not _switch(params_dict, "MazdaEpsAnglePlanLead", True):

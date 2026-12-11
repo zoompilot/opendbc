@@ -1,5 +1,22 @@
+from opendbc.car.can_definitions import CanData
 from opendbc.car.mazda import angle
 from opendbc.car.mazda.values import Buttons, CarControllerParams, MazdaFlags
+
+# Radar teardown (MazdaFlags.RADAR_TEARDOWN): captured empty radar tracks the body ECU requires for
+# stop-and-go. Only the counter nibble changes.
+RADAR_STATIC_MSG = (0x499, bytes.fromhex("0008c00000000000"))
+RADAR_TRACK_MSGS = {
+  0x361: bytes.fromhex("fff7fefe1fc00080"),
+  0x362: bytes.fromhex("fff7fefe1fc78c80"),
+  0x363: bytes.fromhex("fff7fefe1fc00000"),
+  0x364: bytes.fromhex("fff7fefe1fc00000"),
+  0x365: bytes.fromhex("fff7fe7ffbff3fc0"),
+  0x366: bytes.fromhex("fff7fe7ffbff3fc0"),
+}
+
+# The G46L radar (2016.5 bodies) sends only this static frame and no track messages at
+# all; fully static: no counter, no checksum.
+G46L_RADAR_STATIC_MSG = (0x499, bytes.fromhex("0098400000000000"))
 
 
 def crz_info_checksum(dat: bytes) -> int:
@@ -34,6 +51,64 @@ def create_accel_request(packer, counter, accel, stopping=False, resume_unlatchi
     "RESUME_UNLATCHING": int(resume_unlatching),
   }
   return packer.make_can_msg("CRZ_INFO", 0, values)  # the packer computes CHKSUM (mazda_checksum)
+
+
+def create_acc_command(packer, bus, counter, accel, *, long_active, acc_available,
+                       brake_pressed=False, stopping=False, resume_unlatching=False):
+  """Radar teardown: CRZ_INFO replaces the silenced radar's acceleration command and armed-idle state.
+  Every bit the PCM's checksum rule skips is 0 here, so it matches the radar's own rule as well."""
+  values = {
+    "ERROR_STATUS": 1,
+    "STATIC_1": 0x7ff,
+    "COUNTER": counter % 16,
+    "ACCEL_CMD": accel if long_active else 8190 * CarControllerParams.ACCEL_CMD_LSB - 4.,  # stock non-controlling sentinel, raw 8190
+    "NEW_SIGNAL_7": int(long_active or acc_available),
+  }
+  if long_active:
+    values.update({
+      "ACC_ACTIVE": 1,
+      "ACC_SET_ALLOWED": 1,
+      "STOPPING": int(stopping),
+      "STOPPING_2": int(stopping),
+      "RESUME_UNLATCHING": int(resume_unlatching),
+    })
+  elif acc_available:
+    values["ACC_SET_ALLOWED"] = int(not brake_pressed)
+  return packer.make_can_msg("CRZ_INFO", bus, values)  # the packer computes CHKSUM (mazda_checksum)
+
+
+def create_crz_ctrl(packer, bus, long_active, acc_available, gap_setting, acc_active_2, *, lead_distance=0,
+                    hbc_request=False, hands_off=False):
+  """Radar teardown: CRZ_CTRL replaces the radar's cruise state and mirrors the driver's gap selection.
+  The cluster draws the lead from RADAR_HAS_LEAD; RADAR_LEAD_RELATIVE_DISTANCE is stock's 1 to 5
+  closeness bucket. NEW_SIGNAL_3 (bit 13) relays the camera's high-beam request (0x440 BIT2) as the
+  stock radar does; the body raises the lamps and the cluster's green HBC light on it. The hands-off
+  pair mirrors our hands-on-wheel 0x440 as the stock radar does."""
+  values = {
+    "MSG_1_INV": 1,
+    "MSG_1_INV_COPY": 1,
+    "NEW_SIGNAL_8": 1,
+    "CRZ_ACTIVE": int(long_active),
+    "CRZ_AVAILABLE": int(long_active or acc_available),
+    "DISTANCE_SETTING": gap_setting,
+    "RADAR_HAS_LEAD": int(lead_distance > 0),
+    "RADAR_LEAD_RELATIVE_DISTANCE": lead_distance,
+    "ACC_ACTIVE_2": int(acc_active_2),
+    "NEW_SIGNAL_3": int(hbc_request),
+    "HANDS_OFF_STEERING": int(hands_off),
+    "HANDS_ON_STEER_WARN": 9 if hands_off else 0,
+  }
+  return packer.make_can_msg("CRZ_CTRL", bus, values)
+
+
+def create_radar_frames(bus, counter, g46l=False):
+  """Radar teardown: the silenced radar's static and empty track frames."""
+  if g46l:
+    return [CanData(G46L_RADAR_STATIC_MSG[0], G46L_RADAR_STATIC_MSG[1], bus)]
+  frames = [CanData(RADAR_STATIC_MSG[0], RADAR_STATIC_MSG[1], bus)]
+  for addr, dat in RADAR_TRACK_MSGS.items():
+    frames.append(CanData(addr, dat[:7] + bytes([(dat[7] & 0xf0) | (counter % 16)]), bus))
+  return frames
 
 
 def crz_info_accel(dat: bytes) -> float:

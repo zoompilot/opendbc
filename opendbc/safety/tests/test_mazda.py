@@ -12,8 +12,9 @@ import opendbc.safety.tests.common as common
 from opendbc.safety.tests.common import CANPackerSafety, make_msg
 
 RACE = MazdaSafetyFlags.RADAR_RACE | MazdaSafetyFlags.EPS_HW
+DEBOUNCE = CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES
 # safety params no longer read, which a new flag must not take: an older car side may still send them
-RETIRED_PARAMS = (1, 4)
+RETIRED_PARAMS = (4,)
 
 
 class TestMazdaSafetyParams(unittest.TestCase):
@@ -639,6 +640,326 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     self.assertFalse(self._tx(self._accel_msg(1.5)))
 
 
+class TestMazdaRadarTeardownSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafetyTest):
+  """Radar-teardown longitudinal (the alternative to the race): the radar is silenced over UDS and
+  openpilot replaces its frames on both sides of the harness. LONG always travels with the EPS bit."""
+
+  TX_MSGS = [[0x243, 0], [0x09d, 0], [0x440, 0], [0x21b, 0], [0x21c, 0], [0x499, 0],
+             [0x361, 0], [0x362, 0], [0x363, 0], [0x364, 0], [0x365, 0], [0x366, 0], [0x764, 0],
+             [0x21b, 2], [0x21c, 2], [0x499, 2], [0x361, 2], [0x362, 2], [0x363, 2], [0x364, 2], [0x365, 2], [0x366, 2]]
+
+  SAFETY_PARAM = MazdaSafetyFlags.LONG | MazdaSafetyFlags.EPS_HW
+
+  def setUp(self):
+    self.packer = CANPackerSafety("mazda_2017")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, self.SAFETY_PARAM)
+    self.safety.init_tests()
+
+  def _pcm_status_msg(self, enable):
+    values = {"ACC_ACTIVE": enable, "BRAKE_ON": 0}
+    return self.packer.make_can_msg_safety("PEDALS", 0, values)
+
+  def _accel_msg(self, accel: float, bus: int = 0, active: bool = False):
+    values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active}
+    return self.packer.make_can_msg_safety("CRZ_INFO", bus, values)
+
+  def _crz_ctrl_cmd_msg(self, active: bool, bus: int = 0):
+    values = {"CRZ_ACTIVE": active}
+    return self.packer.make_can_msg_safety("CRZ_CTRL", bus, values)
+
+  def _press_set(self):
+    # arm the driver-intent qualifier the way every logged engagement does: a wheel press
+    # lands 30-70 ms before PEDALS.ACC_ACTIVE rises
+    self._rx(self._button_msg(set_m=True))
+
+  def test_enable_control_allowed_from_cruise(self):
+    # the common test plus the driver-intent qualifier this mode requires
+    self._press_set()
+    super().test_enable_control_allowed_from_cruise()
+
+  def test_cruise_without_button_never_arms(self):
+    # PEDALS.ACC_ACTIVE alone is the body answering our own fabricated frames; without a
+    # SET/RES press heard from the wheel it must not arm controls
+    self._rx(self._pcm_status_msg(False))
+    for _ in range(12):
+      self._rx(self._pcm_status_msg(True))
+      self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_button_window_expires(self):
+    self._press_set()
+    # 10 Hz CRZ_BTNS: run the countdown past the 1 s window with idle button frames
+    for _ in range(12):
+      self._rx(self._button_msg())
+    self._rx(self._pcm_status_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_button_window_counts_each_frame_once(self):
+    # both safety copies count CRZ_BTNS frames, each once per frame: the window is 10 frames
+    for idle, allowed in ((9, True), (10, False)):
+      with self.subTest(idle=idle):
+        self._reset_safety_hooks()
+        self._rx(self._pcm_status_msg(False))
+        self._press_set()
+        for _ in range(idle):
+          self._rx(self._button_msg())
+        self._rx(self._pcm_status_msg(True))
+        self.assertEqual(allowed, self.safety.get_controls_allowed())
+
+  def test_armed_controls_latch_past_the_window(self):
+    self._press_set()
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    # the window expiring must not drop an active engagement
+    for _ in range(12):
+      self._rx(self._button_msg())
+      self._rx(self._pcm_status_msg(True))
+      self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_each_engage_button_arms(self):
+    for btn in ("set_m", "set_p", "resume"):
+      self._rx(self._button_msg(**{btn: True}))
+      self._rx(self._pcm_status_msg(True))
+      self.assertTrue(self.safety.get_controls_allowed(), btn)
+      self._rx(self._pcm_status_msg(False))
+
+  def test_cancel_button_exits_controls(self):
+    self._press_set()
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+    # the driver's cancel press always exits controls
+    self._rx(self._button_msg(cancel=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+    # ACC_ACTIVE alone does not re-arm without a fresh button press
+    self._rx(self._pcm_status_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_camera_bus_accel_actuation_limits(self):
+    # the synthetic radar frames are duplicated onto the camera bus; same limits apply there
+    for accel in (self.MIN_ACCEL - 1, self.MIN_ACCEL, self.INACTIVE_ACCEL, self.MAX_ACCEL, self.MAX_ACCEL + 1):
+      for controls_allowed in (True, False):
+        self.safety.set_controls_allowed(controls_allowed)
+        should_tx = controls_allowed and self.MIN_ACCEL <= accel <= self.MAX_ACCEL
+        should_tx = should_tx or accel == self.INACTIVE_ACCEL
+        self.assertEqual(should_tx, self._tx(self._accel_msg(accel, bus=2)))
+
+  def test_stock_crz_info_standby_allowed(self):
+    # every not-controlling stock pattern pegs the command field high: main-off standby and
+    # both armed-idle variants (ACC_SET_ALLOWED follows the brake). All must pass byte-exactly,
+    # checksum included, instead of being decoded as a huge accel command.
+    def pegged_frame(d4, d5, counter):
+      dat = bytes([0x01, 0xff, 0xe3, 0xff, d4, d5, counter])
+      return dat + bytes([(0xff - sum(dat)) & 0xff])
+
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for bus in (0, 2):
+        for d4, d5 in ((0xc0, 0x00), (0xc0, 0x80), (0xc4, 0x80)):
+          for counter in range(16):
+            self.assertTrue(self._tx(common.make_msg(bus, 0x21b, 8, pegged_frame(d4, d5, counter))))
+
+        bad_checksum = bytes.fromhex("01ffe3ffc0000000")
+        self.assertFalse(self._tx(common.make_msg(bus, 0x21b, 8, bad_checksum)))
+        # a pegged frame claiming ACC_ACTIVE must never ride the standby allowance
+        self.assertFalse(self._tx(common.make_msg(bus, 0x21b, 8, pegged_frame(0xc6, 0x80, 0x00))))
+        # and pegged with stop bits set is not a stock pattern either
+        self.assertFalse(self._tx(common.make_msg(bus, 0x21b, 8, pegged_frame(0xc0, 0x84, 0x00))))
+
+  def test_stock_crz_info_standby_is_byte_exact(self):
+    # one byte off the stock standby frame, checksum valid: the pegged command is read as a
+    # command and fails the accel limits
+    standby = bytes([0x01, 0xff, 0xe3, 0xff, 0xc0, 0x00, 0x00])
+    self.safety.set_controls_allowed(True)
+    for bus in (0, 2):
+      for i, val in ((0, 0x00), (1, 0xfe), (2, 0xe7), (3, 0xfe), (6, 0x10)):
+        dat = bytearray(standby)
+        dat[i] = val
+        dat.append((0xff - sum(dat)) & 0xff)
+        self.assertFalse(self._tx(common.make_msg(bus, 0x21b, 8, bytes(dat))), f"{bus=} byte {i}")
+
+  def test_empty_radar_tracks_allowed(self):
+    radar_messages = {
+      0x499: bytes.fromhex("0008c00000000000"),
+      0x361: bytes.fromhex("fff7fefe1fc00080"),
+      0x362: bytes.fromhex("fff7fefe1fc78c80"),
+      0x363: bytes.fromhex("fff7fefe1fc00000"),
+      0x364: bytes.fromhex("fff7fefe1fc00000"),
+      0x365: bytes.fromhex("fff7fe7ffbff3fc0"),
+      0x366: bytes.fromhex("fff7fe7ffbff3fc0"),
+    }
+
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for bus in (0, 2):
+        for addr, dat in radar_messages.items():
+          self.assertTrue(self._tx(common.make_msg(bus, addr, 8, dat)))
+
+    # the tracks carry the controller's counter in byte 7's low nibble; the static frame has none
+    self.safety.set_controls_allowed(True)
+    for addr, dat in radar_messages.items():
+      for counter in range(1, 16):
+        counted = dat[:7] + bytes([dat[7] | counter])
+        self.assertEqual(addr != 0x499, self._tx(common.make_msg(0, addr, 8, counted)), f"{addr=:#x} {counter=}")
+
+  def test_g46l_radar_static_allowed(self):
+    # the 2016.5 G46L body's own static capture; the 2022 one above is not its frame, and
+    # the G46L never sends track messages at all
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for bus in (0, 2):
+        self.assertTrue(self._tx(common.make_msg(bus, 0x499, 8, bytes.fromhex("0098400000000000"))))
+
+    self.safety.set_controls_allowed(True)
+    for bus in (0, 2):
+      self.assertFalse(self._tx(common.make_msg(bus, 0x499, 8, bytes.fromhex("0098400100000000"))))
+
+  def test_unexpected_radar_tracks_blocked(self):
+    bad_messages = {
+      0x499: bytes.fromhex("0008c00100000000"),
+      0x361: bytes.fromhex("fff7fefe1fc00180"),
+      0x362: bytes.fromhex("fff7fefe1fc00080"),
+      0x363: bytes.fromhex("fff7fefe1fc00080"),
+      0x364: bytes.fromhex("fff7fefe1fc00080"),
+      0x365: bytes.fromhex("fff7fe7ffbff3f80"),
+      0x366: bytes.fromhex("fff7fe7ffbff3f80"),
+    }
+
+    self.safety.set_controls_allowed(True)
+    for bus in (0, 2):
+      for addr, dat in bad_messages.items():
+        self.assertFalse(self._tx(common.make_msg(bus, addr, 8, dat)))
+
+    # no lead is advertised, so an occupied track is never ours, engaged or not
+    occupied = [
+      "0a4000001c000000",  # stopped lead at 10.25 m, the retired straight-ahead template
+      "229e00007c00000e",  # lead at 34.56 m at the retired capture's -8 deg angle
+    ]
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for bus in (0, 2):
+        for addr in range(0x361, 0x367):
+          for hexdat in occupied:
+            self.assertFalse(self._tx(common.make_msg(bus, addr, 8, bytes.fromhex(hexdat))))
+
+  def test_radar_uds_allowlist(self):
+    # tester present and session control only, main bus only
+    self.assertTrue(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("023e800000000000"))))
+    self.assertTrue(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("0210010000000000"))))
+    self.assertTrue(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("0210020000000000"))))
+    self.assertFalse(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("0210030000000000"))))
+    self.assertFalse(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("0227010000000000"))))
+    self.assertFalse(self._tx(common.make_msg(2, 0x764, 8, bytes.fromhex("023e800000000000"))))
+
+  def test_crz_ctrl_active_gated_on_controls(self):
+    for bus in (0, 2):
+      self.safety.set_controls_allowed(False)
+      self.assertFalse(self._tx(self._crz_ctrl_cmd_msg(True, bus)))
+      self.assertTrue(self._tx(self._crz_ctrl_cmd_msg(False, bus)))
+
+      self.safety.set_controls_allowed(True)
+      self.assertTrue(self._tx(self._crz_ctrl_cmd_msg(True, bus)))
+
+  def _pedals_msg(self, armed, brake=0):
+    # PEDALS with MRCC armed-but-idle (ACC_OFF), the state that persists across ignition
+    values = {"ACC_OFF": armed, "BRAKE_ON": brake}
+    return self.packer.make_can_msg_safety("PEDALS", 0, values)
+
+  def _armed(self):
+    # one armed PEDALS sample is main: no radar takeover, no synthetic frame, no latch
+    self.safety.set_mads_params(True, False, False)
+    self._rx(self._pedals_msg(True))
+    self.assertTrue(self.safety.get_acc_main_on())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_acc_main_follows_armed_state_from_boot(self):
+    # MADS lateral needs only the main switch; the radar takeover gates cruise (controls_allowed
+    # needs a SET-qualified engaged edge)
+    self._armed()
+    self.assertTrue(self._tx(self._torque_cmd_msg(5)))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def _main_off(self, samples, brake):
+    for _ in range(samples):
+      self._rx(self._pedals_msg(armed=False, brake=brake))
+
+  def test_acc_main_follows_armed_state_both_ways(self):
+    # acc_main_on tracks PEDALS arming both ways (main off must still exit)
+    self._armed()
+    self._main_off(DEBOUNCE, brake=False)
+    self.assertFalse(self.safety.get_acc_main_on())
+    self._rx(self._pedals_msg(True))
+    self.assertTrue(self.safety.get_acc_main_on())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_main_off_lands_after_the_debounce(self):
+    # brake or no brake: a cancel mashed under braking (route 7f9e3ff336), the KE's MODE_X
+    # main-off at a stop (route_ke_0b), and a main-off with no visible button all land
+    for brake in (False, True):
+      self._armed()
+      self._main_off(DEBOUNCE - 1, brake)
+      self.assertTrue(self.safety.get_acc_main_on())
+      self.assertTrue(self.safety.get_controls_allowed_lateral())
+      self._main_off(1, brake)
+      self.assertFalse(self.safety.get_acc_main_on())
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+
+  def test_main_stays_off_past_the_debounce(self):
+    self._armed()
+    self._main_off(3 * DEBOUNCE, brake=False)
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._rx(self._pedals_msg(True))
+    self.assertTrue(self.safety.get_acc_main_on())
+
+  def test_short_dropout_is_held(self):
+    self._armed()
+    for _ in range(3):
+      self._main_off(DEBOUNCE - 1, brake=True)
+      self.assertTrue(self.safety.get_acc_main_on())
+      self._rx(self._pedals_msg(armed=True, brake=True))
+
+  def test_main_toggled_at_a_stop_re_arms(self):
+    # route 000001c9--0b2a64a214 seg 0: main toggled at a red light with the brake held. If
+    # main does not fall here, the next press has no rising edge, lateral never re-arms, and
+    # MADS runs into Controls Mismatch: Lateral
+    self._armed()
+    self._main_off(DEBOUNCE, brake=True)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self._rx(self._pedals_msg(armed=True, brake=True))
+    self.assertTrue(self.safety.get_acc_main_on())
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_cancel_exits_controls_at_once(self):
+    self._armed()
+    self.safety.set_controls_allowed(True)
+    self._rx(self._button_msg(cancel=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertTrue(self.safety.get_acc_main_on())
+
+  def test_crz_info_active_gated_on_controls(self):
+    # ACC_ACTIVE mirrors CRZ_CTRL's gate: an engaged-claiming accel frame must not flow while
+    # controls are not allowed. The body raises PEDALS.ACC_ACTIVE off the SET press before
+    # our first engaged frame in every logged engagement, so there is no deadlock.
+    for bus in (0, 2):
+      for active in (False, True):
+        msg = self._accel_msg(self.INACTIVE_ACCEL, bus=bus, active=active)
+        self.safety.set_controls_allowed(False)
+        self.assertEqual(not active, self._tx(msg))
+        self.safety.set_controls_allowed(True)
+        self.assertTrue(self._tx(msg))
+
+  def test_both_longitudinal_modes_set_run_neither(self):
+    # LONG and RADAR_RACE exclude each other: with both bits set no longitudinal frame goes out
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, self.SAFETY_PARAM | MazdaSafetyFlags.RADAR_RACE)
+    self.safety.init_tests()
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._accel_msg(0., bus=2)))
+    self.assertFalse(self._tx(self._crz_ctrl_cmd_msg(False)))
+    self.assertFalse(self._tx(common.make_msg(0, 0x764, 8, bytes.fromhex("023e800000000000"))))
+
+
 class MazdaTjaButtonBase(common.SafetyTestBase):
   """MADS on, the TJA button declared (or not) through the sunnypilot safety param."""
 
@@ -733,6 +1054,17 @@ class TestMazdaTjaMads(MazdaTjaButtonBase):
     self.safety.safety_rx_hook(self._btns(False))
     self.assertTrue(self.safety.get_controls_allowed_lateral())
     self.safety.safety_rx_hook(self._crz_ctrl(False))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_declared_button_under_radar_teardown(self):
+    # the PEDALS-derived main edge of the radar teardown is guarded the same way
+    self._init(tja_button=True, param=MazdaSafetyFlags.LONG | MazdaSafetyFlags.EPS_HW)
+    self.safety.safety_rx_hook(self._pedals(True))
+    self.assertFalse(self.safety.get_acc_main_on())
+    self.safety.safety_rx_hook(self._btns(True))
+    self.safety.safety_rx_hook(self._btns(False))
+    self.assertTrue(self.safety.get_controls_allowed_lateral())
+    self.safety.safety_rx_hook(self._pedals(False))
     self.assertTrue(self.safety.get_controls_allowed_lateral())
 
   def test_declaration_is_read_at_init(self):

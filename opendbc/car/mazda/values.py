@@ -73,8 +73,18 @@ class CarControllerParams:
   # CRZ_INFO.ACCEL_CMD resolution: stock's holds sit at raw -1024 and -410, i.e. -1.0 and -0.4 m/s2.
   ACCEL_CMD_LSB = 1 / 1024  # m/s2 per count
 
-  # The accel request to the panda's race slot, at the radar's own 50 Hz (100 Hz control frames).
+  # The accel request to the panda's race slot, or under the radar teardown CRZ_INFO/CRZ_CTRL, at
+  # the radar's own 50 Hz (100 Hz control frames).
   LONG_STEP = 2
+  # Radar teardown (MazdaFlags.RADAR_TEARDOWN): the stand-in radar static and track frames at 10 Hz.
+  RADAR_STEP = 10
+  FSC_SETTLE_T = 1.0           # two CAM_LANEINFO frames past the camera's boot marker before the teardown may start
+  STOCK_RADAR_ALIVE_T = 0.05   # a normal CRZ_INFO gap; it does not establish ownership
+  STOCK_RADAR_GUARD_T = 1.27   # silence before ownership is trusted, ~12x the longest stock gap
+  STOCK_RADAR_ACK_GUARD_T = 0.25  # the same once the radar acknowledged our programming request
+  # Both PEDALS cruise bits low this many samples (100 Hz) is a main-off under the teardown; mazda.h's
+  # MAZDA_MAIN_OFF_DEBOUNCE.
+  MAIN_OFF_DEBOUNCE_SAMPLES = 10
 
   # The PCM echoes the accel it accepted in 0x21F (LSB 0.0315). Each echo frame is ours when it is
   # within RACE_ECHO_TOL of a race frame the panda sent in the last RACE_ECHO_WINDOW_T (the PCM
@@ -250,9 +260,16 @@ class MazdaFlags(IntFlag):
   # The KSD5 EPS with the in-EPS angle loop (wire protocol M1, angle.py): openpilot steers by angle.
   ANGLE_EPS = 128
 
+  # Alpha long by radar teardown instead of the radar race: the radar is put in its programming
+  # session over UDS and openpilot stands in for it (radar_session.py). The driver's choice
+  # (opendbc/sunnypilot/car/mazda/long_mode.py).
+  RADAR_TEARDOWN = 256
+
 
 class MazdaSafetyFlags(IntFlag):
-  # 1 was radar-teardown longitudinal until the radar race replaced it: do not reuse it.
+  # Longitudinal by radar teardown (MazdaFlags.RADAR_TEARDOWN): the radar silenced over UDS and its
+  # frames replaced. Never set with RADAR_RACE.
+  LONG = 1
   # Selects the measured EPS envelope in panda safety; the interface sets it on every gen1 EPS.
   # 4 was the legacy-firmware copy of this bit until 2026-10: do not reuse it, an older car side
   # may still send it.

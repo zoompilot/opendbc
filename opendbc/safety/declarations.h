@@ -399,6 +399,8 @@ typedef struct {
 
   // zoompilot
   bool mazda_acc_armed;               // live cruise arming from PEDALS (carstate mrcc_armed_raw)
+  uint32_t mazda_engage_btn_frames;   // radar teardown: CRZ_BTNS frames since the last SET/RES press
+  uint32_t mazda_main_off_samples;    // radar teardown: PEDALS samples with both cruise bits low
   // the angle EPS (mazda.h, MAZDA_PARAM_ANGLE)
   uint32_t mazda_angle_fb_ts;         // last 0x6B2 that allowed DRIVE
   uint32_t mazda_angle_meas_ts;       // last 0x082 with a good checksum
@@ -486,6 +488,7 @@ typedef struct {
 
   // zoompilot
   bool mazda_radar_race;
+  bool mazda_longitudinal;  // radar-teardown longitudinal
   bool mazda_pcm_hold;    // the race holds the bus over the PCM's reads (Mitsubishi PCM)
   bool mazda_race_probe;  // parked race calibration
   bool mazda_tja_button;  // declared by the driver: the TJA button owns lateral and MRCC no longer drives the main edge

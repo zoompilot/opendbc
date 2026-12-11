@@ -20,6 +20,8 @@ also the answers the lifecycle's hand-back request gets (stock_ecu_handback.py).
 """
 from enum import StrEnum
 
+from opendbc.car.mazda.values import MazdaFlags
+
 
 class StockEcuState(StrEnum):
   NOT_NEEDED = "notNeeded"           # nothing to take over on this platform or in this mode
@@ -41,5 +43,13 @@ OWNED = frozenset({StockEcuState.NOT_NEEDED, StockEcuState.READY})
 
 # Brands whose openpilot longitudinal starts every drive with a takeover: before the car's first
 # report (offroad, the first seconds onroad) the state is known to be not yet owned. None today:
-# Mazda's radar race (mazda.h) leaves the radar in charge of engagement.
+# Mazda's radar race (mazda.h) leaves the radar in charge of engagement. Its radar teardown, the
+# driver's alternative, takes over every drive (takes_over_every_drive).
 TAKEOVER_BRANDS: frozenset[str] = frozenset()
+
+
+def takes_over_every_drive(CP) -> bool:
+  """Whether this car's openpilot longitudinal starts every drive with a takeover (see TAKEOVER_BRANDS)."""
+  if CP.brand in TAKEOVER_BRANDS:
+    return True
+  return CP.brand == "mazda" and CP.openpilotLongitudinalControl and bool(CP.flags & MazdaFlags.RADAR_TEARDOWN)

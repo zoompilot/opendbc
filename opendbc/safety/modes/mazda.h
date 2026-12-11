@@ -22,13 +22,25 @@
 #define MAZDA_WHEEL_SPEEDS  0x215U  // the angle configs' second speed source
 #define MAZDA_ANGLE_FB      0x6B2U  // the angle EPS's feedback
 #define MAZDA_ANGLE_STATUS  0x6B3U  // the angle EPS's layout, build and loop status, paged
+// Radar teardown: the radar's static and track frames openpilot stands in for, and its UDS address
+#define MAZDA_RADAR_STATIC  0x499U
+#define MAZDA_RADAR_TRACK_1 0x361U
+#define MAZDA_RADAR_TRACK_2 0x362U
+#define MAZDA_RADAR_TRACK_3 0x363U
+#define MAZDA_RADAR_TRACK_4 0x364U
+#define MAZDA_RADAR_TRACK_5 0x365U
+#define MAZDA_RADAR_TRACK_6 0x366U
+#define MAZDA_RADAR_UDS     0x764U
 
 // CAN bus numbers
 #define MAZDA_MAIN 0
 #define MAZDA_CAM  2
 
-// 1 was radar-teardown longitudinal and 4 the legacy EPS bit: neither is reused, so a stale car
-// side cannot select a mode this firmware no longer has.
+// Radar-teardown longitudinal: the radar is silenced over UDS and openpilot replaces its frames on
+// both sides of the harness. The other way to longitudinal from the radar race; with both bits set
+// neither runs. 4 was the legacy EPS bit: not reused, so a stale car side cannot select a mode this
+// firmware no longer has.
+#define MAZDA_PARAM_LONG 1U
 // The measured gen1 EPS envelope; the interface sets it on every Mazda it admits.
 #define MAZDA_PARAM_EPS_HW 2U
 // Radar-race longitudinal: the radar stays alive and the panda replaces its CRZ_INFO
@@ -43,6 +55,12 @@
 #define MAZDA_PARAM_RACE_PROBE 32U
 // The angle EPS (MazdaSafetyFlags.ANGLE): 0x243 carries M1 angle frames only.
 #define MAZDA_PARAM_ANGLE 64U
+
+// Radar teardown: keep SET/RES intent fresh until PEDALS reports engagement.
+#define MAZDA_ENGAGE_BTN_WINDOW 10U
+// Radar teardown: both PEDALS cruise bits low for this many samples is a main-off: values'
+// MAIN_OFF_DEBOUNCE_SAMPLES, which carstate counts the same way.
+#define MAZDA_MAIN_OFF_DEBOUNCE 10U
 
 // The M1 angle frame on 0x243 (zoompilot-research eps_angle/spec22/protocol_m1.md, opendbc car/mazda/angle.py)
 #define MAZDA_ANGLE_REQ_ZERO     0x800U  // LKAS_REQUEST held at zero torque
@@ -98,6 +116,43 @@ static bool mazda_mrcc_off_msg_valid(const CANPacket_t *msg) {
          (msg->data[1] == 0x81U) && (msg->data[2] == 0xfeU) &&
          ((msg->data[3] & 0xc3U) == 0xc0U) && (msg->data[4] == 0x00U) &&
          (msg->data[5] == 0x00U) && (msg->data[6] == 0x00U) && (msg->data[7] == 0x00U);
+}
+
+// Radar teardown: replaced-radar frames must be one of the stock captures (mazdacan.py): every byte
+// pinned, and on the tracks only the counter nibble in byte 7 free. The 0x499 static frame has one
+// capture per radar generation; the controller picks the dialect.
+typedef struct {
+  unsigned int addr;
+  uint8_t data[8];
+  uint8_t last_byte_mask;
+} MazdaRadarCapture;
+
+static bool mazda_radar_capture_msg_valid(const CANPacket_t *msg) {
+  static const MazdaRadarCapture MAZDA_RADAR_CAPTURES[] = {
+    {MAZDA_RADAR_STATIC,  {0x00U, 0x08U, 0xc0U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U}, 0xffU},  // 2022 family
+    {MAZDA_RADAR_STATIC,  {0x00U, 0x98U, 0x40U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U}, 0xffU},  // G46L
+    {MAZDA_RADAR_TRACK_1, {0xffU, 0xf7U, 0xfeU, 0xfeU, 0x1fU, 0xc0U, 0x00U, 0x80U}, 0xf0U},
+    {MAZDA_RADAR_TRACK_2, {0xffU, 0xf7U, 0xfeU, 0xfeU, 0x1fU, 0xc7U, 0x8cU, 0x80U}, 0xf0U},
+    {MAZDA_RADAR_TRACK_3, {0xffU, 0xf7U, 0xfeU, 0xfeU, 0x1fU, 0xc0U, 0x00U, 0x00U}, 0xf0U},
+    {MAZDA_RADAR_TRACK_4, {0xffU, 0xf7U, 0xfeU, 0xfeU, 0x1fU, 0xc0U, 0x00U, 0x00U}, 0xf0U},
+    {MAZDA_RADAR_TRACK_5, {0xffU, 0xf7U, 0xfeU, 0x7fU, 0xfbU, 0xffU, 0x3fU, 0xc0U}, 0xf0U},
+    {MAZDA_RADAR_TRACK_6, {0xffU, 0xf7U, 0xfeU, 0x7fU, 0xfbU, 0xffU, 0x3fU, 0xc0U}, 0xf0U},
+  };
+
+  bool valid = false;
+
+  for (unsigned int i = 0U; i < (sizeof(MAZDA_RADAR_CAPTURES) / sizeof(MazdaRadarCapture)); i++) {
+    const MazdaRadarCapture *capture = &MAZDA_RADAR_CAPTURES[i];
+    if (capture->addr == msg->addr) {
+      bool match = (msg->data[7] & capture->last_byte_mask) == capture->data[7];
+      for (int j = 0; j < 7; j++) {
+        match = match && (msg->data[j] == capture->data[j]);
+      }
+      valid = valid || match;
+    }
+  }
+
+  return valid;
 }
 
 // CRZ_INFO's checksum, as the radar computes it: 0xFF minus the byte sum, without the STOPPING and
@@ -326,8 +381,9 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
     update_sample(&safety.torque_driver, torque_driver_new);
   }
 
-  // enter controls on rising edge of ACC, exit controls on ACC off
-  if (msg_matches(msg, MAZDA_CRZ_CTRL, MAZDA_MAIN)) {
+  // enter controls on rising edge of ACC, exit controls on ACC off. Under the radar teardown the
+  // radar's CRZ_CTRL is gone and PEDALS carries cruise (below).
+  if (!safety_setup.mazda_longitudinal && msg_matches(msg, MAZDA_CRZ_CTRL, MAZDA_MAIN)) {
     bool cruise_engaged = GET_BIT(msg, 3U);
     pcm_cruise_check(cruise_engaged);
     // With the TJA button owning lateral, MRCC no longer drives the MADS main edge: its
@@ -346,6 +402,20 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
     safety.mads_button_press = lateral_button ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
   }
 
+  if (msg_matches(msg, MAZDA_CRZ_BTNS, MAZDA_MAIN) && safety_setup.mazda_longitudinal) {
+    // A physical cancel press always exits controls.
+    if (GET_BIT(msg, 0U)) {
+      exit_controls();
+    }
+    // Record SET/RES intent for the engagement qualifier below.
+    if (GET_BIT(msg, 2U) || GET_BIT(msg, 4U) || GET_BIT(msg, 5U)) {
+      safety.mazda_engage_btn_frames = MAZDA_ENGAGE_BTN_WINDOW;
+    } else if (safety.mazda_engage_btn_frames > 0U) {
+      safety.mazda_engage_btn_frames -= 1U;
+    } else {
+    }
+  }
+
   if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {
     safety.gas_pressed = (msg->data[4] | (msg->data[5] & 0xF0U)) != 0U;
   }
@@ -355,6 +425,40 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
     // The live MRCC arm from the body's own PEDALS bits, the sample mrcc_armed_raw reads, so the
     // MRCC-off exception opens on the frame the controller first sends (CRZ_CTRL lags it).
     safety.mazda_acc_armed = GET_BIT(msg, 2U) || GET_BIT(msg, 3U);
+    if (safety_setup.mazda_longitudinal) {
+      // Derive cruise state from PEDALS after radar teardown.
+      bool cruise_engaged = GET_BIT(msg, 3U);
+      bool brake_free = !safety.brake_pressed && !safety.brake_pressed_prev;
+
+      // Main mirrors carstate's cruise_available sample for sample: a main that falls on one side
+      // only steers MADS into rejected frames.
+      if (safety_setup.mazda_tja_button) {
+        // the button is the lateral switch; MRCC is cruise only
+      } else if (safety.mazda_acc_armed) {
+        // The radar takeover gates cruise (controls_allowed below), never main.
+        safety.acc_main_on = true;
+        safety.mazda_main_off_samples = 0U;
+      } else {
+        if (safety.mazda_main_off_samples < MAZDA_MAIN_OFF_DEBOUNCE) {
+          safety.mazda_main_off_samples += 1U;
+        }
+        if (safety.mazda_main_off_samples >= MAZDA_MAIN_OFF_DEBOUNCE) {
+          safety.acc_main_on = false;
+        }
+      }
+
+      if (safety.mazda_acc_armed || safety.cruise_engaged_prev || brake_free) {
+        // Require recent SET/RES intent on the engaged edge; ACC_ACTIVE alone may acknowledge
+        // synthetic traffic rather than a driver request.
+        if (cruise_engaged && !safety.cruise_engaged_prev && (safety.mazda_engage_btn_frames > 0U)) {
+          enter_controls();
+        }
+        if (!cruise_engaged) {
+          exit_controls();
+        }
+        safety.cruise_engaged_prev = cruise_engaged;
+      }
+    }
   }
 }
 
@@ -522,13 +626,59 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
   // Radar race: openpilot's CRZ_INFO is only the accel request mazda_race_build splices into the
   // radar's own frame. The panda never sends it as is (the race slot holds it), and the splice
   // happens only while longitudinal is allowed.
-  if (msg_matches(msg, MAZDA_CRZ_INFO, MAZDA_MAIN)) {
+  if (!safety_setup.mazda_longitudinal && msg_matches(msg, MAZDA_CRZ_INFO, MAZDA_MAIN)) {
     const int accel = mazda_crz_info_accel(msg);
     // parked calibration: any request in range, since only frames the radar marks inactive race
     // (mazda_race_build), and the PCM executes none of those
     const bool probe = safety_setup.mazda_race_probe && !safety.vehicle_moving &&
                        !safety_max_limit_check(accel, MAZDA_LONG_LIMITS.max_accel, MAZDA_LONG_LIMITS.min_accel);
     if (!probe && longitudinal_accel_checks(accel, MAZDA_LONG_LIMITS)) {
+      tx = false;
+    }
+  }
+
+  // Radar teardown: longitudinal replaces the radar's frames on both sides of the harness. The
+  // teardown TX list admits them on the main and the camera bus only, and the same checks apply on both.
+  if (safety_setup.mazda_longitudinal && (msg->addr == MAZDA_CRZ_INFO)) {
+    // Allow byte-exact stock standby patterns with the raw 8190 command sentinel.
+    bool stock_standby = (msg->data[0] == 0x01U) && (msg->data[1] == 0xffU) &&
+                         (msg->data[2] == 0xe3U) && (msg->data[3] == 0xffU) &&
+                         ((msg->data[4] & 0xfbU) == 0xc0U) &&
+                         ((msg->data[5] & 0x7fU) == 0x00U) &&
+                         ((msg->data[6] & 0xf0U) == 0x00U) &&
+                         (msg->data[7] == ((0xffU - ((msg->data[0] + msg->data[1] + msg->data[2] + msg->data[3] +
+                                                     msg->data[4] + msg->data[5] + msg->data[6]) & 0xffU)) & 0xffU));
+    if (!stock_standby && longitudinal_accel_checks(mazda_crz_info_accel(msg), MAZDA_LONG_LIMITS)) {
+      tx = false;
+    }
+
+    // ACC_ACTIVE requires prior controls permission established from the physical SET edge.
+    bool acc_active = GET_BIT(msg, MAZDA_CRZ_INFO_ACC_ACTIVE_BIT);
+    if (!safety.controls_allowed && acc_active) {
+      tx = false;
+    }
+  }
+
+  if (safety_setup.mazda_longitudinal && (msg->addr == MAZDA_CRZ_CTRL)) {
+    bool cruise_active = GET_BIT(msg, 3U);
+    if (!safety.controls_allowed && cruise_active) {
+      tx = false;
+    }
+  }
+
+  bool radar_frame = (msg->addr == MAZDA_RADAR_STATIC) || ((msg->addr >= MAZDA_RADAR_TRACK_1) && (msg->addr <= MAZDA_RADAR_TRACK_6));
+  if (safety_setup.mazda_longitudinal && radar_frame) {
+    if (!mazda_radar_capture_msg_valid(msg)) {
+      tx = false;
+    }
+  }
+
+  if (safety_setup.mazda_longitudinal && msg_matches(msg, MAZDA_RADAR_UDS, MAZDA_MAIN)) {
+    // Allow tester-present and default/programming session control only.
+    bool tester_present = (msg->data[0] == 0x02U) && (msg->data[1] == 0x3eU) && (msg->data[2] == 0x80U);
+    bool session_control = (msg->data[0] == 0x02U) && (msg->data[1] == 0x10U) &&
+                           ((msg->data[2] == 0x01U) || (msg->data[2] == 0x02U));
+    if (!tester_present && !session_control) {
       tx = false;
     }
   }
@@ -723,6 +873,13 @@ static bool mazda_fwd_hook(int bus_num, int addr) {
   {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
   {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
 
+// Radar teardown: everything but CRZ_CTRL, which intentionally disappears after the teardown.
+#define MAZDA_LONG_RX_CHECKS \
+  {.msg = {{MAZDA_CRZ_BTNS,     0, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+  {.msg = {{MAZDA_STEER_TORQUE, 0, 8, 83U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+  {.msg = {{MAZDA_ENGINE_DATA,  0, 8, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}}, \
+  {.msg = {{MAZDA_PEDALS,       0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+
 #define MAZDA_RACE_RX_CHECKS \
   {.msg = {{MAZDA_CRZ_INFO,     0, 8, 50U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
 
@@ -746,8 +903,42 @@ static safety_config mazda_init(uint16_t param) {
     {MAZDA_CRZ_INFO, 0, 8, .check_relay = false},
   };
 
+  // Radar teardown: replaced-radar addresses omit relay checks because the radar remains live
+  // during boot and hand-back. carstate enforces single ownership instead.
+  static const CanMsg MAZDA_LONG_TX_MSGS[] = {
+    MAZDA_COMMON_TX_MSGS
+    {MAZDA_CRZ_INFO, 0, 8, .check_relay = false},
+    {MAZDA_CRZ_CTRL, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_STATIC, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_1, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_2, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_3, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_4, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_5, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_6, 0, 8, .check_relay = false},
+    {MAZDA_RADAR_UDS, 0, 8, .check_relay = false},
+    {MAZDA_CRZ_INFO, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_CRZ_CTRL, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_STATIC, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_1, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_2, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_3, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_4, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_5, MAZDA_CAM, 8, .check_relay = false},
+    {MAZDA_RADAR_TRACK_6, MAZDA_CAM, 8, .check_relay = false},
+  };
+
   static const RxCheck mazda_rx_checks[] = {
     MAZDA_COMMON_RX_CHECKS
+  };
+
+  static const RxCheck mazda_long_rx_checks[] = {
+    MAZDA_LONG_RX_CHECKS
+  };
+
+  static const RxCheck mazda_long_angle_rx_checks[] = {
+    MAZDA_LONG_RX_CHECKS
+    MAZDA_ANGLE_RX_CHECKS
   };
 
   // The radar's own CRZ_INFO must stay alive and intact: it is the frame the race copies.
@@ -768,7 +959,11 @@ static safety_config mazda_init(uint16_t param) {
     MAZDA_ANGLE_RX_CHECKS
   };
 
-  safety_setup.mazda_radar_race = GET_FLAG(param, MAZDA_PARAM_RADAR_RACE);
+  // the two longitudinal modes exclude each other: with both bits set neither runs
+  const bool radar_race = GET_FLAG(param, MAZDA_PARAM_RADAR_RACE);
+  const bool longitudinal = GET_FLAG(param, MAZDA_PARAM_LONG);
+  safety_setup.mazda_radar_race = radar_race && !longitudinal;
+  safety_setup.mazda_longitudinal = longitudinal && !radar_race;
   safety_setup.mazda_pcm_hold = GET_FLAG(param, MAZDA_PARAM_PCM_HOLD);
   safety_setup.mazda_race_probe = GET_FLAG(param, MAZDA_PARAM_RACE_PROBE);
   safety_setup.mazda_eps_hw = GET_FLAG(param, MAZDA_PARAM_EPS_HW);
@@ -776,7 +971,11 @@ static safety_config mazda_init(uint16_t param) {
   safety_setup.mazda_angle = GET_FLAG(param, MAZDA_PARAM_ANGLE);
 
   safety_config ret = BUILD_SAFETY_CFG(mazda_rx_checks, MAZDA_TX_MSGS);
-  if (safety_setup.mazda_radar_race && safety_setup.mazda_angle) {
+  if (safety_setup.mazda_longitudinal && safety_setup.mazda_angle) {
+    ret = BUILD_SAFETY_CFG(mazda_long_angle_rx_checks, MAZDA_LONG_TX_MSGS);
+  } else if (safety_setup.mazda_longitudinal) {
+    ret = BUILD_SAFETY_CFG(mazda_long_rx_checks, MAZDA_LONG_TX_MSGS);
+  } else if (safety_setup.mazda_radar_race && safety_setup.mazda_angle) {
     ret = BUILD_SAFETY_CFG(mazda_race_angle_rx_checks, MAZDA_RACE_TX_MSGS);
   } else if (safety_setup.mazda_radar_race) {
     ret = BUILD_SAFETY_CFG(mazda_race_rx_checks, MAZDA_RACE_TX_MSGS);

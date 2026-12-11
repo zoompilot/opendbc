@@ -9,16 +9,20 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.mazda import angle_legacy, eps_model, mazdacan
-from opendbc.car.mazda.longitudinal import AccelShaper, StandstillHold
+from opendbc.car.mazda.longitudinal import AccelShaper, LeadIcon, StandstillHold
+from opendbc.car.mazda.radar_session import RadarSessionManager, RadarSessionState
 from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
 from opendbc.sunnypilot.car.mazda.icbm import IntelligentCruiseButtonManagementInterface
 from opendbc.sunnypilot.car.mazda.mads import MadsCarController
+from opendbc.sunnypilot.car.stock_ecu import StockEcuState
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 # The alert frame's cadence.
 HUD_ALERT_FRAMES = 50
+# Radar teardown: the stand-in radar frames go to both consumers; panda does not forward locally generated frames.
+LONG_BUSES = (0, 2)
 CANCEL_SETTLE_FRAMES = int(CarControllerParams.CANCEL_SETTLE_T / DT_CTRL)
 # The dash hands-on-wheel frame waits this long after lateral or cruise comes on: the driver is
 # on the button, and the EPS-standby banner (1.8 s) can outlive the block that raised it.
@@ -80,6 +84,12 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.standstill_hold = StandstillHold()
     self.accel_last = 0.
     self.dash_steer_warning = DashSteerWarning()
+    # Radar teardown (MazdaFlags.RADAR_TEARDOWN): the radar's UDS session and the frames that stand in for it.
+    self.radar_teardown = bool(CP.flags & MazdaFlags.RADAR_TEARDOWN) and CP.openpilotLongitudinalControl
+    self.g46l = bool(CP.flags & MazdaFlags.G46L_RADAR)
+    self.radar_counter = 0
+    self.radar_session = RadarSessionManager()
+    self.lead_icon = LeadIcon()
     self.dash_warning_on_bus = False
     # The angle EPS (angle.py): 0x243 carries M1 angle frames only, never a torque request. The older firmware pairs' path on
     # top of angle.AngleSender's (angle_legacy), which a THIN_FIRMWARES pair gets as it is.
@@ -149,7 +159,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.angle_sender is not None:
       apply_torque = 0
 
-    if CC.cruiseControl.cancel:
+    # Under the radar teardown, do not cancel a stock MRCC engagement while the stock radar still owns the bus.
+    stock_mrcc_owns_cruise = self.radar_teardown and not CS.radar_was_silenced
+    if CC.cruiseControl.cancel and not stock_mrcc_owns_cruise:
       # A CANCEL landing with cruise already off is the stock main-off. The car answers its own
       # cancels (brake, the wheel button) 60 to 90 ms after openpilot disengages on them, and the
       # request falls with cruise; upstream waited 70 ms for the brake only. Wait it out for all.
@@ -160,18 +172,21 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
         can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.CANCEL))
     else:
       self.cancel_counter = 0
-      # RES releases the standstill hold, which stock MRCC owns in both longitudinal modes (under the
-      # radar race the panda keeps the radar's command while it holds).
-      if CC.cruiseControl.resume and self.frame % 5 == 0:
+      # RES releases the standstill hold, which stock MRCC owns under stock longitudinal and the radar
+      # race (there the panda keeps the radar's command while it holds). Under the radar teardown the
+      # hold is released in-protocol and ICBM owns CRZ_BTNS.
+      if CC.cruiseControl.resume and not self.radar_teardown and self.frame % 5 == 0:
         can_sends.append(mazdacan.create_button_cmd(self.packer, self.CP, CS.crz_btns_counter, Buttons.RESUME))
 
-    can_sends.extend(self.update_mrcc_cleanup(CC, CC_SP, CS))
+    can_sends.extend(self.update_mrcc_cleanup(CC, CC_SP, CS, self.handback_active))
 
     self.apply_torque_last = apply_torque
     settled = eps_model.steady_delivered(apply_torque, speed_kph)
     self.command_last = settled * fade if boosting else settled
 
-    if self.CP.openpilotLongitudinalControl:
+    if self.radar_teardown:
+      can_sends.extend(self.update_teardown(CC, CC_SP, CS))
+    elif self.CP.openpilotLongitudinalControl:
       can_sends.extend(self.update_longitudinal(CC, CS))
 
     can_sends.extend(self.update_hud(CC, CC_SP, CS))
@@ -231,7 +246,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     steer_required = steer_required and CS.lkas_allowed_speed and CS.hud_fitted
     steer_required = self.dash_steer_warning.update(self.frame, steer_required, CC.latActive, CC.enabled,
                                                     CS.out.brakePressed)
-    white = self.update_white_hud(CC, CC_SP, CS)
+    white = self.update_white_hud(CC, CC_SP, CS, self.handback_active)
 
     # Preserve the normal 2 Hz cadence; the exception is the immediate withdraw of anything
     # the last frame asserted.
@@ -241,6 +256,86 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       self.dash_warning_on_bus = steer_required
       return [self.white_hud_frame(CS, alert, white)]
     return []
+
+  @property
+  def handback_active(self) -> bool:
+    """The radar teardown's ordered hand-back is under way or done (MADS cleanup and the white wheel wait it out)."""
+    return self.radar_teardown and self.radar_session.handback_active
+
+  @property
+  def stock_ecu_state(self):
+    """The stock ECU transition contract (opendbc/sunnypilot/car/stock_ecu.py): card reads this one
+    name and nothing brand-specific. NOT_NEEDED unless the radar teardown silences the radar."""
+    return self.radar_session.status if self.radar_teardown else StockEcuState.NOT_NEEDED
+
+  def update_teardown(self, CC, CC_SP, CS):
+    """Radar teardown: silence the radar over UDS (radar_session.py) and stand in for it on both sides
+    of the harness: CRZ_INFO with openpilot's accel and the standstill bits, CRZ_CTRL with the
+    engagement, gap and lead the dash shows, and the radar's static and empty track frames."""
+    can_sends = []
+
+    # Start takeover only after the FSC boot check and any stock engagement have ended.
+    stock_radar_alive = CS.stock_radar_alive
+    stock_engaged = stock_radar_alive and CS.cruise_enabled
+    bus_healthy = CS.radar_bus_healthy
+    # carstate's guard from the previous frame is the ownership the engagement path sees
+    session_state = self.radar_session.update(CS.fsc_settled, stock_radar_alive, CC_SP.stockEcuHandBack,
+                                              standstill=CS.out.standstill,
+                                              session_refused=CS.radar_session_refused,
+                                              stock_radar_gone=CS.stock_radar_gone,
+                                              bus_healthy=bus_healthy and CS.out.canValid,
+                                              frame=self.frame,
+                                              stock_engaged=stock_engaged, owned=CS.radar_owned)
+    # Continue synthetic radar frames through hand-back to avoid a camera-visible gap.
+    radar_master = self.radar_session.replacement_active
+
+    if self.radar_session.diagnostic_message is not None:
+      can_sends.append(self.radar_session.diagnostic_message)
+
+    stopping = CC.actuators.longControlState == LongCtrlState.stopping
+    # Engaged bits follow CC.enabled. Gas is an override, not a disengagement.
+    control_ready = self.radar_session.control_active and bus_healthy and CS.out.canValid
+    long_engaged = CC.enabled and control_ready
+    long_active = CC.longActive and control_ready
+    sm = self.standstill_hold
+    sm.update(long_engaged, stopping, CS.out.standstill, CC.actuators.accel, CS.body_hold,
+              gas_pressed=CS.out.gasPressed, v_ego=CS.out.vEgo)
+
+    accel = self.accel_shaper.update(long_active, CC.actuators.accel, self.accel_last, sm, CS.out.standstill,
+                                     CS.body_hold, CS.out.vEgoRaw, CS.friction_braking)
+    self.accel_last = accel
+    lead_shown = self.lead_icon.update(CC.hudControl.leadVisible)
+
+    if radar_master and self.frame % CarControllerParams.RADAR_STEP == 0:
+      for bus in LONG_BUSES:
+        can_sends.extend(mazdacan.create_radar_frames(bus, self.radar_counter, g46l=self.g46l))
+      self.radar_counter += 1
+
+    if radar_master and self.frame % CarControllerParams.LONG_STEP == 0:
+      # Preserve the driver's main-switch state through restoration without advertising
+      # openpilot engagement. CarState's public availability is already revoked.
+      acc_available = CS.cruise_available if session_state == RadarSessionState.HANDBACK and bus_healthy else \
+                      CS.out.cruiseState.available and control_ready
+      # Mirror the driver's distance setting on the dash; stock shows 2 bars by default.
+      # leadDistanceBars counts up, 1 closest to 3 farthest, and DISTANCE_SETTING counts down
+      # from 4 bars, so the cluster lights 5 - DISTANCE_SETTING bars.
+      bars = int(CC.hudControl.leadDistanceBars) or 2
+      gap = (5 - bars) if (long_engaged or acc_available) else 0
+      acc_active_2 = sm.acc_active_2 if long_engaged else False
+      # Show the vision lead on the dash with stock's distance bucket: 3 behind a stopped lead,
+      # 2 while following. The tracks stay empty.
+      lead_distance = (3 if CS.out.standstill else 2) if lead_shown else 0
+      for bus in LONG_BUSES:
+        can_sends.append(mazdacan.create_acc_command(self.packer, bus, self.long_counter, accel,
+                                                     long_active=long_engaged, acc_available=acc_available,
+                                                     brake_pressed=CS.out.brakePressed,
+                                                     stopping=sm.stop_bits, resume_unlatching=sm.resume_unlatching))
+        can_sends.append(mazdacan.create_crz_ctrl(self.packer, bus, long_engaged, acc_available, gap, acc_active_2,
+                                                  lead_distance=lead_distance, hbc_request=CS.hbc_request,
+                                                  hands_off=self.dash_warning_on_bus))
+      self.long_counter += 1
+
+    return can_sends
 
   def update_longitudinal(self, CC, CS):
     """openpilot's request for the panda's race slot (mazda.h, mazda_race_build).
