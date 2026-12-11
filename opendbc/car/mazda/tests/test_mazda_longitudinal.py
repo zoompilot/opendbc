@@ -76,13 +76,22 @@ def test_gas_override_keeps_the_plan(cc, cs):
   sent = []
   for _ in range(100):
     sent.extend(step_long(cc, cs, long_active=False, enabled=True, long_state=OFF, gas=True, accel=0., plan_accel=-0.5,
-                          radar_accel=0.3, cruise_engaged=True, v_ego=10.))
+                          radar_accel=-0.8, cruise_engaged=True, v_ego=10.))
   assert len(frames(sent, CRZ_INFO)) == 50
   assert cc.accel_last == pytest.approx(-0.5)
   assert all(stop_bits(d) == (0, 0, 0) for d in frames(sent, CRZ_INFO))
   # the gas ends: openpilot's own request picks up from the plan's, not the radar's
-  step_long(cc, cs, accel=-0.5, cruise_engaged=True, v_ego=10.)
+  step_long(cc, cs, accel=-0.5, radar_accel=-0.8, cruise_engaged=True, v_ego=10.)
   assert cc.accel_last == pytest.approx(-0.5)
+
+
+@pytest.mark.parametrize("plan, radar, expected", [(-2.0, -0.3, -0.3), (-2.0, 0.5, 0.), (0.5, -1.0, 0.5)])
+def test_gas_override_brakes_no_harder_than_the_radar(cc, cs, plan, radar, expected):
+  """As the panda enforces (mazda.h): stock's braking envelope through a press."""
+  for _ in range(300):
+    step_long(cc, cs, long_active=False, enabled=True, long_state=OFF, gas=True, plan_accel=plan, radar_accel=radar,
+              cruise_engaged=True, v_ego=10.)
+  assert cc.accel_last == pytest.approx(expected)
 
 
 def test_radar_hold_keeps_the_radars_command(cc, cs):
