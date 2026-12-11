@@ -86,6 +86,11 @@ class CarControllerParams:
   RACE_LOST_WINDOW_T = 1.0     # s
   RACE_LOST_MIN_T = 0.5        # s
   RACE_LOST_SHARE = 0.3
+  # The panda sends no race frame under gas, so the radar's frame wins those cycles and the echo
+  # shows it until RACE_GAS_SETTLE_T after the gas ends (echo lag plus a PCM sample). Those echoes
+  # are not counted: a foot resting on the pedal flickered PEDAL_GAS 0/4 every 50-150 ms and the
+  # trailing echoes alone reached the share (route 7c735af5fce56485/00000260 t+323).
+  RACE_GAS_SETTLE_T = 0.2      # s
 
   CAM_LANEINFO_FRESH_T = 1.5   # longer than one ~2 Hz CAM_LANEINFO period
 

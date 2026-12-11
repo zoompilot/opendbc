@@ -26,6 +26,7 @@ STEER_REFUSED_ALERT_FRAMES = round(CarControllerParams.STEER_REFUSED_ALERT_T / D
 RACE_ECHO_WINDOW_FRAMES = round(CarControllerParams.RACE_ECHO_WINDOW_T / DT_CTRL)
 RACE_LOST_WINDOW_FRAMES = round(CarControllerParams.RACE_LOST_WINDOW_T / DT_CTRL)
 RACE_LOST_MIN_FRAMES = round(CarControllerParams.RACE_LOST_MIN_T / DT_CTRL)
+RACE_GAS_SETTLE_FRAMES = round(CarControllerParams.RACE_GAS_SETTLE_T / DT_CTRL)
 
 # EPB.HOLD_STATE once the body ECU has taken the standstill hold
 HOLD_STATE_HOLDING = 3
@@ -111,6 +112,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.race_frames_this_update: list[float] = []
     self.race_accels: deque[list[float]] = deque(maxlen=RACE_ECHO_WINDOW_FRAMES + 1)
     self.race_misses: deque[bool] = deque(maxlen=RACE_LOST_WINDOW_FRAMES)
+    self.race_gas_off_frames = RACE_GAS_SETTLE_FRAMES
     # The camera's last CAM_LANEINFO payload and its staleness, latched by the interface.
     self.cam_laneinfo_raw: bytes | None = None
     self.cam_laneinfo_stale_frames = CAM_LANEINFO_FRESH_FRAMES
@@ -149,11 +151,12 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
   def cam_laneinfo_live(self) -> bool:
     return self.cam_laneinfo_raw is not None and self.cam_laneinfo_stale_frames < CAM_LANEINFO_FRESH_FRAMES
 
-  def update_race(self, cp) -> bool:
+  def update_race(self, cp, gas_pressed: bool) -> bool:
     """The live radar's CRZ_INFO, and whether the PCM still takes the race frames: True once its
     0x21F echo has matched none of the race frames sent in its window on RACE_LOST_SHARE of the
     recent racing frames, or it latched its radar-cruise inhibit. The echo is what the PCM accepted, so a radar frame that
-    beat ours shows up here whatever the reason."""
+    beat ours shows up here whatever the reason, except under gas and for RACE_GAS_SETTLE_T after,
+    when the panda sent none and the radar's frame won by design."""
     info = cp.vl["CRZ_INFO"]
     self.radar_accel = info["ACCEL_CMD"]
     self.radar_acc_active = info["ACC_ACTIVE"] == 1
@@ -165,10 +168,11 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     echo = events["ACCEL_CMD_ECHO"]
     racing = any(self.race_accels)
     matched = any(abs(echo - accel) <= CarControllerParams.RACE_ECHO_TOL for frame in self.race_accels for accel in frame)
-    if racing:
-      self.race_misses.append(not matched)
-    else:
+    self.race_gas_off_frames = 0 if gas_pressed else min(self.race_gas_off_frames + 1, RACE_GAS_SETTLE_FRAMES)
+    if not racing:
       self.race_misses.clear()
+    elif self.race_gas_off_frames >= RACE_GAS_SETTLE_FRAMES:
+      self.race_misses.append(not matched)
     lost = len(self.race_misses) >= RACE_LOST_MIN_FRAMES and \
            sum(self.race_misses) >= CarControllerParams.RACE_LOST_SHARE * len(self.race_misses)
     return events["CRUISE_INHIBIT"] == 1 or lost
@@ -325,7 +329,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Under the radar race the radar holds the car at a stop and openpilot's RES press releases it,
     # so the hold is the cruise standstill. PEDALS.STANDSTILL means wheels stopped, not ACC hold.
     if self.CP.openpilotLongitudinalControl:
-      ret.accFaulted = self.update_race(cp)
+      ret.accFaulted = self.update_race(cp, ret.gasPressed)
       ret.cruiseState.standstill = self.radar_hold and ret.standstill
     else:
       ret.cruiseState.standstill = cp.vl["PEDALS"]["STANDSTILL"] == 1
