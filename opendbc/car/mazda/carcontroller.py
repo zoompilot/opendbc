@@ -166,7 +166,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.command_last = settled * fade if boosting else settled
 
     if self.CP.openpilotLongitudinalControl:
-      can_sends.extend(self.update_longitudinal(CC, CS))
+      can_sends.extend(self.update_longitudinal(CC, CC_SP, CS))
 
     can_sends.extend(self.update_hud(CC, CC_SP, CS))
 
@@ -235,7 +235,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       return [self.white_hud_frame(CS, alert, white)]
     return []
 
-  def update_longitudinal(self, CC, CS):
+  def update_longitudinal(self, CC, CC_SP, CS):
     """openpilot's request for the panda's race slot (mazda.h, mazda_race_build).
 
     Sent only while the radar is controlling and openpilot longitudinal is active: otherwise the
@@ -246,8 +246,16 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     hold. It answers our own release with one, and treating that as the radar taking the stop back
     restarted StandstillHold at a standstill, which held again and sent STOPPING into the launch
     (route f0ffadc70bb6477d/00000003 t+965 and t+1061).
+
+    The driver's gas does not end it. Stock MRCC keeps sending its plan through a press and the PCM
+    lets the pedal win: it drives the larger of the two demands and drops its brake request while
+    the driver's is larger (PX2G FUN_092da3bc, FUN_092fdc34). Handing the PCM to the radar for the
+    press instead swapped its command on every flicker of the pedal (route 7c735af5fce56485/00000260
+    t+320.9). So through an override the request is the plan's, as the radar's is.
     """
-    long_active = CC.longActive and CS.radar_acc_active
+    override = CC.cruiseControl.override
+    long_active = (CC.longActive or override) and CS.radar_acc_active
+    plan_accel = CC_SP.zoompilot.planAccel if override else CC.actuators.accel
     on_radar = not long_active or CS.radar_hold
     if on_radar:
       # The PCM is on the radar's command; ours picks up from it.
@@ -255,9 +263,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                         if CS.radar_acc_active else 0.
     sm = self.standstill_hold
     sm.update(long_active, CC.actuators.longControlState == LongCtrlState.stopping, CS.out.standstill,
-              CC.actuators.accel, CS.body_hold, gas_pressed=CS.out.gasPressed, v_ego=CS.out.vEgo,
+              plan_accel, CS.body_hold, gas_pressed=CS.out.gasPressed, v_ego=CS.out.vEgo,
               radar_hold=CS.radar_hold)
-    accel = self.accel_shaper.update(long_active, CC.actuators.accel, self.accel_last, sm, CS.out.standstill,
+    accel = self.accel_shaper.update(long_active, plan_accel, self.accel_last, sm, CS.out.standstill,
                                      CS.body_hold, CS.out.vEgoRaw, CS.friction_braking)
     if not on_radar:
       self.accel_last = accel

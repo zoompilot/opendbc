@@ -17,6 +17,11 @@
 #define MAZDA_PARAM_SP_TJA_BUTTON 1U
 #define MAZDA_STEER_TORQUE  0x240U
 #define MAZDA_ENGINE_DATA   0x202U
+// ENGINE_DATA PEDAL_GAS (raw 0-4095) is a press above MAZDA_GAS_PRESSED_ON and stays one down to
+// MAZDA_GAS_PRESSED_HOLD, as GAS_PRESSED_ON/HOLD in opendbc/car/mazda/values.py. A foot resting on
+// the pedal reads 4-20 and does not move the car; the lightest press that did read 52-84.
+#define MAZDA_GAS_PRESSED_ON 32U
+#define MAZDA_GAS_PRESSED_HOLD 16U
 #define MAZDA_PEDALS        0x165U
 #define MAZDA_STEER         0x082U  // steering angle sensor
 #define MAZDA_WHEEL_SPEEDS  0x215U  // the angle configs' second speed source
@@ -335,7 +340,8 @@ static void mazda_rx_hook(const CANPacket_t *msg) {
   }
 
   if (msg_matches(msg, MAZDA_ENGINE_DATA, MAZDA_MAIN)) {
-    safety.gas_pressed = (msg->data[4] | (msg->data[5] & 0xF0U)) != 0U;
+    const uint32_t gas = ((uint32_t)msg->data[4] << 4) | ((uint32_t)msg->data[5] >> 4);
+    safety.gas_pressed = safety.gas_pressed ? (gas >= MAZDA_GAS_PRESSED_HOLD) : (gas > MAZDA_GAS_PRESSED_ON);
   }
 
   if (msg_matches(msg, MAZDA_PEDALS, MAZDA_MAIN)) {
@@ -387,6 +393,20 @@ static bool mazda_angle_frame_valid(const CANPacket_t *msg) {
   valid = valid && ((mode == MAZDA_ANGLE_MODE_STANDBY) || (mode == MAZDA_ANGLE_MODE_DRIVE));
   valid = valid && (msg->data[2] == 0U) && (p7 == 0U) && (((uint32_t)msg->data[6] & 0x3FU) == 0U);
   return valid && (((~sum) & 0xFFU) == (uint32_t)msg->data[7]);
+}
+
+// The race runs while controls are allowed, through the driver's gas too. Only the PCM carries out
+// the radar's command, and like stock MRCC it arbitrates a press itself: it drives the larger of
+// the pedal's and the cruise demand, and while the pedal's is larger (or the pedal is past 90 %)
+// it clears BRAKE_REQUEST, which it also never sets above 60 % pedal (PX2G FUN_092da3bc,
+// FUN_092fdc34; PW8G FUN_0914e69a has the same calibrations). So the cruise command cannot brake
+// against the driver. Stock keeps its command in through a press (route
+// 98673c0899e64dff/0000019c t+60: pedal up to 1176, the PCM echoing the radar's -0.24 while the
+// car gained 5 km/h). Dropping the race for the press instead handed the PCM to the radar and back
+// on each flicker of a foot on the pedal, alternating two commands (route
+// 7c735af5fce56485/00000260 t+320.9).
+static bool mazda_race_allowed(void) {
+  return safety.controls_allowed;
 }
 
 static bool mazda_tx_hook(const CANPacket_t *msg) {
@@ -509,14 +529,15 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
 
   // Radar race: openpilot's CRZ_INFO is only the accel request mazda_race_build splices into the
   // radar's own frame. The panda never sends it as is (the race slot holds it), and the splice
-  // happens only while longitudinal is allowed.
+  // happens only while controls are allowed (mazda_race_allowed).
   if (msg_matches(msg, MAZDA_CRZ_INFO, MAZDA_MAIN)) {
     const int accel = mazda_crz_info_accel(msg);
+    const bool in_range = !safety_max_limit_check(accel, MAZDA_LONG_LIMITS.max_accel, MAZDA_LONG_LIMITS.min_accel);
     // parked calibration: any request in range, since only frames the radar marks inactive race
     // (mazda_race_build), and the PCM executes none of those
-    const bool probe = safety_setup.mazda_race_probe && !safety.vehicle_moving &&
-                       !safety_max_limit_check(accel, MAZDA_LONG_LIMITS.max_accel, MAZDA_LONG_LIMITS.min_accel);
-    if (!probe && longitudinal_accel_checks(accel, MAZDA_LONG_LIMITS)) {
+    const bool probe = safety_setup.mazda_race_probe && !safety.vehicle_moving && in_range;
+    const bool active = mazda_race_allowed() && in_range;
+    if (!probe && !active && (accel != MAZDA_LONG_LIMITS.inactive_accel)) {
       tx = false;
     }
   }
@@ -595,7 +616,7 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
   const bool radar_hold = radar_stop || radar_release;
   // an older request only extends the race for a while moving, and for as long as it takes stopped
   const bool extends = (op_age_us < MAZDA_RACE_HOLD_US) || !safety.vehicle_moving;
-  bool race = radar_active && get_longitudinal_allowed() && op_valid && (fresh || extends);
+  bool race = radar_active && mazda_race_allowed() && op_valid && (fresh || extends);
   if (safety_setup.mazda_race_probe) {
     // only where the PCM ignores the accel: parked with the radar's ACC off. openpilot's request
     // moves, so what the PCM echoes in 0x21F shows which frame it read and when it read none
@@ -616,7 +637,9 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
     }
     bool stopping = false;
     bool resume = false;
-    if (!radar_hold && !safety_setup.mazda_race_probe && (safety.vehicle_speed.max < MAZDA_RACE_STOP_BITS_SPEED)) {
+    // never a hold against the driver's gas
+    if (!radar_hold && !safety_setup.mazda_race_probe && !safety.gas_pressed_prev &&
+        (safety.vehicle_speed.max < MAZDA_RACE_STOP_BITS_SPEED)) {
       if (fresh) {
         stopping = op_stopping && (accel <= 0);
         resume = GET_BIT(op, MAZDA_CRZ_INFO_RESUME_BIT) && !stopping;

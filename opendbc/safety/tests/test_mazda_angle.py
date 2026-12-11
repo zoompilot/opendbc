@@ -200,6 +200,10 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
   _laneinfo_msg = tm.TestMazdaSafety._laneinfo_msg
   _user_brake_msg = tm.TestMazdaSafety._user_brake_msg
   _user_gas_msg = tm.TestMazdaSafety._user_gas_msg
+  GAS_PRESSED_THRESHOLD = tm.TestMazdaSafety.GAS_PRESSED_THRESHOLD
+  GAS_PRESSED_HOLD = tm.TestMazdaSafety.GAS_PRESSED_HOLD
+  test_gas_pressed_bits = tm.TestMazdaSafety.test_gas_pressed_bits
+  test_gas_pressed_hold = tm.TestMazdaSafety.test_gas_pressed_hold
   _pcm_status_msg = tm.TestMazdaSafety._pcm_status_msg
   _button_msg = tm.TestMazdaSafety._button_msg
   test_buttons = tm.TestMazdaSafety.test_buttons

@@ -84,8 +84,7 @@ class CarControllerParams:
   # PX2G-188K2-F freeze, route 21d103861daeed11/163; PXFG-188K2-C reads stale for up to 0.2 s).
   # 17 race drives on five PCMs took the radar's command only under gas, at cruise-off and as the
   # race starts, so neither is counted until RACE_SETTLE_T after the gas or the race's start: the
-  # panda sends no race frame under gas and the echo trails it by up to 110 ms. A foot resting on
-  # the pedal flickered PEDAL_GAS 0/4 every 50-150 ms (route 7c735af5fce56485/00000260 t+323).
+  # panda sends no race frame under gas and the echo trails it by up to 110 ms.
   RACE_ECHO_TOL = 0.1             # m/s2
   RACE_ECHO_WINDOW_T = 0.15       # s
   RACE_RADAR_TAKEN = 5            # echo frames
@@ -374,6 +373,17 @@ STEER_TO_ZERO_PLATFORMS = frozenset({CAR.MAZDA_CX5_2022, CAR.MAZDA_CX8_2023})
 
 # The 2016.5-era radar an EPS-swapped older body can keep: no tracks on bus 0, one static frame
 # (docs/zoompilot/mazda-longitudinal.md). Stored unpadded and matched with nulls stripped.
+# ENGINE_DATA PEDAL_GAS (raw 0-4095) is a press above GAS_PRESSED_ON and stays one down to
+# GAS_PRESSED_HOLD; the panda's MAZDA_GAS_PRESSED_ON/HOLD (safety/modes/mazda.h) are the same values,
+# so openpilot's override and the race's handover to the radar switch on the same frame. A foot
+# resting on the pedal read 4-20 and flickered 0/nonzero every 50-150 ms without moving the car (route
+# 98673c0899e64dff/00000194 t+301 at 88 km/h, 30 flips in 6 s; 7c735af5fce56485/00000260 t+319);
+# counted as presses, each flip handed the PCM to the radar's command for a sample. The lightest press
+# that moved the car read 52-84 (98673c0899e64dff/00000195 t+216). Light presses hover around 30-60,
+# so the hold keeps one from flickering at the threshold.
+GAS_PRESSED_ON = 32
+GAS_PRESSED_HOLD = 16
+
 # Engine (PCM) parts known to be Denso, which check every CRZ_INFO as it arrives: the race needs no
 # bus hold on them (MazdaSafetyFlags.PCM_HOLD). Only PW8G is confirmed (its plaintext image); every
 # other part gets the hold, which costs a Denso only bus time.

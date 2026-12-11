@@ -47,10 +47,9 @@ def test_request_carries_the_shaped_command(cc, cs):
 
 
 @pytest.mark.parametrize("kwargs", [
-  dict(long_active=False, enabled=True, long_state=OFF, gas=True),  # gas override: the radar's command goes through
   dict(radar_acc_active=False),                                     # the radar is not controlling: nothing to race
   dict(long_active=False, enabled=False, long_state=OFF),           # openpilot disengaged
-], ids=["gas_override", "radar_idle", "disengaged"])
+], ids=["radar_idle", "disengaged"])
 def test_no_request_unless_racing(cc, cs, kwargs):
   """The panda drops a request older than three radar frames, so not sending is how the radar's
   own command comes back."""
@@ -69,12 +68,21 @@ def test_takeover_starts_from_the_radars_command(cc, cs):
   assert cc.accel_last == pytest.approx(-1.5 + CarControllerParams.ACCEL_WINDUP_LIMIT, abs=1e-6)
 
 
-def test_gas_override_hands_back_to_the_radar(cc, cs):
+def test_gas_override_keeps_the_plan(cc, cs):
+  """Through the driver's gas the request is the plan's, as stock MRCC keeps its own in: the PCM
+  lets the pedal win, and the radar's command never gets the PCM for the press."""
   for _ in range(100):
-    step_long(cc, cs, accel=-2.0, cruise_engaged=True)
-  # the driver presses the gas: the radar's command is the PCM's now, and the next takeover starts there
-  step_long(cc, cs, long_active=False, enabled=True, long_state=OFF, gas=True, radar_accel=0.3, cruise_engaged=True)
-  assert cc.accel_last == pytest.approx(0.3)
+    step_long(cc, cs, accel=-2.0, cruise_engaged=True, v_ego=10.)
+  sent = []
+  for _ in range(100):
+    sent.extend(step_long(cc, cs, long_active=False, enabled=True, long_state=OFF, gas=True, accel=0., plan_accel=-0.5,
+                          radar_accel=0.3, cruise_engaged=True, v_ego=10.))
+  assert len(frames(sent, CRZ_INFO)) == 50
+  assert cc.accel_last == pytest.approx(-0.5)
+  assert all(stop_bits(d) == (0, 0, 0) for d in frames(sent, CRZ_INFO))
+  # the gas ends: openpilot's own request picks up from the plan's, not the radar's
+  step_long(cc, cs, accel=-0.5, cruise_engaged=True, v_ego=10.)
+  assert cc.accel_last == pytest.approx(-0.5)
 
 
 def test_radar_hold_keeps_the_radars_command(cc, cs):
@@ -143,10 +151,14 @@ def test_radar_hold_takes_the_bits_back(cc, cs):
   assert not cc.standstill_hold.holding
 
 
-def test_gas_at_a_held_stop_stops_the_request(cc, cs):
+def test_gas_at_a_held_stop_releases_the_hold(cc, cs):
   stop(cc, cs, 3.0)
-  sends = step_long(cc, cs, long_active=False, enabled=True, long_state=OFF, gas=True, standstill=True, cruise_engaged=True)
-  assert frame(sends, CRZ_INFO) is None and not cc.standstill_hold.holding
+  sent = []
+  for _ in range(4):
+    sent.extend(step_long(cc, cs, long_active=False, enabled=True, long_state=OFF, gas=True, plan_accel=0.5,
+                          standstill=True, cruise_engaged=True))
+  assert frames(sent, CRZ_INFO) and all(stop_bits(d) == (0, 0, 0) for d in frames(sent, CRZ_INFO))
+  assert not cc.standstill_hold.holding
 
 
 def test_resume_presses_res_under_the_race(cc, cs):
