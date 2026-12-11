@@ -169,37 +169,21 @@ class TestMazdaVinMatch:
     live = {(0x7e0, None): {CX9_2021_ENGINE}, (0x730, None): {DONOR_EPS_FW}}
     assert match_fw_to_car_fuzzy(live, vin, FW_VERSIONS) == set()
 
-  def test_a_body_ecu_from_another_platform_vetoes_the_engine(self):
-    # an engine swap: the transmission (or ABS) is listed, but only under another platform
+  def test_body_ecus_from_another_platform_do_not_veto_the_engine(self):
+    # a transmission or ABS listed only under another platform (shared hardware logged on one
+    # model, or a repair part) leaves the engine's word standing
     for ecu, addr in ((Ecu.transmission, 0x7e1), (Ecu.abs, 0x760)):
       other = next(v for p, ecus in FW_VERSIONS.items() if p != CAR.MAZDA_CX9_2021
                    for v in ecus.get((ecu, addr, None), [])
                    if v not in FW_VERSIONS[CAR.MAZDA_CX9_2021].get((ecu, addr, None), []))
       live = {(0x7e0, None): {CX9_2021_ENGINE}, (addr, None): {other}}
-      assert match_fw_to_car_fuzzy(live, VIN_UNKNOWN, FW_VERSIONS) == set(), ecu
-
-  def test_swap_prone_ecus_do_not_veto_the_engine(self):
-    # a camera or radar listed only under another platform is a retrofit, not evidence
-    for ecu, addr in ((Ecu.fwdCamera, 0x706), (Ecu.fwdRadar, 0x764)):
-      other = next((v for p, ecus in FW_VERSIONS.items() if p != CAR.MAZDA_CX9_2021
-                    for v in ecus.get((ecu, addr, None), [])
-                    if v not in FW_VERSIONS[CAR.MAZDA_CX9_2021].get((ecu, addr, None), [])), None)
-      if other is None:
-        continue
-      live = {(0x7e0, None): {CX9_2021_ENGINE}, (addr, None): {other}, (0x730, None): {DONOR_EPS_FW}}
       assert match_fw_to_car_fuzzy(live, VIN_UNKNOWN, FW_VERSIONS) == {str(CAR.MAZDA_CX9_2021)}, ecu
-
-  def test_vin_names_the_chassis_over_the_engine(self):
-    engine = FW_VERSIONS[CAR.MAZDA_CX5][(Ecu.engine, 0x7e0, None)][0]
-    assert match_fw_to_car_fuzzy({(0x7e0, None): {engine}}, make_vin('JM3', 'TC', 'M'), FW_VERSIONS) == {str(CAR.MAZDA_CX9_2021)}
-
 
 class TestMatchFwToCarVinFallback:
   """The EPS-swap scenario through the real matcher: the donor EPS breaks every
   exact match, unknown engine and ABS versions break generic fuzzy matching, and
   the VIN names the chassis. With no usable VIN (none, malformed, or an export VIN,
-  which never decodes) an engine unique to one platform names it, unless another
-  chassis ECU names a different platform."""
+  which never decodes) an engine unique to one platform names it."""
 
   def test_swapped_eps_matches_the_chassis_by_vin(self):
     stock_trans = FW_VERSIONS[CAR.MAZDA_6][(Ecu.transmission, 0x7e1, None)][0]

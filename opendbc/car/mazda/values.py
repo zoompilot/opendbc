@@ -336,11 +336,6 @@ def platform_from_vin(vin: str) -> str | None:
   return str(next(iter(candidates))) if len(candidates) == 1 else None
 
 
-# Swap-prone ECUs: a donor EPS, a retrofitted camera or a carried-over radar says nothing
-# about the chassis, so the engine fallback neither needs them nor lets them veto it.
-ENGINE_FALLBACK_IGNORED_ECUS = frozenset({Ecu.eps, Ecu.fwdCamera, Ecu.fwdRadar})
-
-
 def vin_names_no_model(vin: str) -> bool:
   """True when the VIN carries no model information: no VIN (all zeros, the JDM case), a
   malformed read, or an Oceania export VIN, which has no model-year field."""
@@ -359,28 +354,15 @@ def match_fw_to_car_fuzzy(live_fw_versions, vin, offline_fw_versions) -> set[str
   if not vin_names_no_model(vin):
     return set()
 
-  # Engine fallback: the engine must name exactly one platform...
+  # Engine fallback: every listed engine version belongs to one platform, so the engine alone names it.
   engine_fw = live_fw_versions.get((0x7e0, None), set())
   candidates = {platform for platform, ecus in offline_fw_versions.items()
                 if engine_fw & set(ecus.get((Ecu.engine, 0x7e0, None), []))}
   if len(candidates) != 1:
     return set()
-  candidate = next(iter(candidates))
 
-  # ...and no other chassis ECU may name a different one. Unlisted versions (dealer updates)
-  # are no evidence either way; a version listed only under other platforms is an engine swap.
-  for (ecu, addr, sub_addr) in {key for ecus in offline_fw_versions.values() for key in ecus}:
-    if ecu in ENGINE_FALLBACK_IGNORED_ECUS or ecu == Ecu.engine:
-      continue
-    live = live_fw_versions.get((addr, sub_addr), set())
-    owners = {platform for platform, ecus in offline_fw_versions.items()
-              if live & set(ecus.get((ecu, addr, sub_addr), []))}
-    if owners and candidate not in owners:
-      carlog.error(f"Engine firmware names {candidate}, but {ecu} firmware names {sorted(map(str, owners))}")
-      return set()
-
-  carlog.error(f"Fingerprinted {candidate} by engine firmware")
-  return {str(candidate)}
+  carlog.error(f"Fingerprinted {next(iter(candidates))} by engine firmware")
+  return {str(c) for c in candidates}
 
 
 FW_QUERY_CONFIG = FwQueryConfig(
