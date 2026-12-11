@@ -260,9 +260,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     press instead swapped its command on every flicker of the pedal (route 7c735af5fce56485/00000260
     t+320.9). So through an override the request is the plan's, as the radar's is.
     """
-    override = CC.cruiseControl.override
-    long_active = (CC.longActive or override) and CS.radar_acc_active
-    plan_accel = CC_SP.zoompilot.planAccel if override else CC.actuators.accel
+    long_active = CC.enabled and CS.radar_acc_active  # engaged, through a gas override too
+    accel_req = CC_SP.zoompilot.planAccel if CC.cruiseControl.override else CC.actuators.accel
     on_radar = not long_active or CS.radar_hold
     if on_radar:
       # The PCM is on the radar's command; ours picks up from it.
@@ -270,9 +269,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
                         if CS.radar_acc_active else 0.
     sm = self.standstill_hold
     sm.update(long_active, CC.actuators.longControlState == LongCtrlState.stopping, CS.out.standstill,
-              plan_accel, CS.body_hold, gas_pressed=CS.out.gasPressed, v_ego=CS.out.vEgo,
+              accel_req, CS.body_hold, gas_pressed=CS.out.gasPressed, v_ego=CS.out.vEgo,
               radar_hold=CS.radar_hold)
-    accel = self.accel_shaper.update(long_active, plan_accel, self.accel_last, sm, CS.out.standstill,
+    accel = self.accel_shaper.update(long_active, accel_req, self.accel_last, sm, CS.out.standstill,
                                      CS.body_hold, CS.out.vEgoRaw, CS.friction_braking)
     if not on_radar:
       self.accel_last = accel

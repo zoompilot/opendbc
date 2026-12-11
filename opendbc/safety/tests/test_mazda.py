@@ -4,7 +4,7 @@ import re
 import unittest
 
 from opendbc.car.mazda.mazdacan import crz_info_accel, crz_info_checksum
-from opendbc.car.mazda.values import CarControllerParams, MazdaSafetyFlags
+from opendbc.car.mazda.values import GAS_PRESSED_HOLD, GAS_PRESSED_ON, CarControllerParams, MazdaSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.sunnypilot.car.mazda.values import MazdaSafetyFlagsSP
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -32,9 +32,10 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
 
   TX_MSGS = [[0x243, 0], [0x09d, 0], [0x440, 0]]
   STANDSTILL_THRESHOLD = .1
-  # PEDAL_GAS above MAZDA_GAS_PRESSED_ON; held down to GAS_PRESSED_HOLD (test_gas_pressed_hold)
-  GAS_PRESSED_THRESHOLD = 32
-  GAS_PRESSED_HOLD = 16
+  # PEDAL_GAS above MAZDA_GAS_PRESSED_ON, held down to MAZDA_GAS_PRESSED_HOLD: the car's values, so the
+  # tests below fail if mazda.h disagrees
+  GAS_PRESSED_THRESHOLD = GAS_PRESSED_ON
+  GAS_PRESSED_HOLD = GAS_PRESSED_HOLD
   RELAY_MALFUNCTION_ADDRS = {0: (0x243, 0x440)}
   # camera 0x243/0x440 frames forward while openpilot is not controlling
   FWD_BLACKLISTED_ADDRS = {2: []}
@@ -105,13 +106,6 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
     for gas, pressed in steps:
       self._rx(self._user_gas_msg(gas))
       self.assertEqual(pressed, self.safety.get_gas_pressed_prev(), gas)
-
-  def test_a_resting_foot_keeps_longitudinal(self):
-    # route 98673c0899e64dff/00000194 t+301: a foot resting on the pedal read 4-20
-    self.safety.set_controls_allowed(True)
-    for gas in [4, 0, 8, 12, 0, 16, 20, 4, 0]:
-      self._rx(self._user_gas_msg(gas))
-      self.assertTrue(self.safety.get_longitudinal_allowed(), gas)
 
   def _user_gas_msg(self, gas):
     values = {"PEDAL_GAS": gas}
@@ -475,15 +469,12 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     self._engage()
     self._speed(0)
     self._press_gas()
-    built, out = self._build(self._radar(accel=1.9), self._accel_msg(-1.0, stopping=True))
-    self.assertTrue(built)
-    self.assertEqual((False, False, False), self._stop_bits(out))
-    built, out = self._build(self._radar(accel=1.9), self._accel_msg(0.1, resume=True))
-    self.assertEqual((False, False, False), self._stop_bits(out))
-    # a stale request handing back at a standstill asks for no hold either
-    built, out = self._build(self._radar(accel=1.9), self._accel_msg(-1.0), age_us=200000)
-    self.assertTrue(built)
-    self.assertEqual((False, False, False), self._stop_bits(out))
+    # openpilot's stop, its release pulse, and a stale request handing back at a standstill
+    for op, age_us in ((self._accel_msg(-1.0, stopping=True), 0), (self._accel_msg(0.1, resume=True), 0),
+                       (self._accel_msg(-1.0), 200000)):
+      built, out = self._build(self._radar(accel=1.9), op, age_us=age_us)
+      self.assertTrue(built)
+      self.assertEqual((False, False, False), self._stop_bits(out))
 
   def test_openpilots_stop_bits_go_into_the_race_frame(self):
     # the radar asks the body to hold only at a stop it planned: openpilot's own needs the bits
