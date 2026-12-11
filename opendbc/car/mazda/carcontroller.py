@@ -81,7 +81,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.cancel_counter = 0
     self.long_counter = 0
     self.accel_shaper = AccelShaper()
-    self.standstill_hold = StandstillHold()
+    self.standstill_hold = StandstillHold(commit_stop=not (CP.flags & MazdaFlags.RADAR_TEARDOWN))
     self.accel_last = 0.
     self.dash_steer_warning = DashSteerWarning()
     # Radar teardown (MazdaFlags.RADAR_TEARDOWN): the radar's UDS session and the frames that stand in for it.

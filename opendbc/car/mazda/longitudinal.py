@@ -83,7 +83,9 @@ class StandstillHold:
   while the plan already asks to move.
   """
 
-  def __init__(self):
+  def __init__(self, commit_stop: bool = True):
+    # The committed stop under STOP_SPEED is the race's; the radar teardown holds as develop does.
+    self.commit_stop = commit_stop
     self._reset()
 
   def _reset(self):
@@ -125,7 +127,7 @@ class StandstillHold:
       return
     # Keep STOPPING off once the plan or driver requests acceleration.
     release = gas_pressed or plan_wants_go
-    committed = v_ego < STOP_SPEED and (was_holding or plan_accel < 0.)
+    committed = self.commit_stop and v_ego < STOP_SPEED and (was_holding or plan_accel < 0.)
     self.holding = not release and (stopping or standstill or committed)
 
     if self.unlatch_frames > 0:
