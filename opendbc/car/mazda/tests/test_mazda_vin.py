@@ -134,29 +134,56 @@ class TestMazdaVinMatch:
     # the first-generation CX-5, one platform across its whole 2012-16 run
     assert match_fw_to_car_fuzzy({}, make_vin('JM3', 'KE', year_code), FW_VERSIONS) == {str(CAR.MAZDA_CX5_KE)}
 
-  def test_swap_fallback_is_export_only_and_needs_both_ecus(self):
-    both = {(0x7e0, None): {CX9_2021_ENGINE}, (0x730, None): {DONOR_EPS_FW}, (0x760, None): {UNKNOWN_ABS_FW}}
-    # an unknown WMI, no VIN or an invalid VIN never reach it
-    for vin in (make_vin('7MM', 'VA', 'P'), VIN_UNKNOWN, 'JM0TC2WLA0020238'):
-      assert match_fw_to_car_fuzzy(both, vin, FW_VERSIONS) == set(), vin
-    # a decodable WMI that names an unsupported model is authoritative
-    assert match_fw_to_car_fuzzy(both, make_vin('JM1', 'BP', 'K'), FW_VERSIONS) == set()
-    # the donor EPS alone or the engine alone is one recognized ECU
+  @pytest.mark.parametrize("vin", [VIN_UNKNOWN, 'JM0TC2WLA0020238', 'JM3KF2L50NI000042', OCEANIA_VIN])
+  @pytest.mark.parametrize("eps", [UNKNOWN_EPS_FW, DONOR_EPS_FW, None])
+  def test_engine_fallback_runs_whenever_the_vin_names_no_model(self, vin, eps):
+    # no VIN, a malformed read or an export VIN: the engine names the platform, whatever the EPS
+    live = {(0x7e0, None): {CX9_2021_ENGINE}, (0x760, None): {UNKNOWN_ABS_FW}}
+    if eps is not None:
+      live[(0x730, None)] = {eps}
+    assert match_fw_to_car_fuzzy(live, vin, FW_VERSIONS) == {str(CAR.MAZDA_CX9_2021)}
+
+  def test_engine_fallback_needs_a_known_engine(self):
     donor_only = {(0x730, None): {DONOR_EPS_FW}, (0x7e0, None): {UNKNOWN_ENGINE_FW}, (0x760, None): {UNKNOWN_ABS_FW}}
-    engine_only = {(0x7e0, None): {CX9_2021_ENGINE}, (0x730, None): {UNKNOWN_EPS_FW}, (0x760, None): {UNKNOWN_ABS_FW}}
     assert match_fw_to_car_fuzzy(donor_only, OCEANIA_VIN, FW_VERSIONS) == set()
-    assert match_fw_to_car_fuzzy(engine_only, OCEANIA_VIN, FW_VERSIONS) == set()
+    assert match_fw_to_car_fuzzy({}, VIN_UNKNOWN, FW_VERSIONS) == set()
 
-  def test_vin_names_the_chassis_over_the_engine(self):
-    engine = FW_VERSIONS[CAR.MAZDA_CX5][(Ecu.engine, 0x7e0, None)][0]
-    assert match_fw_to_car_fuzzy({(0x7e0, None): {engine}}, make_vin('JM3', 'TC', 'M'), FW_VERSIONS) == {str(CAR.MAZDA_CX9_2021)}
+  def test_every_engine_version_names_one_platform(self):
+    # the engine fallback matches on this ECU alone: a version listed under two platforms
+    # would make it ambiguous for both
+    owners = {}
+    for platform, ecus in FW_VERSIONS.items():
+      for version in ecus.get((Ecu.engine, 0x7e0, None), []):
+        owners.setdefault(version, set()).add(platform)
+    assert {v: p for v, p in owners.items() if len(p) > 1} == {}
 
+  def test_a_shared_engine_version_names_nothing(self):
+    engine = b'ZZ99-188K2-Z' + b'\x00' * 12
+    offline = {CAR.MAZDA_3: {(Ecu.engine, 0x7e0, None): [engine]}, CAR.MAZDA_6: {(Ecu.engine, 0x7e0, None): [engine]}}
+    assert match_fw_to_car_fuzzy({(0x7e0, None): {engine}}, VIN_UNKNOWN, offline) == set()
+
+  @pytest.mark.parametrize("vin", [make_vin('7MM', 'VA', 'P'), make_vin('JM1', 'BP', 'K'), make_vin('JM3', 'DM', 'N')])
+  def test_a_vin_naming_an_unsupported_model_stops_the_engine_fallback(self, vin):
+    # a readable VIN for a car outside the table is authoritative: an unsupported model can
+    # share a listed engine calibration
+    live = {(0x7e0, None): {CX9_2021_ENGINE}, (0x730, None): {DONOR_EPS_FW}}
+    assert match_fw_to_car_fuzzy(live, vin, FW_VERSIONS) == set()
+
+  def test_body_ecus_from_another_platform_do_not_veto_the_engine(self):
+    # a transmission or ABS listed only under another platform (shared hardware logged on one
+    # model, or a repair part) leaves the engine's word standing
+    for ecu, addr in ((Ecu.transmission, 0x7e1), (Ecu.abs, 0x760)):
+      other = next(v for p, ecus in FW_VERSIONS.items() if p != CAR.MAZDA_CX9_2021
+                   for v in ecus.get((ecu, addr, None), [])
+                   if v not in FW_VERSIONS[CAR.MAZDA_CX9_2021].get((ecu, addr, None), []))
+      live = {(0x7e0, None): {CX9_2021_ENGINE}, (addr, None): {other}}
+      assert match_fw_to_car_fuzzy(live, VIN_UNKNOWN, FW_VERSIONS) == {str(CAR.MAZDA_CX9_2021)}, ecu
 
 class TestMatchFwToCarVinFallback:
   """The EPS-swap scenario through the real matcher: the donor EPS breaks every
   exact match, unknown engine and ABS versions break generic fuzzy matching, and
-  the VIN names the chassis. An export VIN never decodes, so there the engine
-  plus a recognized steer-to-zero donor EPS stand in for upstream's two ECUs."""
+  the VIN names the chassis. With no usable VIN (none, malformed, or an export VIN,
+  which never decodes) an engine unique to one platform names it."""
 
   def test_swapped_eps_matches_the_chassis_by_vin(self):
     stock_trans = FW_VERSIONS[CAR.MAZDA_6][(Ecu.transmission, 0x7e1, None)][0]
@@ -194,15 +221,17 @@ class TestMatchFwToCarVinFallback:
   @pytest.mark.parametrize("vin", [OCEANIA_VIN, make_vin('JM0', 'TC', 'A')])
   def test_oceania_eps_swap_matches_on_the_engine_behind_the_donor_eps(self, vin):
     # the reported car: Oceania VIN (never decodes), donor EPS, and chassis ECUs
-    # unknown to the North American database. Two recognized ECUs: the engine
-    # names the chassis, the EPS is one this port grants lateral through
+    # unknown to the North American database: the engine names the chassis
     exact_match, matches = match_fw_to_car(swap_fw(engine=CX9_2021_ENGINE), vin)
     assert not exact_match
     assert matches == {str(CAR.MAZDA_CX9_2021)}
 
-  def test_oceania_swap_without_a_recognized_eps_stays_unmatched(self):
-    # same car with an EPS this port does not know: one recognized ECU, no platform
-    assert match_fw_to_car(swap_fw(eps=UNKNOWN_EPS_FW, engine=CX9_2021_ENGINE), OCEANIA_VIN)[1] == set()
+  @pytest.mark.parametrize("vin", [OCEANIA_VIN, VIN_UNKNOWN])
+  def test_engine_matches_with_an_unlisted_eps(self, vin):
+    # same car on its own (or a reflashed) EPS, with or without a VIN: the EPS plays no part
+    exact_match, matches = match_fw_to_car(swap_fw(eps=UNKNOWN_EPS_FW, engine=CX9_2021_ENGINE), vin)
+    assert not exact_match
+    assert matches == {str(CAR.MAZDA_CX9_2021)}
 
   def test_oceania_eps_swap_with_two_known_ecus_fuzzy_matches(self):
     # same car once its transmission firmware is in the database: two uniquely
@@ -214,10 +243,11 @@ class TestMatchFwToCarVinFallback:
 
   def test_unknown_wmi_with_one_known_ecu_stays_unmatched(self):
     # a WMI outside the table (7MM, CX-50) with a Mazda 3 engine calibration and
-    # nothing else recognized: no platform, so no lateral. An export VIN without a
-    # recognized EPS does not reach the swap fallback either
+    # nothing else recognized: the VIN says unsupported model, so no platform
     engine = FW_VERSIONS[CAR.MAZDA_3][(Ecu.engine, 0x7e0, None)][0]
     fw = [car_fw(Ecu.engine, 0x7e0, engine), car_fw(Ecu.abs, 0x760, UNKNOWN_ABS_FW),
           car_fw(Ecu.transmission, 0x7e1, UNKNOWN_TRANS_FW)]
-    for vin in (make_vin('7MM', 'VA', 'P'), VIN_UNKNOWN, 'JM3KF2L50NI000042', make_vin('JM0', 'TC', 'A')):
-      assert match_fw_to_car(fw, vin)[1] == set(), vin
+    assert match_fw_to_car(fw, make_vin('7MM', 'VA', 'P'))[1] == set()
+    # with no usable VIN the same engine names its platform
+    for vin in (VIN_UNKNOWN, 'JM3KF2L50NI000042', make_vin('JM0', 'TC', 'A')):
+      assert match_fw_to_car(fw, vin)[1] == {str(CAR.MAZDA_3)}, vin
