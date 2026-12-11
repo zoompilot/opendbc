@@ -4,7 +4,7 @@ import re
 import unittest
 
 from opendbc.car.mazda.mazdacan import crz_info_accel, crz_info_checksum
-from opendbc.car.mazda.values import CarControllerParams, MazdaSafetyFlags
+from opendbc.car.mazda.values import GAS_PRESSED_HOLD, GAS_PRESSED_ON, CarControllerParams, MazdaSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.sunnypilot.car.mazda.values import MazdaSafetyFlagsSP
 from opendbc.safety.tests.libsafety import libsafety_py
@@ -33,6 +33,10 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
 
   TX_MSGS = [[0x243, 0], [0x09d, 0], [0x440, 0]]
   STANDSTILL_THRESHOLD = .1
+  # PEDAL_GAS above MAZDA_GAS_PRESSED_ON, held down to MAZDA_GAS_PRESSED_HOLD: the car's values, so the
+  # tests below fail if mazda.h disagrees
+  GAS_PRESSED_THRESHOLD = GAS_PRESSED_ON
+  GAS_PRESSED_HOLD = GAS_PRESSED_HOLD
   RELAY_MALFUNCTION_ADDRS = {0: (0x243, 0x440)}
   # camera 0x243/0x440 frames forward while openpilot is not controlling
   FWD_BLACKLISTED_ADDRS = {2: []}
@@ -88,6 +92,21 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
   def _user_brake_msg(self, brake):
     values = {"BRAKE_ON": brake}
     return self.packer.make_can_msg_safety("PEDALS", 0, values)
+
+  def test_gas_pressed_bits(self):
+    # the common test steps through values without a release between them, which the hold would carry over
+    for raw in sorted({0, 1, 15, 16, 31, 32, 33, 4095} | {1 << bit for bit in range(12)}):
+      self._rx(self._user_gas_msg(0))
+      self._rx(self._user_gas_msg(raw))
+      self.assertEqual(raw > self.GAS_PRESSED_THRESHOLD, self.safety.get_gas_pressed_prev(), raw)
+
+  def test_gas_pressed_hold(self):
+    on, hold = self.GAS_PRESSED_THRESHOLD, self.GAS_PRESSED_HOLD
+    steps = [(0, False), (on, False), (on + 1, True), (hold, True), (on, True), (hold - 1, False), (hold, False),
+             (on, False), (4095, True), (0, False)]
+    for gas, pressed in steps:
+      self._rx(self._user_gas_msg(gas))
+      self.assertEqual(pressed, self.safety.get_gas_pressed_prev(), gas)
 
   def _user_gas_msg(self, gas):
     values = {"PEDAL_GAS": gas}
@@ -426,6 +445,38 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     for _ in range(6):
       self._rx(self._speed_msg(kph))
 
+  def _press_gas(self):
+    self._rx(self._user_gas_msg(self.GAS_PRESSED_THRESHOLD + 1))
+    self.assertTrue(self.safety.get_gas_pressed_prev())
+
+  def test_the_race_runs_through_the_gas(self):
+    # the PCM lets the pedal win over the cruise command, as it does over stock MRCC's: the race
+    # keeps openpilot's command in, so the radar's never gets the PCM for the press
+    self._engage()
+    self._speed(60)
+    self._press_gas()
+    for accel in (-2.0, 0.5):
+      self.assertTrue(self._tx(self._accel_msg(accel)), accel)
+      built, out = self._build(self._radar(accel=0.3), self._accel_msg(accel))
+      self.assertTrue(built)
+      self.assertEqual(round(accel * 1024), self._accel_raw(out))
+    # out of range or disengaged, still nothing
+    self.assertFalse(self._tx(self._accel_msg(-3.75)))
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._tx(self._accel_msg(-1.0)))
+    self.assertFalse(self._build(self._radar(accel=0.3), self._accel_msg(-1.0))[0])
+
+  def test_no_stop_bits_against_the_gas(self):
+    self._engage()
+    self._speed(0)
+    self._press_gas()
+    # openpilot's stop, its release pulse, and a stale request handing back at a standstill
+    for op, age_us in ((self._accel_msg(-1.0, stopping=True), 0), (self._accel_msg(0.1, resume=True), 0),
+                       (self._accel_msg(-1.0), 200000)):
+      built, out = self._build(self._radar(accel=1.9), op, age_us=age_us)
+      self.assertTrue(built)
+      self.assertEqual((False, False, False), self._stop_bits(out))
+
   def test_openpilots_stop_bits_go_into_the_race_frame(self):
     # the radar asks the body to hold only at a stop it planned: openpilot's own needs the bits
     self._engage()
@@ -530,18 +581,15 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     _, out = self._build(self._radar(accel=1.9), self._accel_msg(-1.0), age_us=60000)
     self.assertEqual((False, False, False), self._stop_bits(out))
 
-  def test_the_hand_back_ends_with_the_radar_or_the_driver(self):
+  def test_the_hand_back_ends_with_the_radar_or_a_disengage(self):
     cases = {
       "radar_idle": dict(stock=dict(active=False)),
       "not_allowed": dict(allowed=False),
-      "gas_pressed": dict(gas=True),
     }
     for name, case in cases.items():
       with self.subTest(case=name):
         self.setUp()
         self.safety.set_controls_allowed(case.get("allowed", True))
-        if case.get("gas"):
-          self._rx(self._user_gas_msg(1))
         self.assertFalse(self._build(self._radar(**case.get("stock", {})), self._accel_msg(-1.0), age_us=60000)[0])
 
   def test_radar_crz_info_is_checked(self):
@@ -649,12 +697,19 @@ class TestMazdaRadarTeardownSafety(TestMazdaEpsSafety, common.LongitudinalAccelS
              [0x21b, 2], [0x21c, 2], [0x499, 2], [0x361, 2], [0x362, 2], [0x363, 2], [0x364, 2], [0x365, 2], [0x366, 2]]
 
   SAFETY_PARAM = MazdaSafetyFlags.LONG | MazdaSafetyFlags.EPS_HW
+  # develop's gas reading: any pedal is a press, no hold
+  GAS_PRESSED_THRESHOLD = 0
 
   def setUp(self):
     self.packer = CANPackerSafety("mazda_2017")
     self.safety = libsafety_py.libsafety
     self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, self.SAFETY_PARAM)
     self.safety.init_tests()
+
+  def test_gas_pressed_hold(self):
+    for gas in (0, 1, 16, 32, 4095, 15, 0):
+      self._rx(self._user_gas_msg(gas))
+      self.assertEqual(gas > 0, self.safety.get_gas_pressed_prev(), gas)
 
   def _pcm_status_msg(self, enable):
     values = {"ACC_ACTIVE": enable, "BRAKE_ON": 0}

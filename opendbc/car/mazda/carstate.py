@@ -7,7 +7,7 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, Cause, HandsOn
 from opendbc.car.mazda.angle_legacy import LegacyAngleFeedback
 from opendbc.car.mazda.radar_session import RadarSessionManager
-from opendbc.car.mazda.values import DBC, LKAS_LIMITS, CarControllerParams, MazdaFlags, radar_teardown
+from opendbc.car.mazda.values import DBC, GAS_PRESSED_HOLD, GAS_PRESSED_ON, LKAS_LIMITS, CarControllerParams, MazdaFlags, radar_teardown
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.mazda.mads import MadsCarState
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -55,6 +55,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     CarStateBase.__init__(self, CP, CP_SP)
     MadsCarState.__init__(self, CP, CP_SP)
     CarStateExt.__init__(self, CP, CP_SP)
+
+    self.gas_pressed = False
 
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
     self.shifter_values = can_define.dv["GEAR"]["GEAR"]
@@ -278,9 +280,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
   def update_race(self, cp, gas_pressed: bool) -> bool:
     """The live radar's CRZ_INFO, and whether the PCM still takes the race frames (values.RACE_*):
     True once its 0x21F echo shows the radar's command RACE_RADAR_TAKEN times in a window, or a
-    stale value for RACE_FREEZE_T, or it latched its radar-cruise inhibit. Under gas, and until the
-    race has run RACE_SETTLE_T free of it, the panda sent none or the echo trails, so the radar's
-    command is expected and nothing is counted."""
+    stale value for RACE_FREEZE_T, or it latched its radar-cruise inhibit. Nothing is counted under
+    gas, where the PCM's own override is in play, nor until the race has run RACE_SETTLE_T free of
+    it or of a gap in the panda's frames, which the echo trails."""
     info = cp.vl["CRZ_INFO"]
     self.radar_accel = info["ACCEL_CMD"]
     self.radar_acc_active = info["ACC_ACTIVE"] == 1
@@ -399,8 +401,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.doorOpen = any([cp.vl["DOORS"]["FL"], cp.vl["DOORS"]["FR"],
                         cp.vl["DOORS"]["BL"], cp.vl["DOORS"]["BR"]])
 
-    # TODO: this should be from 0 - 1.
-    ret.gasPressed = cp.vl["ENGINE_DATA"]["PEDAL_GAS"] > 0
+    if self.radar_teardown:
+      # the radar teardown keeps develop's reading, as the panda does: any pedal is a press
+      ret.gasPressed = cp.vl["ENGINE_DATA"]["PEDAL_GAS"] > 0
+    else:
+      # every frame, as the panda reads them, so both hold the same press
+      for gas in cp.vl_all["ENGINE_DATA"]["PEDAL_GAS"]:
+        self.gas_pressed = gas >= GAS_PRESSED_HOLD if self.gas_pressed else gas > GAS_PRESSED_ON
+      ret.gasPressed = self.gas_pressed
 
     # Either due to low speed or hands off
     lkas_blocked = cp.vl["STEER_RATE"]["LKAS_BLOCK"] == 1

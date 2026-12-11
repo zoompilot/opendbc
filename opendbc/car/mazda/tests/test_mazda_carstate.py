@@ -16,7 +16,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carstate import ButtonType, LKAS_REARM_FRAMES, LKAS_REARM_FAULT_FRAMES, STEER_REFUSED_ALERT_FRAMES
 from opendbc.car.mazda.tests.conftest import car_interface, car_params, car_params_sp, packer, parse_frame
-from opendbc.car.mazda.values import CAR, CarControllerParams
+from opendbc.car.mazda.values import CAR, GAS_PRESSED_HOLD, GAS_PRESSED_ON, CarControllerParams
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
 CAM_LANEINFO = 0x440
@@ -245,20 +245,20 @@ class TestRaceMonitor:
 
   @staticmethod
   def drive(CI, secs, race_accel=None, echo=0.5, inhibit=0, start=0, radar_accel=-0.4, gas=None):
-    """gas(i): the pedal is pressed on frame i, so the panda sends no race frame on the next."""
+    """gas(i): the pedal is pressed on frame i; the panda races through it."""
+    press = GAS_PRESSED_ON + 32
     pk = packer()
     ret = None
     n = int(secs / DT_CTRL)
     for i in range(start, start + n):
       echo_now = echo(i) if callable(echo) else echo
       gas_now = bool(gas and gas(i))
-      gas_prev = bool(gas and gas(i - 1))
-      msgs = [pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 30, "PEDAL_GAS": 4 if gas_now else 0})]
+      msgs = [pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 30, "PEDAL_GAS": press if gas_now else 0})]
       if i % 2 == 0:
         # 0x21F and 0x21B at 50 Hz, as on the car
         msgs.append(pk.make_can_msg("CRZ_EVENTS", 0, {"ACCEL_CMD_ECHO": echo_now, "CRUISE_INHIBIT": inhibit}))
         msgs.append(pk.make_can_msg("CRZ_INFO", 0, {"ACC_ACTIVE": 1, "ACCEL_CMD": radar_accel, "COUNTER": (i // 2) % 16}))
-        if race_accel is not None and not gas_prev:
+        if race_accel is not None:
           msgs.append((CRZ_INFO, mazdacan.create_accel_request(pk, (i // 2 + 1) % 16, race_accel)[1], 128))
       ret, _ = feed(CI, i, *msgs)
     return ret, start + n
@@ -325,8 +325,8 @@ class TestRaceMonitor:
     ret, _ = self.drive(CI, 1.0, race_accel=0.2, echo=0.2, start=n)
     assert not ret.accFaulted
 
-  # Route 7c735af5fce56485/00000260 t+322.4-323.3: a foot resting on the pedal, PEDAL_GAS 0/4.
-  # Each press lets the radar's frame win, and the echo shows it until ~90 ms after the gas ends.
+  # The tap pattern of route 7c735af5fce56485/00000260 t+322.4-323.3, as presses, with that drive's
+  # echo: the radar's command during each tap and until ~90 ms after it.
   GAS_TAPS = [(0, 3), (9, 12), (33, 36), (36, 39), (69, 72)]  # frames pressed, per 0.9 s
 
   @classmethod
@@ -852,3 +852,39 @@ class TestDistanceButtons:
     for i in range(2):
       feed(CI, i, packer().make_can_msg("CRZ_CTRL", 0, {"DISTANCE_SETTING": 2}))
     assert CI.CS.gap_bars == 0
+
+
+class TestGasPressed:
+  """PEDAL_GAS is a press above GAS_PRESSED_ON and stays one down to GAS_PRESSED_HOLD, on every frame
+  as the panda reads them (MAZDA_GAS_PRESSED_ON/HOLD in safety/modes/mazda.h)."""
+
+  @staticmethod
+  def run(CI, frames_per_update, start=0):
+    pk = packer()
+    out = []
+    for i, frames in enumerate(frames_per_update, start):
+      ret, _ = feed(CI, i, *[pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 80, "PEDAL_GAS": g}) for g in frames])
+      out.append(ret.gasPressed)
+    return out
+
+  def test_a_resting_foot_is_not_a_press(self):
+    # route 98673c0899e64dff/00000194 t+301: 4-20, flickering to 0, for 6 s at 88 km/h
+    CI = car_interface(alpha_long=True)
+    assert not any(self.run(CI, [[g] for g in [4, 0, 8, 12, 0, 16, 20, 4, 0, 4] * 10]))
+
+  def test_press_and_hold(self):
+    CI = car_interface(alpha_long=True)
+    seq = [0, GAS_PRESSED_ON, GAS_PRESSED_ON + 1, GAS_PRESSED_HOLD, GAS_PRESSED_ON, GAS_PRESSED_HOLD - 1,
+           GAS_PRESSED_HOLD, GAS_PRESSED_ON]
+    assert self.run(CI, [[g] for g in seq]) == [False, False, True, True, True, False, False, False]
+
+  def test_every_frame_counts(self):
+    # a press and its release inside one update, as the panda sees both
+    CI = car_interface(alpha_long=True)
+    assert self.run(CI, [[0], [GAS_PRESSED_ON + 1, GAS_PRESSED_HOLD], [], [GAS_PRESSED_HOLD - 1]]) == [False, True, True, False]
+
+  def test_radar_teardown_keeps_develops_reading(self):
+    # any pedal is a press, as the panda reads it under LONG
+    CI = car_interface(alpha_long=True, teardown=True)
+    assert self.run(CI, [[g] for g in [0, 4, 0, GAS_PRESSED_HOLD, GAS_PRESSED_ON + 1, 1, 0]]) == \
+      [False, True, False, True, True, True, False]

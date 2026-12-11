@@ -114,7 +114,7 @@ SCENARIO = [
   _phase("resume_press", 60, dict(HOLD, accel=1.0, resume=True, torque=0.1)),
   _phase("drive_off", 100, dict(ENGAGED, **LEAD_4, accel=0.6, torque=0.1), _drive_off),
   _phase("gas_override", 60, dict(ENGAGED, **LEAD_30, long_active=False, long_state=LongCtrlState.off, accel=0., gas=True,
-                                   v_ego=5.0, torque=0.2, radar_accel=0.2)),
+                                   plan_accel=0.4, v_ego=5.0, torque=0.2, radar_accel=0.2)),
   _phase("steer_startup_hold", 40, dict(ENGAGED, **LEAD_30, accel=0.3, v_ego=3.0, torque=0.8), _startup_hold),
   _phase("radar_stops_controlling", 60, dict(ENGAGED, **LEAD_30, accel=0.3, v_ego=8.0, radar_acc_active=False)),
   _phase("cancel", 60, dict(DISENGAGED, available=True, cruise_engaged=True, cancel=True, v_ego=5.0), _cancel),
@@ -230,9 +230,9 @@ def test_scenario_reaches_every_state():
   # the radar holds the stop: its command is ours, then RES releases it
   assert {r["accel"] for r in by_phase["radar_holds"]} == {-1.0}
   assert 0x9d in tx_addrs("resume_press")
-  # a gas override hands the PCM back to the radar's command, which is what we report
-  assert {r["accel"] for r in by_phase["gas_override"]} == {0.2}
-  assert 0x21b not in tx_addrs("gas_override") and 0x21b not in tx_addrs("radar_stops_controlling")
+  # through a gas override the request stays in, on the plan's accel, as stock MRCC's does
+  assert by_phase["gas_override"][-1]["accel"] == 0.4
+  assert 0x21b in tx_addrs("gas_override") and 0x21b not in tx_addrs("radar_stops_controlling")
   assert by_phase["steer_startup_hold"][0]["torque_can"] == 0
   assert 0x9d in tx_addrs("cancel")
   assert 0x9d in tx_addrs("icbm_taps")
@@ -501,7 +501,7 @@ ALPHA_LONG_DRIVE = _boot(150) + [
    lambda i, _: {"radar_hold": i >= 50}),
   ("res_releases", 150, dict(ENGAGED_LONG, lead_visible=True, lead_d_rel=4., accel=1.0, radar_accel=0.5),
    lambda i, sim: {"resume": sim.state["radar_hold"], "v": 0. if sim.state["radar_hold"] else _ramp(sim.state["v"], 0.03, 3.)}),
-  ("gas_override", 60, dict(ENGAGED_LONG, long_active=False, long_state=LongCtrlState.off, gas=30, torque=0.2),
+  ("gas_override", 60, dict(ENGAGED_LONG, long_active=False, long_state=LongCtrlState.off, gas=120, torque=0.2, plan_accel=0.3),
    lambda i, sim: {"v": _ramp(sim.state["v"], 0.02, 5.)}),
   ("brake_cancels", 80, dict(brake=True, gas=0, active=False),
    lambda i, sim: {"cancel": i < 40, "v": _ramp(sim.state["v"], -0.05, 0.)}),
@@ -605,7 +605,8 @@ def test_stack_reaches_every_state():
   assert any(d[5] & 0x04 for d in races(phase(alpha, "radar_holds")))  # the radar's stop bits ride the race
   assert any(d[0] & 0x04 for d in sent(phase(alpha, "res_releases"), 0x9d))  # RES
   assert not cs(phase(alpha, "res_releases"), "cruiseStandstill")[-1]
-  assert not races(phase(alpha, "gas_override"))
+  # the race runs through the gas, with no hold asked against it
+  assert races(phase(alpha, "gas_override")) and not any(d[5] & 0x04 or d[6] & 0x50 for d in races(phase(alpha, "gas_override")))
   assert all(not sent(phase(alpha, p[0]), a) for p in ALPHA_LONG_DRIVE for a in (0x21c, 0x499, 0x361, 0x764))
   # stock long: a refusal fed back on src 192, the non-delivery alert, the lane-keep setting, the buttons
   stock = "stock_long_cx5_2022"
