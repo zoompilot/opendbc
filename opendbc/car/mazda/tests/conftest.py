@@ -131,6 +131,7 @@ def car_control(enabled=None, long_active=True, lat_active=False, accel=0.5, tor
   cc.actuators.longControlState = long_state
   cc.cruiseControl.cancel = cancel
   cc.cruiseControl.resume = resume
+  cc.cruiseControl.override = cc.enabled and not cc.longActive  # as controlsd sets it under openpilot long
   cc.hudControl.leadVisible = lead_visible
   cc.hudControl.leadDistanceBars = gap
   cc.hudControl.visualAlert = visual_alert
@@ -138,13 +139,14 @@ def car_control(enabled=None, long_active=True, lat_active=False, accel=0.5, tor
 
 
 def car_control_sp(handback=False, lead_d_rel=12.0, lead_v_rel=0.0, send_button=SendButtonState.none,
-                    mads_active=False) -> structs.CarControlSP:
+                    mads_active=False, plan_accel=0.) -> structs.CarControlSP:
   cc_sp = structs.CarControlSP()
   cc_sp.stockEcuHandBack = handback
   cc_sp.leadOne.dRel = lead_d_rel
   cc_sp.leadOne.vRel = lead_v_rel
   cc_sp.intelligentCruiseButtonManagement.sendButton = send_button
   cc_sp.mads.active = mads_active
+  cc_sp.zoompilot.planAccel = plan_accel
   return cc_sp
 
 
@@ -235,7 +237,7 @@ def step_long(cc: CarController, cs: CarState, **kwargs):
   """One update_longitudinal() frame, advancing the controller's frame counter."""
   cc_kw, cc_sp_kw, cs_kw = split_inputs(kwargs)
   set_car_state(cs, **cs_kw)
-  sends = cc.update_longitudinal(car_control(**cc_kw), cs)
+  sends = cc.update_longitudinal(car_control(**cc_kw), car_control_sp(**cc_sp_kw), cs)
   cc.frame += 1
   return sends
 

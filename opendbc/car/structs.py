@@ -185,3 +185,5 @@ class CarControlZP:
   # sendButton as a sustained hold, emitted at the button message's native rate for as long as the
   # servo asserts it, for ECUs whose long-press steps a coarse grid (e.g. Mazda +5 mph)
   icbmHold: bool = auto_field()
+  # longitudinalPlan.aTarget, for a car that keeps commanding while the driver's gas overrides (Mazda radar race)
+  planAccel: float = auto_field()
