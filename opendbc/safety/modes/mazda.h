@@ -762,6 +762,12 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
 // clamps at -3.0 above about 16 m/s and -3.8 below; 81 h of logs, 2026-12-09) and the radar's
 // emergency braking, if that rides in this field (no log has one).
 #define MAZDA_RACE_RADAR_BRAKE_ACCEL (-3584)  // -3.5 m/s2, MAZDA_LONG_LIMITS.min_accel
+// Under the driver's gas the race brakes no harder than the radar asks for at that moment, and not
+// at all while the radar does not brake: what the PCM gets is never more braking than stock MRCC
+// would send through the same press. The PCM drops its brake request while the pedal wins
+// (mazda_race_allowed): in 11 fleet drives on PX2G, PX2D, PXFG and PW8G, 4 of 3916 echoes under
+// -0.5 m/s2 during a press had it set, each in the press's first 20 ms. This keeps any other PCM to
+// stock's envelope too.
 // The radar asks the body to hold a stop (STOPPING) only at a stop it planned itself. At one it did
 // not, the body gives the stop up about 2.7 s in and the car drops out of cruise and creeps (route
 // 98673c0899e64dff/00000189). So openpilot's request carries the standstill bits and they go into
@@ -798,6 +804,9 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
       if (!safety.vehicle_moving) {
         accel = safety_min_int(accel, MAZDA_RACE_STOP_ACCEL);
       }
+    }
+    if (safety.gas_pressed_prev) {
+      accel = safety_max_int(accel, safety_min_int(radar_accel, 0));
     }
     if (radar_active && (radar_accel < MAZDA_RACE_RADAR_BRAKE_ACCEL)) {
       accel = safety_min_int(accel, radar_accel);

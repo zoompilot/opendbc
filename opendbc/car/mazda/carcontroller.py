@@ -353,10 +353,14 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     lets the pedal win: it drives the larger of the two demands and drops its brake request while
     the driver's is larger (PX2G FUN_092da3bc, FUN_092fdc34). Handing the PCM to the radar for the
     press instead swapped its command on every flicker of the pedal (route 7c735af5fce56485/00000260
-    t+320.9). So through an override the request is the plan's, as the radar's is.
+    t+320.9). So through an override the request is the plan's, as the radar's is, but braking no
+    harder than the radar's and not at all while it does not brake, as the panda enforces
+    (mazda.h, mazda_race_build): stock's envelope on any PCM.
     """
     long_active = CC.enabled and CS.radar_acc_active  # engaged, through a gas override too
-    accel_req = CC_SP.zoompilot.planAccel if CC.cruiseControl.override else CC.actuators.accel
+    accel_req = CC.actuators.accel
+    if CC.cruiseControl.override:
+      accel_req = max(CC_SP.zoompilot.planAccel, min(CS.radar_accel, 0.))
     on_radar = not long_active or CS.radar_hold
     if on_radar:
       # The PCM is on the radar's command; ours picks up from it.
