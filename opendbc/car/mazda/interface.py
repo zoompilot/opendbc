@@ -10,7 +10,7 @@ from opendbc.car.mazda.radar_interface import RadarInterface
 from opendbc.car.mazda.angle import ANGLE_MODEL_BODIES, ANGLE_MODEL_PLATFORM, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
 from opendbc.car.mazda.angle import MIN_STEER_SPEED as ANGLE_MIN_STEER_SPEED, STEER_ACTUATOR_DELAY as ANGLE_STEER_ACTUATOR_DELAY, \
   STEER_LIMIT_TIMER as ANGLE_STEER_LIMIT_TIMER
-from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, DENSO_PCM_PREFIXES, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
+from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, DENSO_PCM_PREFIXES, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, race_pcm, \
   STEER_TO_ZERO_PLATFORMS, TORQUE_TUNES, CAR, CarControllerParams, MazdaFlags, MazdaSafetyFlags, WMI, platform_from_vin
 from opendbc.car.vin import Vin, is_valid_vin
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -89,11 +89,13 @@ class CarInterface(CarInterfaceBase):
     # unit in either steering mode, so the race runs under angle steering too.
     ret.alphaLongitudinalAvailable = steer_to_zero and (Bus.radar in DBC[candidate] or g46l_radar)
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
+    engine_fw = [fw.fwVersion for fw in car_fw if fw.ecu == 'engine']
+    if race_pcm(engine_fw):
+      ret.flags |= MazdaFlags.RACE_PCM.value
     if ret.openpilotLongitudinalControl:
       ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.RADAR_RACE.value
       # Hold the bus over the PCM's reads unless it is a Denso part, which checks every frame: an
       # unknown or unread PCM gets the hold, which costs a Denso only bus time.
-      engine_fw = [fw.fwVersion for fw in car_fw if fw.ecu == 'engine']
       if not engine_fw or not all(fw.startswith(DENSO_PCM_PREFIXES) for fw in engine_fw):
         ret.safetyConfigs[0].safetyParam |= MazdaSafetyFlags.PCM_HOLD.value
       # Stock MRCC owns engagement and the setpoint; openpilot owns the accel number.

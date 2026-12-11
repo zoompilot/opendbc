@@ -73,8 +73,20 @@ def radar_fw(version: bytes) -> structs.CarParams.CarFw:
   return car_fw(Ecu.fwdRadar, 0x764, version)
 
 
+# The test car's engine: the PX2 class the race is offered on (values.RACE_PCM_PREFIXES), as on the CX-5 2022.
+TEST_PCM_FW = b'PX2G-188K2-H\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00'
+
+
+def engine_fw(version: bytes = TEST_PCM_FW) -> structs.CarParams.CarFw:
+  return car_fw(Ecu.engine, 0x7e0, version)
+
+
 def car_params(candidate=CAR.MAZDA_CX5_2022, alpha_long=False, car_fw=None, teardown=False) -> structs.CarParams:
-  CP = CarInterface.get_params(candidate, gen_empty_fingerprint(), car_fw or [],
+  # a test that names no engine gets the race-capable test PCM
+  fw = list(car_fw or [])
+  if not any(f.ecu == Ecu.engine for f in fw):
+    fw.append(engine_fw())
+  CP = CarInterface.get_params(candidate, gen_empty_fingerprint(), fw,
                                alpha_long=alpha_long, is_release=False, docs=False)
   # the driver's choice of the radar teardown, as setup_interfaces applies it before the interface is built
   apply_long_mode(CP, {RADAR_MODE_PARAM: RADAR_MODE_TEARDOWN if teardown else RADAR_MODE_RACE})

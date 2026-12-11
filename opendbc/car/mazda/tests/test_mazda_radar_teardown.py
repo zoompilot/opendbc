@@ -15,10 +15,10 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, DT_CTRL
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carstate import CarState
-from opendbc.car.mazda.tests.conftest import (CRZ_CTRL, CRZ_INFO, DBC_NAME, RADAR_STATIC, car_interface, car_params, frames, packer,
+from opendbc.car.mazda.tests.conftest import (Ecu, CRZ_CTRL, CRZ_INFO, DBC_NAME, RADAR_STATIC, car_fw, car_interface, car_params, frames, packer,
                                               parse_frame, step, step_teardown)
-from opendbc.car.mazda.values import CarControllerParams, MazdaFlags, MazdaSafetyFlags
-from opendbc.sunnypilot.car.mazda.long_mode import RADAR_MODE_PARAM, RADAR_MODE_RACE, apply_long_mode, radar_teardown_on
+from opendbc.car.mazda.values import CarControllerParams, MazdaFlags, MazdaSafetyFlags, race_pcm
+from opendbc.sunnypilot.car.mazda.long_mode import RADAR_MODE_PARAM, RADAR_MODE_RACE, apply_long_mode, race_offered, radar_teardown_on
 from opendbc.sunnypilot.car.stock_ecu import StockEcuState
 
 MAIN_OFF_DEBOUNCE_SAMPLES = CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES
@@ -420,6 +420,25 @@ class TestLongModeToggle:
     assert param & MazdaSafetyFlags.RADAR_RACE and not param & MazdaSafetyFlags.LONG
     assert not CP.flags & MazdaFlags.RADAR_TEARDOWN
     assert not CP.radarUnavailable
+
+  @pytest.mark.parametrize("fw, offered", [
+    ([b'PW8G-188K2-A\x00\x00'], True),  # Denso
+    ([b'PX2G-188K2-H\x00\x00'], True),
+    ([b'PX2D-188K2-H\x00\x00'], True),
+    ([b'PXFG-188K2-C\x00\x00'], False),
+    ([b'PX2-188K2\x00'], False),
+    ([b'PW8G-188K2-A', b'PYFB-188K2-A'], False),  # every engine part must be one of the classes
+    ([], False),  # unread
+  ])
+  def test_race_offered_only_on_the_two_pcm_classes(self, fw, offered):
+    assert race_pcm(fw) == offered
+
+  def test_any_other_pcm_runs_the_teardown_whatever_the_param(self):
+    CP = car_params(alpha_long=True, car_fw=[car_fw(Ecu.engine, 0x7e0, b'PYFB-188K2-A\x00\x00')])
+    assert not race_offered(CP)
+    apply_long_mode(CP, {RADAR_MODE_PARAM: RADAR_MODE_RACE})
+    assert CP.flags & MazdaFlags.RADAR_TEARDOWN
+    assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.LONG
 
   def test_teardown_replaces_the_race(self):
     CP = car_params(alpha_long=True, teardown=True)

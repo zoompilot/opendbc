@@ -264,6 +264,8 @@ class MazdaFlags(IntFlag):
   # session over UDS and openpilot stands in for it (radar_session.py). The driver's choice
   # (opendbc/sunnypilot/car/mazda/long_mode.py).
   RADAR_TEARDOWN = 256
+  # The engine is a PCM class the radar race has been driven on (RACE_PCM_PREFIXES): only these may race.
+  RACE_PCM = 512
 
 
 class MazdaSafetyFlags(IntFlag):
@@ -398,6 +400,14 @@ STEER_TO_ZERO_PLATFORMS = frozenset({CAR.MAZDA_CX5_2022, CAR.MAZDA_CX8_2023})
 # PX2D-188K2-H (78 min, route 1542a9aa677a0bcb/000001b6) and PXFG-188K2-C (route
 # 7c735af5fce56485/0000025d) with it. PX2G-188K2-F froze without the hold and is undriven with it.
 DENSO_PCM_PREFIXES = (b'PW8G-',)
+# The two PCM classes the race is offered on: Denso PW8G and the PX2 series (PX2G, PX2D, ...). Any other or unread
+# PCM runs alpha long by the radar teardown.
+RACE_PCM_PREFIXES = (b'PW8G-', b'PX2')
+
+
+def race_pcm(engine_fw: list[bytes]) -> bool:
+  """Every engine part reads as PW8G-* or PX2*-*."""
+  return bool(engine_fw) and all(fw.startswith(RACE_PCM_PREFIXES) and fw[4:5] == b'-' for fw in engine_fw)
 
 G46L_RADAR_FW = {
   b'G46L-67XA1-C',
