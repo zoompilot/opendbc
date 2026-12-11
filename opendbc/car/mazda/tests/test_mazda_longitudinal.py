@@ -183,10 +183,10 @@ def test_command_slew_is_rate_limited(cc, cs):
 
   # and the other way, at the looser winddown limit
   for _ in range(200):
-    step_long(cc, cs, accel=1.0, cruise_engaged=True)
+    step_long(cc, cs, accel=1.0, cruise_engaged=True, v_ego=10.)
   prev = cc.accel_last
   for _ in range(5):
-    step_long(cc, cs, accel=-3.0, cruise_engaged=True)
+    step_long(cc, cs, accel=-3.0, cruise_engaged=True, v_ego=10.)
     assert cc.accel_last - prev == pytest.approx(CarControllerParams.ACCEL_WINDDOWN_LIMIT, abs=1e-6)
     prev = cc.accel_last
 
