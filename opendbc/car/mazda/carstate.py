@@ -157,12 +157,12 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
   def cam_laneinfo_live(self) -> bool:
     return self.cam_laneinfo_raw is not None and self.cam_laneinfo_stale_frames < CAM_LANEINFO_FRESH_FRAMES
 
-  def update_race(self, cp, gas_pressed: bool) -> bool:
+  def update_race(self, cp) -> bool:
     """The live radar's CRZ_INFO, and whether the PCM still takes the race frames (values.RACE_*):
     True once its 0x21F echo shows the radar's command RACE_RADAR_TAKEN times in a window, or a
-    stale value for RACE_FREEZE_T, or it latched its radar-cruise inhibit. Nothing is counted under
-    gas, where the PCM's own override is in play, nor until the race has run RACE_SETTLE_T free of
-    it or of a gap in the panda's frames, which the echo trails."""
+    stale value for RACE_FREEZE_T, or it latched its radar-cruise inhibit. Nothing is counted until the
+    race has run RACE_SETTLE_T after it starts or after a gap in the panda's frames, which the echo
+    trails. The gas does not pause it: the panda races through a press."""
     info = cp.vl["CRZ_INFO"]
     self.radar_accel = info["ACCEL_CMD"]
     self.radar_acc_active = info["ACC_ACTIVE"] == 1
@@ -174,7 +174,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # still sending: a race frame in the last RACE_LIVE_FRAMES cycles (the panda sends at 50 Hz).
     # Once the race ends the echo trails our last frame with the radar's command: not a loss.
     live = any(list(self.race_accels)[-RACE_LIVE_FRAMES:])
-    self.race_settled_frames = 0 if gas_pressed or not live else min(self.race_settled_frames + 1, RACE_SETTLE_FRAMES)
+    self.race_settled_frames = 0 if not live else min(self.race_settled_frames + 1, RACE_SETTLE_FRAMES)
     settled = self.race_settled_frames >= RACE_SETTLE_FRAMES
 
     tol = CarControllerParams.RACE_ECHO_TOL
@@ -349,7 +349,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Under the radar race the radar holds the car at a stop and openpilot's RES press releases it,
     # so the hold is the cruise standstill. PEDALS.STANDSTILL means wheels stopped, not ACC hold.
     if self.CP.openpilotLongitudinalControl:
-      ret.accFaulted = self.update_race(cp, ret.gasPressed)
+      ret.accFaulted = self.update_race(cp)
       ret.cruiseState.standstill = self.radar_hold and ret.standstill
     else:
       ret.cruiseState.standstill = cp.vl["PEDALS"]["STANDSTILL"] == 1

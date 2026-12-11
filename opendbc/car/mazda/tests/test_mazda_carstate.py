@@ -325,40 +325,26 @@ class TestRaceMonitor:
     ret, _ = self.drive(CI, 1.0, race_accel=0.2, echo=0.2, start=n)
     assert not ret.accFaulted
 
-  # The tap pattern of route 7c735af5fce56485/00000260 t+322.4-323.3, as presses, with that drive's
-  # echo: the radar's command during each tap and until ~90 ms after it.
+  # The tap pattern of route 7c735af5fce56485/00000260 t+322.4-323.3, as presses. The panda races
+  # through them, and the echo follows the command the PCM took through every press in 11 fleet
+  # drives (27,812 echoes, presses up to 54 s, 2026-12-11), so the monitor keeps counting.
   GAS_TAPS = [(0, 3), (9, 12), (33, 36), (36, 39), (69, 72)]  # frames pressed, per 0.9 s
 
   @classmethod
   def flicker(cls, i):
     return any(a <= i % 90 < b for a, b in cls.GAS_TAPS)
 
-  @classmethod
-  def flicker_echo(cls, i):
-    # the radar's accel from the press until 90 ms after it, ours otherwise
-    return -0.4 if any(cls.flicker(j) for j in range(i - 9, i + 1)) else 0.5
-
-  def test_gas_flicker_never_faults(self):
+  @pytest.mark.parametrize("gas", ["flicker", "held"])
+  def test_our_echo_under_gas_never_faults(self, gas):
     CI = car_interface(alpha_long=True)
-    for start in range(0, 500, 10):
-      ret, _ = self.drive(CI, 0.1, race_accel=0.5, echo=self.flicker_echo, gas=self.flicker, start=start)
-      assert not ret.accFaulted
-
-  def test_a_loss_under_gas_flicker_still_faults(self):
-    # the PCM stops taking the race frames while the driver keeps tapping: the echoes between taps,
-    # once the gas has settled, still count
-    CI = car_interface(alpha_long=True)
-    faulted = False
-    for start in range(0, 500, 10):
-      ret, _ = self.drive(CI, 0.1, race_accel=0.5, echo=-0.4, gas=self.flicker, start=start)
-      faulted |= ret.accFaulted
-    assert faulted
-
-  def test_a_loss_right_after_the_gas_faults(self):
-    CI = car_interface(alpha_long=True)
-    ret, n = self.drive(CI, 0.5, race_accel=0.5, echo=-0.4, gas=lambda i: True)
+    ret, _ = self.drive(CI, 5.0, race_accel=0.5, echo=0.5, gas=self.flicker if gas == "flicker" else lambda i: True)
     assert not ret.accFaulted
-    ret, _ = self.drive(CI, CarControllerParams.RACE_SETTLE_T + 0.1, race_accel=0.5, echo=-0.4, start=n)
+
+  @pytest.mark.parametrize("gas", ["flicker", "held"])
+  def test_a_loss_under_gas_faults(self, gas):
+    CI = car_interface(alpha_long=True)
+    ret, n = self.drive(CI, 1.0, race_accel=0.5, echo=0.5)
+    ret, _ = self.drive(CI, 0.2, race_accel=0.5, echo=-0.4, gas=self.flicker if gas == "flicker" else lambda i: True, start=n)
     assert ret.accFaulted
 
   def test_no_race_frames_never_faults(self):
