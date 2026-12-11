@@ -237,7 +237,7 @@ def _initialize_mazda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
     if int(params_dict.get("MazdaTjaButton", 0)) == 1:
       CP_SP.flags |= MazdaFlagsSP.TJA_BUTTON.value
       CP_SP.safetyParam |= MazdaSafetyFlagsSP.TJA_BUTTON
-    # alpha long by radar teardown instead of the radar race, when the driver chose it
+    # alpha long by radar teardown (the default) or the radar race, as the driver chose
     mazda_apply_long_mode(CP, params_dict)
     # the angle EPS's trial switches: the plan lead is on unless the param says off (a missing param is on), the low-speed
     # hold off unless it says on

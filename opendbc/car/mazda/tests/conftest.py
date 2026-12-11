@@ -21,7 +21,7 @@ from opendbc.car.mazda.carstate import CarState, CAM_LANEINFO_FRESH_FRAMES, FSC_
   STOCK_RADAR_GUARD_FRAMES
 from opendbc.car.mazda.interface import CarInterface
 from opendbc.car.mazda.values import CAR, CarControllerParams
-from opendbc.sunnypilot.car.mazda.long_mode import RADAR_TEARDOWN_PARAM, apply_long_mode
+from opendbc.sunnypilot.car.mazda.long_mode import RADAR_MODE_PARAM, RADAR_MODE_RACE, RADAR_MODE_TEARDOWN, apply_long_mode
 
 DBC_NAME = "mazda_2017"
 
@@ -77,7 +77,7 @@ def car_params(candidate=CAR.MAZDA_CX5_2022, alpha_long=False, car_fw=None, tear
   CP = CarInterface.get_params(candidate, gen_empty_fingerprint(), car_fw or [],
                                alpha_long=alpha_long, is_release=False, docs=False)
   # the driver's choice of the radar teardown, as setup_interfaces applies it before the interface is built
-  apply_long_mode(CP, {RADAR_TEARDOWN_PARAM: "1" if teardown else "0"})
+  apply_long_mode(CP, {RADAR_MODE_PARAM: RADAR_MODE_TEARDOWN if teardown else RADAR_MODE_RACE})
   return CP
 
 

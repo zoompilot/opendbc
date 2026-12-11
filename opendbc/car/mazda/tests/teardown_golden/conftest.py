@@ -76,7 +76,7 @@ def car_params(candidate=CAR.MAZDA_CX5_2022, alpha_long=False, car_fw=None) -> s
   CP = CarInterface.get_params(candidate, gen_empty_fingerprint(), car_fw or [],
                                alpha_long=alpha_long, is_release=False, docs=False)
   # every alpha-long car here runs the radar teardown, as develop's did
-  apply_long_mode(CP, {"MazdaRadarTeardown": True})
+  apply_long_mode(CP, {"MazdaRadarMode": 0})
   return CP
 
 

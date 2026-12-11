@@ -4,7 +4,7 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Alpha long by radar teardown, the driver's alternative to the radar race (MazdaRadarTeardown): the
+Alpha long by radar teardown, the driver's alternative to the radar race (MazdaRadarMode): the
 toggle's CarParams, then carstate through the real CarInterface and its parsers (the FSC settle gate,
 the radar session response, the two-master guard, the PEDALS main-off debounce) and the frames the
 controller puts on both sides of the harness.
@@ -18,7 +18,7 @@ from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.tests.conftest import (CRZ_CTRL, CRZ_INFO, DBC_NAME, RADAR_STATIC, car_interface, car_params, frames, packer,
                                               parse_frame, step, step_teardown)
 from opendbc.car.mazda.values import CarControllerParams, MazdaFlags, MazdaSafetyFlags
-from opendbc.sunnypilot.car.mazda.long_mode import RADAR_TEARDOWN_PARAM, apply_long_mode, radar_teardown_on
+from opendbc.sunnypilot.car.mazda.long_mode import RADAR_MODE_PARAM, RADAR_MODE_RACE, apply_long_mode, radar_teardown_on
 from opendbc.sunnypilot.car.stock_ecu import StockEcuState
 
 MAIN_OFF_DEBOUNCE_SAMPLES = CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES
@@ -402,14 +402,20 @@ class TestMainOffDebounce:
 
 
 class TestLongModeToggle:
-  """The driver's choice, read at car start: the race stays the default and stock longitudinal never changes."""
+  """The driver's choice, read at car start: the teardown is the default and stock longitudinal never changes."""
 
-  @pytest.mark.parametrize("value, on", [(None, False), ("0", False), ("1", True), ("True", True), ("false", False)])
+  @pytest.mark.parametrize("value, on", [(None, True), (0, True), (1, False), ("1", False), ("0", True), (2, True), ("x", True)])
   def test_param_values(self, value, on):
-    assert radar_teardown_on({} if value is None else {RADAR_TEARDOWN_PARAM: value}) == on
+    assert radar_teardown_on({} if value is None else {RADAR_MODE_PARAM: value}) == on
 
-  def test_race_by_default(self):
+  def test_teardown_by_default(self):
     CP = car_params(alpha_long=True)
+    apply_long_mode(CP, {})
+    assert CP.flags & MazdaFlags.RADAR_TEARDOWN
+
+  def test_race_when_chosen(self):
+    CP = car_params(alpha_long=True)
+    apply_long_mode(CP, {RADAR_MODE_PARAM: RADAR_MODE_RACE})
     param = CP.safetyConfigs[0].safetyParam
     assert param & MazdaSafetyFlags.RADAR_RACE and not param & MazdaSafetyFlags.LONG
     assert not CP.flags & MazdaFlags.RADAR_TEARDOWN
@@ -435,7 +441,7 @@ class TestLongModeToggle:
     CP = car_params(alpha_long=True)
     CP.brand = "toyota"
     before = (CP.flags, CP.safetyConfigs[0].safetyParam)
-    apply_long_mode(CP, {RADAR_TEARDOWN_PARAM: "1"})
+    apply_long_mode(CP, {})
     assert (CP.flags, CP.safetyConfigs[0].safetyParam) == before
 
   def test_the_parsers_follow_the_mode(self):

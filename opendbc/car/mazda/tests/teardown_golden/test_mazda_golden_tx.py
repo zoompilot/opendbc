@@ -4,7 +4,7 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-Golden transmit capture for the Mazda CarController, under the radar teardown (MazdaRadarTeardown).
+Golden transmit capture for the Mazda CarController, under the radar teardown (MazdaRadarMode).
 
 This is develop's capture and fixtures, kept unchanged: the teardown on this branch must put the same
 bytes on the wire as develop does. conftest.car_params applies the teardown to every CarParams here.

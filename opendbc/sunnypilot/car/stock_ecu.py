@@ -44,7 +44,7 @@ OWNED = frozenset({StockEcuState.NOT_NEEDED, StockEcuState.READY})
 # Brands whose openpilot longitudinal starts every drive with a takeover: before the car's first
 # report (offroad, the first seconds onroad) the state is known to be not yet owned. None today:
 # Mazda's radar race (mazda.h) leaves the radar in charge of engagement. Its radar teardown, the
-# driver's alternative, takes over every drive (takes_over_every_drive).
+# default, takes over every drive (takes_over_every_drive).
 TAKEOVER_BRANDS: frozenset[str] = frozenset()
 
 
