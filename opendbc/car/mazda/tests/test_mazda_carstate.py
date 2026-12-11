@@ -496,6 +496,19 @@ class TestRefusalAlert:
       ret = rig.step(0, 0, 1, track_state=0, extra=(refused,))
     assert ret.steerFaultTemporary
 
+  def test_the_cameras_own_request_never_alerts(self):
+    # route 000001a6 seg 15: cruise main off, so the panda turns our zero frames away and the camera's lane
+    # keep reaches the EPS, which refused it. The echo was counted as ours and held steerFaultTemporary until
+    # main came back on, a frame after MADS had engaged: "Steering Assist Temporarily Unavailable".
+    rig = SteerRateRig()
+    blocked = (0x243, TestRejectionReport.lkas(0), 192)
+    for _ in range(100):
+      rig.step(0, 0, 0, extra=(blocked,))
+    ret = None
+    for _ in range(STEER_REFUSED_ALERT_FRAMES + 50):
+      ret = rig.step(-258, 0, 1, track_state=0, extra=(blocked,))
+    assert not ret.steerFaultTemporary
+
   def test_lane_keep_setting_off_never_alerts(self):
     for off in ({"LKAS_INERVENTION_ON1": 0, "ILKAS_NTERVENTION_ON2": 0}, None):
       rig = SteerRateRig()

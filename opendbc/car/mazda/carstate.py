@@ -24,6 +24,8 @@ ANGLE_STOCK_GATE_FRAMES = round(CarControllerParams.ANGLE_STOCK_GATE_T / DT_CTRL
 ANGLE_STOCK_OVERRIDE_FRAMES = round(CarControllerParams.ANGLE_STOCK_OVERRIDE_T / DT_CTRL)
 ANGLE_OWN_FRAME_FRAMES = round(CarControllerParams.ANGLE_OWN_FRAME_T / DT_CTRL)
 STEER_REFUSED_ALERT_FRAMES = round(CarControllerParams.STEER_REFUSED_ALERT_T / DT_CTRL)
+# The panda turned away one of our 0x243 frames this recently: the camera's frames are the ones reaching the EPS.
+LKAS_TX_BLOCKED_FRAMES = 10
 # The race frames the panda sent this long ago still explain the PCM's echo (values.RACE_*).
 RACE_ECHO_WINDOW_FRAMES = round(CarControllerParams.RACE_ECHO_WINDOW_T / DT_CTRL)
 RACE_RADAR_TAKEN_WINDOW_FRAMES = round(CarControllerParams.RACE_RADAR_TAKEN_WINDOW_T / DT_CTRL)
@@ -83,6 +85,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # Our 0x243 frames the panda refused since the last cycle, reported back on the can stream
     # with src 192 (bus 0 + 0xC0). Zero-torque refusals while disengaged are not counted.
     self.lkas_rejected = 0
+    # updates since the panda last turned away any of our 0x243 frames, zero torque included
+    self.lkas_tx_blocked_age = LKAS_TX_BLOCKED_FRAMES
     # CAM_SETTINGS intervention bits: the car's own lane-keep setting. The EPS applies nothing while
     # it is off (docs/zoompilot/mazda-lateral.md, "The car's own lane keep switched off").
     self.lkas_setting_on = True
@@ -342,7 +346,10 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.lkas_refused_frames = self.lkas_refused_frames + 1 if refused else 0
     # Ours only if torque was asked for during the refusal: the EPS echoing a nonzero request, or the
     # panda refusing one. Lateral turned off leaves the same block with nothing but zeros behind it.
-    self.lkas_refused_ours = refused and (self.lkas_refused_ours or lkas_request != 0 or self.lkas_rejected > 0)
+    # While the panda turns our frames away the echo is the camera's own lane keep (main off, MADS off),
+    # whose refusal is the car's business: counted, it held a stale fault into the next engagement.
+    echo_ours = lkas_request != 0 and self.lkas_tx_blocked_age >= LKAS_TX_BLOCKED_FRAMES
+    self.lkas_refused_ours = refused and (self.lkas_refused_ours or echo_ours or self.lkas_rejected > 0)
     # Armed at road speed, then held while the refusal lasts.
     self.steer_refused_alert = refused and (self.steer_refused_alert or (
       self.lkas_refused_frames >= STEER_REFUSED_ALERT_FRAMES and self.lkas_refused_ours and
@@ -417,7 +424,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.lkas_effective = cp.vl["STEER_RATE"]["LKAS_EFFECTIVE"]
     self.lkas_track_state = cp.vl["STEER_RATE"]["LKAS_TRACK_STATE"] == 1
     # Count the torque requests the panda turned away; a refused zero carries nothing.
-    self.lkas_rejected = sum(1 for v in can_parsers[Bus.loopback].vl_all["CAM_LKAS"]["LKAS_REQUEST"] if v != 0)
+    rejected = can_parsers[Bus.loopback].vl_all["CAM_LKAS"]["LKAS_REQUEST"]
+    self.lkas_rejected = sum(1 for v in rejected if v != 0)
+    self.lkas_tx_blocked_age = 0 if len(rejected) else min(self.lkas_tx_blocked_age + 1, LKAS_TX_BLOCKED_FRAMES)
     if self.angle_eps:
       # angle frames carry zero torque, so lkas_rejected never counts them: count the refused DRIVE frames
       lkas = can_parsers[Bus.loopback].vl_all["CAM_LKAS"]
