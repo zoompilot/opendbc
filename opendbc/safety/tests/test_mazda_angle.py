@@ -721,8 +721,9 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
       self.assertFalse(self._gate_case(lambda p=page: (self._fast(), self._slow(page=p), self._fast(), self._fast())), page)
 
   def test_gate_wrong_build_on_ident(self):
-    # 0x07: revision 2.5, 0x08: 2.5.1, 0x09: 2.5.2, 0x0B: 2.5.4 (dropped 2026-12-08); 0x0D and anything else after the list
-    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0D, 0x0E, 0x1A, 0x1C, 0x8A, 0xFF):
+    # 0x07: revision 2.5, 0x08: 2.5.1, 0x09: 2.5.2, 0x0B: 2.5.4 (dropped 2026-12-08), 0x0E and 0x0F (never shipped); 0x11 and anything
+    # else after the list
+    for build in (0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0B, 0x0E, 0x0F, 0x11, 0x12, 0x1A, 0x1C, 0x1D, 0x8A, 0x8D, 0xFF):
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), build)
       # sticky: a right build after a wrong one does not clear it, nor a wrong one after a right one
       self.assertFalse(self._gate_case(lambda b=build: (self._slow(build=b), self._slow(), [self._fast() for _ in range(3)])), build)
@@ -735,14 +736,19 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
 
   def test_gate_listed_builds(self):
     # each build of an accepted pair passes with its own calibration (angle.BUILD_IDS: 0x0A revision 2.5.3, 0x0C 2.6.x)
-    self.assertEqual(angle.BUILD_IDS, (0x0A, 0x0C))
+    # 0x0D, revision 2.7's trial image, and 0x10, revision 2.8 (the EPS checks itself; the same checks here)
+    self.assertEqual(angle.BUILD_IDS, (0x0A, 0x0C, 0x0D, 0x10))
     for build in angle.BUILD_IDS:
       self.assertTrue(self._gate_case(lambda b=build: (self._slow(build=b), [self._fast() for _ in range(3)])), hex(build))
       self.assertTrue(self._gate_case(lambda b=build: (self._arm(), self._slow(build=b), self._fast())), hex(build))
 
   def test_gate_listed_cal_ids(self):
     # the IDENT page's (BUILD, CAL_ID) must be an accepted pair (angle.FIRMWARES): exactly r5 on 0x0A and r8n on 0x0C
-    self.assertEqual(set(angle.FIRMWARES), {(0x0A, 0xF272), (0x0C, 0x7D80), (0x0C, 0xDAA2)})
+    # and build 0x0D's trial pair (named: its CAL_IDs change with every rebuild of the block). The three older pairs are
+    # the same three, listed first and in the same order
+    self.assertEqual(list(angle.FIRMWARES)[:3], [(0x0A, 0xF272), (0x0C, 0x7D80), (0x0C, 0xDAA2)])
+    self.assertEqual(set(angle.FIRMWARES), {(0x0A, 0xF272), (0x0C, 0x7D80), (0x0C, 0xDAA2),
+                                            (0x0D, angle.CAL_ID_R9A), (0x10, angle.CAL_ID_R9B)})
     for build, cal_id in angle.FIRMWARES:
       payload = [build, *cal_id.to_bytes(2, "big")]
       self.assertTrue(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
@@ -754,7 +760,23 @@ class MazdaAngleBase(common.CarSafetyTest, common.AngleSteeringSafetyTest):
     # superseded) and cal_fd_r5 (0x5F86, dropped) on either build, and r8p (0x7ED5, built but not chosen), sticky like a
     # wrong build
     for build, cal_id in ((0x0A, 0x7D80), (0x0C, 0xF272), (0x0A, 0xA07B), (0x0C, 0xA07B), (0x0A, 0x5F86), (0x0C, 0x5F86),
-                          (0x0B, 0xF272), (0x0B, 0x5F86), (0x0A, 0xDAA2), (0x0C, 0x7ED5)):
+                          (0x0B, 0xF272), (0x0B, 0x5F86), (0x0A, 0xDAA2), (0x0C, 0x7ED5),
+                          # build 0x0D with every older calibration, with the trial's earlier CAL_IDs (0xAC27, 0x19B9, 0xF2CD,
+                          # 0xB85B, 0x6427, 0xD3D5), its swing blocks (0x539A, 0xFF17, 0xB581, 0x62E4 and today's 0x4DA6, not listed), one
+                          # bit off its pair; and its calibration on the older builds
+                          (0x0D, 0xF272), (0x0D, 0x7D80), (0x0D, 0xDAA2), (0x0D, 0xAC27), (0x0D, 0x19B9), (0x0D, 0x539A),
+                          (0x0D, 0xF2CD), (0x0D, 0xFF17), (0x0D, 0xB85B), (0x0D, 0xB581), (0x0D, 0x62E4),
+                          (0x0D, 0x6427), (0x0D, 0xD3D5), (0x0D, 0x4DA6),
+                          (0x0D, angle.CAL_ID_R9A ^ 0x0001), (0x0D, angle.CAL_ID_R9A ^ 0x8000), (0x0D, 0x4DA6 ^ 0x0100),
+                          (0x0D, 0x0000), (0x0D, 0xFFFF), (0x0A, angle.CAL_ID_R9A), (0x0C, angle.CAL_ID_R9A),
+                          (0x0A, 0x4DA6), (0x0C, 0x4DA6), (0x0B, angle.CAL_ID_R9A),
+                          (0x10, angle.CAL_ID_R9A), (0x10, angle.CAL_ID_R9B ^ 0x0001), (0x10, 0x6073),
+                          (0x10, 0x7228), (0x10, 0xEF73),
+                          # builds 0x0E and 0x0F (the 2.8 trials, never shipped) with every pair they had
+                          (0x0E, 0xEF73), (0x0E, 0x2800), (0x0E, 0x7228), (0x0E, angle.CAL_ID_R9B), (0x0F, 0x7228),
+                          (0x0F, angle.CAL_ID_R9B), (0x0F, 0x6073), (0x0F, angle.CAL_ID_R9A),
+                          (0x0D, angle.CAL_ID_R9B), (0x0C, angle.CAL_ID_R9B), (0x0D, 0x6073),
+                          (0x11, angle.CAL_ID_R9B)):
       payload = [build, *cal_id.to_bytes(2, "big")]
       self.assertFalse(self._gate_case(lambda p=payload: (self._slow(payload=p), [self._fast() for _ in range(3)])),
                        (hex(build), hex(cal_id)))

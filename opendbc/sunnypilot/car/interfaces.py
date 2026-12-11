@@ -221,6 +221,14 @@ def _initialize_toyota(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params
       CP_SP.flags |= ToyotaFlagsSP.TSS2_SMOOTH.value
 
 
+def _switch(params_dict: dict[str, str], key: str, default: bool) -> bool:
+  """A bool param as the car setup is handed it (a bool, "1" / "0", bytes, or nothing): default when it is not a number"""
+  try:
+    return int(params_dict[key]) == 1
+  except (KeyError, TypeError, ValueError):
+    return default
+
+
 def _initialize_mazda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_dict: dict[str, str]) -> None:
   if CP.brand == 'mazda':
     # The TJA button is fitted to some trims only and the fingerprint cannot tell, so the
@@ -228,3 +236,11 @@ def _initialize_mazda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
     if int(params_dict.get("MazdaTjaButton", 0)) == 1:
       CP_SP.flags |= MazdaFlagsSP.TJA_BUTTON.value
       CP_SP.safetyParam |= MazdaSafetyFlagsSP.TJA_BUTTON
+    # the angle EPS's trial switches: the plan lead is on unless the param says off (a missing param is on), the low-speed
+    # hold off unless it says on
+    if not _switch(params_dict, "MazdaEpsAnglePlanLead", True):
+      CP_SP.flags |= MazdaFlagsSP.ANGLE_NO_PLAN_LEAD.value
+    if _switch(params_dict, "MazdaEpsAngleLowSpeedHold", False):
+      CP_SP.flags |= MazdaFlagsSP.ANGLE_LOW_SPEED_HOLD.value
+    if _switch(params_dict, "MazdaEpsAngleRollBoost", False):
+      CP_SP.flags |= MazdaFlagsSP.ANGLE_ROLL_BOOST.value

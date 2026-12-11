@@ -167,6 +167,16 @@ static bool mazda_openpilot_controlling(void);
 #define MAZDA_ANGLE_CAL_ID_R5   0xF272U  // cal_target_r5, calibration v6
 #define MAZDA_ANGLE_CAL_ID_R8N  0x7D80U  // cal_target_r8n, calibration v8 (the spec26 serialiser's, as the build reports)
 #define MAZDA_ANGLE_CAL_ID_R8Q  0xDAA2U  // cal_target_r8q, calibration v8, revision 2.6.4's chosen tuning
+// 0x0D is revision 2.7 (a trial image, 2026-12-10), calibration v9: the driver override moves into the EPS; the wire and
+// everything this mode checks are unchanged. Its CAL_ID changes with every rebuild of the block: this line is the one to
+// edit (car/mazda/angle.py CAL_ID_R9A with it). The swing study's A/B block is not listed until the firmware review
+// clears it.
+#define MAZDA_ANGLE_CAL_ID_R9A  0x1598U  // cal_target_r9a
+// 0x10 is revision 2.8, calibration v12: the EPS checks itself (car/mazda/angle.py THIN_FIRMWARES); the wire and everything
+// this mode checks are unchanged. These lines are its pair (car/mazda/angle.py BUILD_16 / CAL_ID_R9B, checked by test).
+// Builds 0x0E and 0x0F (the 2.8 trials) never shipped and are not listed.
+#define MAZDA_ANGLE_BUILD_16    0x10U
+#define MAZDA_ANGLE_CAL_ID_R9B  0x13B7U  // cal_target_r9b, calibration v12
 typedef struct {
   uint8_t build;
   uint16_t cal_id;
@@ -177,6 +187,8 @@ static bool mazda_angle_firmware_known(uint8_t build, uint16_t cal_id) {
     {0x0AU, MAZDA_ANGLE_CAL_ID_R5},   // revision 2.5.3
     {0x0CU, MAZDA_ANGLE_CAL_ID_R8N},  // revision 2.6.x
     {0x0CU, MAZDA_ANGLE_CAL_ID_R8Q},  // revision 2.6.4
+    {0x0DU, MAZDA_ANGLE_CAL_ID_R9A},  // revision 2.7
+    {MAZDA_ANGLE_BUILD_16, MAZDA_ANGLE_CAL_ID_R9B},  // revision 2.8
   };
   bool known = false;
   for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_FIRMWARES) / sizeof(MAZDA_ANGLE_FIRMWARES[0])); i++) {

@@ -121,16 +121,15 @@ class CarControllerParams:
   ANGLE_STOCK_GATE_T = 3.5
   ANGLE_INHIBIT_ORIGIN_SPEED = 1.0  # m/s; the torque path's STEER_UNDELIVERED_ALERT_ORIGIN_SPEED until it moved to TRACK_STATE
   ANGLE_STOCK_OVERRIDE_T = 5.0
-  # steeringPressed on the angle EPS (report-only: the EPS's override law owns the wheel; openpilot reads it for its
-  # own logic, lane-change nudges, saturation). Hysteresis from 0x240 statistics (eps_angle override/tables dist_runs.md,
-  # dev routes, the law input in 0x240 counts): hands-off with the EPS steering, runs over 15 counts come 27 times an
-  # hour and last at most 104 ticks (0.42 s), over 10 at most 107 (0.43 s); a driver steering stays over 15 for 1.5 s
-  # at p99 of its runs. So: pressed after ANGLE_PRESS_ON_T over ANGLE_PRESS_ON, released after ANGLE_PRESS_OFF_T under
-  # ANGLE_PRESS_OFF. The torque path's 5-frame debounce at 15 would have reported those hands-off runs as presses.
-  ANGLE_PRESS_ON = 15
-  ANGLE_PRESS_ON_T = 0.5
-  ANGLE_PRESS_OFF = 10
-  ANGLE_PRESS_OFF_T = 0.2
+  # steeringPressed on the angle EPS is the torque path's own rule since 2026-12-10 (carstate.py: LKAS_LIMITS.STEER_THRESHOLD,
+  # 15 counts of 0x240, 5 frames), which is also Tesla's, Ford's, PSA's and VW MEB's shape. It was 0.5 s over 15 counts,
+  # on the reading that hands-off runs over 15 counts last up to 0.42 s (eps_angle override/tables dist_runs.md). Those runs
+  # are the hand arriving about 0.4 s before the EPS's hands-off flag clears, real presses (override/REPORT.md line 106);
+  # with the flag still set 0.6 s later the longest run over 15 counts is 40 ms in 23 h, and in 31.6 h of hands-off torque
+  # mode 3 runs reach 50 ms and 1 reaches 100 ms. On the three angle drives (12 min strictly hands-off) the torque never
+  # passed 13 counts. The 0.5 s missed 2 of 5 lane-change nudges on route 0000016a, both 0.44 s long (drive3_plans
+  # NUDGE_REPORT); replayed, the torque path's rule starts the lane change in 14 of 14 blinker windows with a push (12
+  # before), with the wheel a median 2.1 deg from where the push began instead of 7.3, and reports no press hands-off.
   # openpilot's own frames count as reaching the EPS while the panda returned one (src 128) in this long
   ANGLE_OWN_FRAME_T = 0.1
 

@@ -4,7 +4,7 @@ Copyright (c) 2026-, Zeph Leggett.
 This file is part of zoompilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 
-The angle sender's driver yield (angle.DriverYield): the target is pulled toward THETA as the driver's torque opposes
+The angle sender's driver yield (angle_legacy.DriverYield): the target is pulled toward THETA as the driver's torque opposes
 the plan, and handed back after a hold.
 """
 import numpy as np
@@ -12,11 +12,13 @@ import pytest
 
 from opendbc.car.lateral import get_max_angle_delta_vm
 from opendbc.car.mazda import angle
-from opendbc.car.mazda.angle import DriverYield, Reason
+from opendbc.car.mazda import angle_legacy
+from opendbc.car.mazda.angle import Reason
+from opendbc.car.mazda.angle_legacy import DriverYield
 from opendbc.car.mazda.tests.test_mazda_angle import Run
-from opendbc.car.mazda.values import CarControllerParams
+from opendbc.car.mazda.values import CarControllerParams, LKAS_LIMITS
 
-T0, T1 = angle.YIELD_BP
+T0, T1 = angle_legacy.YIELD_BP
 NS = 10_000_000   # one 100 Hz frame
 
 
@@ -42,17 +44,17 @@ class TestDriverYield:
 
   def test_no_direction_below_the_error_minimum(self):
     y = DriverYield()
-    assert y.update(0, angle.YIELD_ERR_MIN_DEG * 0.9, -30.) == 0.
-    assert y.update(NS, angle.YIELD_ERR_MIN_DEG, -30.) == 1.
+    assert y.update(0, angle_legacy.YIELD_ERR_MIN_DEG * 0.9, -30.) == 0.
+    assert y.update(NS, angle_legacy.YIELD_ERR_MIN_DEG, -30.) == 1.
 
   def test_hold_then_linear_release(self):
     y = DriverYield()
     y.update(0, -20., 30.)
-    hold = round(angle.YIELD_HOLD_S * 100)
+    hold = round(angle_legacy.YIELD_HOLD_S * 100)
     shares = [y.update(k * NS, -20., 0.) for k in range(1, 200)]
     assert all(s == 1. for s in shares[:hold - 1])
     falling = [s for s in shares if 0. < s < 1.]
-    assert len(falling) == pytest.approx(angle.YIELD_RELEASE_S * 100, abs=2)
+    assert len(falling) == pytest.approx(angle_legacy.YIELD_RELEASE_S * 100, abs=2)
     assert all(b <= a for a, b in zip(shares, shares[1:], strict=False)) and shares[-1] == 0.
 
   def test_attack_is_instant_and_refreshes_the_hold(self):
@@ -60,7 +62,7 @@ class TestDriverYield:
     assert y.update(0, -20., T0 + 3.) == pytest.approx(0.25)
     assert y.update(NS, -20., T1) == 1.
     k = 2
-    for _ in range(round(angle.YIELD_HOLD_S * 100) + 20):
+    for _ in range(round(angle_legacy.YIELD_HOLD_S * 100) + 20):
       y.update(k * NS, -20., T1)          # still asking for all of it: held, however long
       k += 1
     assert y.share == 1.
@@ -79,9 +81,9 @@ class TestDriverYield:
 
   def test_band_below_the_stock_exit(self):
     # the stock EPS leaves LKAS at 30 counts for 1.5 s, the cave's law latches out at 28: all of it is given up below both;
-    # the bottom is where the angle path's steeringPressed starts counting
-    assert T1 < 28. and T0 == CarControllerParams.ANGLE_PRESS_ON
-    assert tuple(CarControllerParams.STEER_OVERRIDE_BP) == angle.YIELD_BP
+    # the bottom is where steeringPressed starts counting, on the angle path as on the torque path
+    assert T1 < 28. and T0 == LKAS_LIMITS.STEER_THRESHOLD
+    assert tuple(CarControllerParams.STEER_OVERRIDE_BP) == angle_legacy.YIELD_BP
 
 
 class TestSenderYield:
@@ -117,7 +119,7 @@ class TestSenderYield:
     r = engaged(v)
     for _ in range(40):
       _, last = r.step(desired=0., wheel=60., v=v, reason=Reason.STEERING, theta_deg=60., torque=T1)
-    hold = round(angle.YIELD_HOLD_S * 100)
+    hold = round(angle_legacy.YIELD_HOLD_S * 100)
     targets = [r.step(desired=0., wheel=60., v=v, reason=Reason.STEERING, theta_deg=60.)[1] for _ in range(200)]
     assert all(t == last for t in targets[:hold - 1])     # held
     assert all(abs(b - a) <= 25 for a, b in zip([last] + targets, targets, strict=False))
@@ -155,7 +157,7 @@ class TestSenderYield:
     v = 20.
     a, b = engaged(v), engaged(v)
     for r in (a, b):
-      for _ in range(round(angle.ENGAGE_FADE_S * 100) + 10):   # past the engage fade, whose plan starts at the wheel
+      for _ in range(round(angle_legacy.ENGAGE_FADE_S * 100) + 10):   # past the engage fade, whose plan starts at the wheel
         r.step(desired=10., wheel=5., v=v, reason=Reason.STEERING, theta_deg=5.)
     for _ in range(200):
       ta = a.step(desired=10., wheel=5., v=v, reason=Reason.STEERING, theta_deg=5., torque=25.)
@@ -167,7 +169,7 @@ class TestSenderYield:
     # the host tracking monitor (stuck output) has no error to count
     v = 8.
     r = engaged(v)
-    for _ in range(round((angle.TRACK_HOLDOFF_S + angle.TRACK_TRIP_S) * 100) + 50):
+    for _ in range(round((angle_legacy.TRACK_HOLDOFF_S + angle_legacy.TRACK_TRIP_S) * 100) + 50):
       mode, _ = r.step(desired=0., wheel=30., v=v, reason=Reason.STEERING, theta_deg=30., torque=T1, u=0.)
       assert mode == angle.MODE_DRIVE
     assert r.s.track_trips == 0
@@ -212,7 +214,7 @@ class TestSenderYield:
       assert mode == angle.MODE_DRIVE
     assert abs(t / angle.DEG_TO_CAN - 0.25 * (ceiling + 5.)) < 0.2
     r = engaged(v)
-    for _ in range(round(angle.ENGAGE_FADE_S * 100) + 50):
+    for _ in range(round(angle_legacy.ENGAGE_FADE_S * 100) + 50):
       mode, t = r.step(desired=ceiling + 5., wheel=ceiling, v=v, reason=Reason.STEERING, theta_deg=ceiling)
       assert mode == angle.MODE_DRIVE
     assert ceiling - 1. < t / angle.DEG_TO_CAN <= ceiling + 0.05   # on the 0.1 deg grid
@@ -228,7 +230,7 @@ class TestCeilingEdge:
     r = engaged(self.V)
     ceiling = r.s.max_angle(self.V)
     plan = sign * (ceiling - 0.1)
-    for _ in range(round(angle.ENGAGE_FADE_S * 100) + 50):
+    for _ in range(round(angle_legacy.ENGAGE_FADE_S * 100) + 50):
       r.step(desired=plan, wheel=plan, v=self.V, reason=Reason.STEERING, theta_deg=plan)
     assert r.s.drive and r.s.driver_yield.share == 0.
     return r, ceiling, plan
@@ -263,7 +265,7 @@ class TestCeilingEdge:
       modes.append(r.step(desired=plan, wheel=w, v=self.V, reason=self._eps(r), theta_deg=w)[0])
       self._clean(r)
     first = modes.index(angle.MODE_DRIVE)
-    inside = next(k for k in range(80) if 1.5 - k * 0.1 <= -angle.YIELD_ERR_MIN_DEG + 1e-9)   # 25 frames in
+    inside = next(k for k in range(80) if 1.5 - k * 0.1 <= -angle_legacy.YIELD_ERR_MIN_DEG + 1e-9)   # 25 frames in
     assert first == inside
     assert modes[first:] == [angle.MODE_DRIVE] * (80 - first) and not r.s.yield_standby
     # STANDBY lasted the 30 frames held past the ceiling and 25 more back in: 0.55 s, once (0.45 s without the margin)
