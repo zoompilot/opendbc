@@ -456,7 +456,7 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     self._press_gas()
     for accel in (-2.0, 0.5):
       self.assertTrue(self._tx(self._accel_msg(accel)), accel)
-      built, out = self._build(self._radar(accel=0.3), self._accel_msg(accel))
+      built, out = self._build(self._radar(accel=-2.5), self._accel_msg(accel))
       self.assertTrue(built)
       self.assertEqual(round(accel * 1024), self._accel_raw(out))
     # out of range or disengaged, still nothing
@@ -464,6 +464,19 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     self.safety.set_controls_allowed(False)
     self.assertFalse(self._tx(self._accel_msg(-1.0)))
     self.assertFalse(self._build(self._radar(accel=0.3), self._accel_msg(-1.0))[0])
+
+  def test_no_more_braking_than_the_radar_under_gas(self):
+    # under a press the PCM gets no more braking than stock would send: the radar's, or none
+    self._engage()
+    self._speed(60)
+    cases = [(-2.0, -0.3, -0.3), (-2.0, 0.5, 0.0), (0.5, -1.0, 0.5), (-0.2, -1.0, -0.2), (-2.0, -3.8, -3.8)]
+    for gas in (False, True):
+      self._rx(self._user_gas_msg(self.GAS_PRESSED_THRESHOLD + 1 if gas else 0))
+      for op, radar, pressed in cases:
+        built, out = self._build(self._radar(accel=radar), self._accel_msg(op))
+        self.assertTrue(built)
+        expected = pressed if gas else (radar if radar < -3.5 else op)
+        self.assertAlmostEqual(expected, self._accel_raw(out) / 1024, delta=0.01, msg=(gas, op, radar))
 
   def test_no_stop_bits_against_the_gas(self):
     self._engage()
