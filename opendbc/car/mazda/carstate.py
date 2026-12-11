@@ -22,11 +22,12 @@ ANGLE_STOCK_GATE_FRAMES = round(CarControllerParams.ANGLE_STOCK_GATE_T / DT_CTRL
 ANGLE_STOCK_OVERRIDE_FRAMES = round(CarControllerParams.ANGLE_STOCK_OVERRIDE_T / DT_CTRL)
 ANGLE_OWN_FRAME_FRAMES = round(CarControllerParams.ANGLE_OWN_FRAME_T / DT_CTRL)
 STEER_REFUSED_ALERT_FRAMES = round(CarControllerParams.STEER_REFUSED_ALERT_T / DT_CTRL)
-# The race frames the panda sent this long ago still explain the PCM's echo (values.RACE_ECHO_*).
+# The race frames the panda sent this long ago still explain the PCM's echo (values.RACE_*).
 RACE_ECHO_WINDOW_FRAMES = round(CarControllerParams.RACE_ECHO_WINDOW_T / DT_CTRL)
-RACE_LOST_WINDOW_FRAMES = round(CarControllerParams.RACE_LOST_WINDOW_T / DT_CTRL)
-RACE_LOST_MIN_FRAMES = round(CarControllerParams.RACE_LOST_MIN_T / DT_CTRL)
-RACE_GAS_SETTLE_FRAMES = round(CarControllerParams.RACE_GAS_SETTLE_T / DT_CTRL)
+RACE_RADAR_TAKEN_WINDOW_FRAMES = round(CarControllerParams.RACE_RADAR_TAKEN_WINDOW_T / DT_CTRL)
+RACE_FREEZE_FRAMES = round(CarControllerParams.RACE_FREEZE_T / DT_CTRL)
+RACE_SETTLE_FRAMES = round(CarControllerParams.RACE_SETTLE_T / DT_CTRL)
+RACE_LIVE_FRAMES = 3
 
 # EPB.HOLD_STATE once the body ECU has taken the standstill hold
 HOLD_STATE_HOLDING = 3
@@ -106,13 +107,16 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.radar_accel = 0.
     self.radar_acc_active = False
     self.radar_hold = False
-    # Race frames the panda put on the wire (src 128), set by CarInterface.update each cycle, and
-    # each cycle's accels over the PCM echo's window. race_misses holds, per racing frame, whether
-    # the echo matched none of them.
+    # Race frames the panda put on the wire (src 128), set by CarInterface.update each cycle; each
+    # cycle's race and radar accels over the echo's window; per cycle, the echoes of the radar's
+    # command; how long the echo has been stale; how long the race has run free of the gas.
     self.race_frames_this_update: list[float] = []
     self.race_accels: deque[list[float]] = deque(maxlen=RACE_ECHO_WINDOW_FRAMES + 1)
-    self.race_misses: deque[bool] = deque(maxlen=RACE_LOST_WINDOW_FRAMES)
-    self.race_gas_off_frames = RACE_GAS_SETTLE_FRAMES
+    self.radar_accels: deque[list[float]] = deque(maxlen=RACE_ECHO_WINDOW_FRAMES + 1)
+    self.race_radar_taken: deque[int] = deque(maxlen=RACE_RADAR_TAKEN_WINDOW_FRAMES)
+    self.race_echo_stale = False
+    self.race_stale_frames = 0
+    self.race_settled_frames = 0
     # The camera's last CAM_LANEINFO payload and its staleness, latched by the interface.
     self.cam_laneinfo_raw: bytes | None = None
     self.cam_laneinfo_stale_frames = CAM_LANEINFO_FRESH_FRAMES
@@ -152,30 +156,42 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     return self.cam_laneinfo_raw is not None and self.cam_laneinfo_stale_frames < CAM_LANEINFO_FRESH_FRAMES
 
   def update_race(self, cp, gas_pressed: bool) -> bool:
-    """The live radar's CRZ_INFO, and whether the PCM still takes the race frames: True once its
-    0x21F echo has matched none of the race frames sent in its window on RACE_LOST_SHARE of the
-    recent racing frames, or it latched its radar-cruise inhibit. The echo is what the PCM accepted, so a radar frame that
-    beat ours shows up here whatever the reason, except under gas and for RACE_GAS_SETTLE_T after,
-    when the panda sent none and the radar's frame won by design."""
+    """The live radar's CRZ_INFO, and whether the PCM still takes the race frames (values.RACE_*):
+    True once its 0x21F echo shows the radar's command RACE_RADAR_TAKEN times in a window, or a
+    stale value for RACE_FREEZE_T, or it latched its radar-cruise inhibit. Under gas, and until the
+    race has run RACE_SETTLE_T free of it, the panda sent none or the echo trails, so the radar's
+    command is expected and nothing is counted."""
     info = cp.vl["CRZ_INFO"]
     self.radar_accel = info["ACCEL_CMD"]
     self.radar_acc_active = info["ACC_ACTIVE"] == 1
     self.radar_hold = any(info[s] == 1 for s in ("STOPPING", "STOPPING_2"))
 
     self.race_accels.append(self.race_frames_this_update)
-
-    events = cp.vl["CRZ_EVENTS"]
-    echo = events["ACCEL_CMD_ECHO"]
+    self.radar_accels.append(list(cp.vl_all["CRZ_INFO"]["ACCEL_CMD"]) or [self.radar_accel])
     racing = any(self.race_accels)
-    matched = any(abs(echo - accel) <= CarControllerParams.RACE_ECHO_TOL for frame in self.race_accels for accel in frame)
-    self.race_gas_off_frames = 0 if gas_pressed else min(self.race_gas_off_frames + 1, RACE_GAS_SETTLE_FRAMES)
+    # still sending: a race frame in the last RACE_LIVE_FRAMES cycles (the panda sends at 50 Hz).
+    # Once the race ends the echo trails our last frame with the radar's command: not a loss.
+    live = any(list(self.race_accels)[-RACE_LIVE_FRAMES:])
+    self.race_settled_frames = 0 if gas_pressed or not live else min(self.race_settled_frames + 1, RACE_SETTLE_FRAMES)
+    settled = self.race_settled_frames >= RACE_SETTLE_FRAMES
+
+    tol = CarControllerParams.RACE_ECHO_TOL
+    taken = 0
+    for echo in cp.vl_all["CRZ_EVENTS"]["ACCEL_CMD_ECHO"]:
+      ours = any(abs(echo - a) <= tol for frame in self.race_accels for a in frame)
+      radar = not ours and any(abs(echo - a) <= tol for frame in self.radar_accels for a in frame)
+      taken += radar
+      self.race_echo_stale = not ours and not radar
+    # the stale run is timed in cycles, so it does not hang on the echo's rate
+    self.race_stale_frames = self.race_stale_frames + 1 if settled and self.race_echo_stale else 0
+    if not settled:
+      taken = 0
+    self.race_radar_taken.append(taken)
     if not racing:
-      self.race_misses.clear()
-    elif self.race_gas_off_frames >= RACE_GAS_SETTLE_FRAMES:
-      self.race_misses.append(not matched)
-    lost = len(self.race_misses) >= RACE_LOST_MIN_FRAMES and \
-           sum(self.race_misses) >= CarControllerParams.RACE_LOST_SHARE * len(self.race_misses)
-    return events["CRUISE_INHIBIT"] == 1 or lost
+      self.race_radar_taken.clear()
+
+    lost = sum(self.race_radar_taken) >= CarControllerParams.RACE_RADAR_TAKEN or self.race_stale_frames >= RACE_FREEZE_FRAMES
+    return cp.vl["CRZ_EVENTS"]["CRUISE_INHIBIT"] == 1 or lost
 
   def update_angle_pressed(self, torque: float) -> bool:
     """steeringPressed on the angle EPS, with hysteresis in level and time (values.py ANGLE_PRESS_*)."""

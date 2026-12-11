@@ -76,21 +76,22 @@ class CarControllerParams:
   # The accel request to the panda's race slot, at the radar's own 50 Hz (100 Hz control frames).
   LONG_STEP = 2
 
-  # The race is lost when the PCM's 0x21F echo of the accel it accepted matches none of the race
-  # frames the panda sent in the last RACE_ECHO_WINDOW_T on RACE_LOST_SHARE of the racing frames
-  # in the last RACE_LOST_WINDOW_T, once RACE_LOST_MIN_T of them are in. A share, not a run: a
-  # late race frame loses only some cycles to the radar, and the odd won cycle would reset a run.
-  # The echo's LSB is 0.0315.
-  RACE_ECHO_TOL = 0.1          # m/s2
-  RACE_ECHO_WINDOW_T = 0.1     # s: the PCM samples the echo every 50 ms, 40-60 ms behind
-  RACE_LOST_WINDOW_T = 1.0     # s
-  RACE_LOST_MIN_T = 0.5        # s
-  RACE_LOST_SHARE = 0.3
-  # The panda sends no race frame under gas, so the radar's frame wins those cycles and the echo
-  # shows it until RACE_GAS_SETTLE_T after the gas ends (echo lag plus a PCM sample). Those echoes
-  # are not counted: a foot resting on the pedal flickered PEDAL_GAS 0/4 every 50-150 ms and the
-  # trailing echoes alone reached the share (route 7c735af5fce56485/00000260 t+323).
-  RACE_GAS_SETTLE_T = 0.2      # s
+  # The PCM echoes the accel it accepted in 0x21F (LSB 0.0315). Each echo frame is ours when it is
+  # within RACE_ECHO_TOL of a race frame the panda sent in the last RACE_ECHO_WINDOW_T (the PCM
+  # samples every 50 ms and echoes 40-60 ms behind), the radar's when it matches only the radar's
+  # command, else stale. The race is lost on RACE_RADAR_TAKEN echo frames (50 Hz) of the radar's
+  # command in RACE_RADAR_TAKEN_WINDOW_T, two of the PCM's samples, or on stale echoes for RACE_FREEZE_T (the
+  # PX2G-188K2-F freeze, route 21d103861daeed11/163; PXFG-188K2-C reads stale for up to 0.2 s).
+  # 17 race drives on five PCMs took the radar's command only under gas, at cruise-off and as the
+  # race starts, so neither is counted until RACE_SETTLE_T after the gas or the race's start: the
+  # panda sends no race frame under gas and the echo trails it by up to 110 ms. A foot resting on
+  # the pedal flickered PEDAL_GAS 0/4 every 50-150 ms (route 7c735af5fce56485/00000260 t+323).
+  RACE_ECHO_TOL = 0.1             # m/s2
+  RACE_ECHO_WINDOW_T = 0.15       # s
+  RACE_RADAR_TAKEN = 5            # echo frames
+  RACE_RADAR_TAKEN_WINDOW_T = 1.0  # s
+  RACE_FREEZE_T = 0.3             # s
+  RACE_SETTLE_T = 0.2             # s
 
   CAM_LANEINFO_FRESH_T = 1.5   # longer than one ~2 Hz CAM_LANEINFO period
 

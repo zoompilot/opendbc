@@ -395,7 +395,8 @@ def carstate_record(ci, cs, cs_sp, safety) -> dict:
     "steerFaultPermanent": cs.steerFaultPermanent, "stockFcw": cs.stockFcw, "canValid": cs.canValid,
     "canTimeout": cs.canTimeout, "buttonEnable": cs.buttonEnable,
     "buttons": [[str(b.type), b.pressed] for b in cs.buttonEvents], "speedLimit": round(cs_sp.speedLimit, 4),
-    "radarHold": ci.CS.radar_hold, "raceLost": sum(ci.CS.race_misses), "distanceFarther": int(ci.CS.distance_more_button), "lkasArming": ci.CS.lkas_arming,
+    "radarHold": ci.CS.radar_hold, "raceLost": sum(ci.CS.race_radar_taken) + ci.CS.race_stale_frames,
+    "distanceFarther": int(ci.CS.distance_more_button), "lkasArming": ci.CS.lkas_arming,
     "pandaControls": safety.get_controls_allowed(), "pandaLateral": safety.get_controls_allowed_lateral(),
     "pandaMain": safety.get_acc_main_on(),
   }

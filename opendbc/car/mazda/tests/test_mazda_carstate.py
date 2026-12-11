@@ -253,9 +253,10 @@ class TestRaceMonitor:
       echo_now = echo(i) if callable(echo) else echo
       gas_now = bool(gas and gas(i))
       gas_prev = bool(gas and gas(i - 1))
-      msgs = [pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 30, "PEDAL_GAS": 4 if gas_now else 0}),
-              pk.make_can_msg("CRZ_EVENTS", 0, {"ACCEL_CMD_ECHO": echo_now, "CRUISE_INHIBIT": inhibit})]
+      msgs = [pk.make_can_msg("ENGINE_DATA", 0, {"SPEED": 30, "PEDAL_GAS": 4 if gas_now else 0})]
       if i % 2 == 0:
+        # 0x21F and 0x21B at 50 Hz, as on the car
+        msgs.append(pk.make_can_msg("CRZ_EVENTS", 0, {"ACCEL_CMD_ECHO": echo_now, "CRUISE_INHIBIT": inhibit}))
         msgs.append(pk.make_can_msg("CRZ_INFO", 0, {"ACC_ACTIVE": 1, "ACCEL_CMD": radar_accel, "COUNTER": (i // 2) % 16}))
         if race_accel is not None and not gas_prev:
           msgs.append((CRZ_INFO, mazdacan.create_accel_request(pk, (i // 2 + 1) % 16, race_accel)[1], 128))
@@ -274,27 +275,54 @@ class TestRaceMonitor:
     ret, _ = self.drive(CI, 2.0, race_accel=0.5, echo=0.5)
     assert not ret.accFaulted
 
-  def test_echo_stuck_on_the_radar_faults_once_enough_frames_are_in(self):
+  def test_the_radars_command_faults_within_two_pcm_samples(self):
     CI = car_interface(alpha_long=True)
-    ret, n = self.drive(CI, CarControllerParams.RACE_LOST_MIN_T - 0.1, race_accel=0.5, echo=-0.4)
+    ret, n = self.drive(CI, 1.0, race_accel=0.5, echo=0.5)
     assert not ret.accFaulted
-    ret, n = self.drive(CI, 0.2, race_accel=0.5, echo=-0.4, start=n)
+    # five echo frames of the radar's command, 100 ms: the fifth faults
+    ret, n = self.drive(CI, 0.08, race_accel=0.5, echo=-0.4, start=n)
+    assert not ret.accFaulted
+    ret, n = self.drive(CI, 0.02, race_accel=0.5, echo=-0.4, start=n)
     assert ret.accFaulted
-    # the echo coming back clears it once the misses fall under the share
-    ret, _ = self.drive(CI, CarControllerParams.RACE_LOST_WINDOW_T, race_accel=0.5, echo=0.5, start=n)
+    # the echo coming back clears it once the window has passed
+    ret, _ = self.drive(CI, CarControllerParams.RACE_RADAR_TAKEN_WINDOW_T + 0.05, race_accel=0.5, echo=0.5, start=n)
     assert not ret.accFaulted
 
   def test_a_partial_loss_faults(self):
-    # a late race frame loses some cycles to the radar: misses in runs far shorter than the window
-    # (PW8G emulation, race 16-19 ms behind the radar) still fault on their share
+    # a late race frame loses some cycles to the radar (PW8G emulation, race 16-19 ms behind)
     CI = car_interface(alpha_long=True)
     ret, _ = self.drive(CI, 2.0, race_accel=0.5, echo=lambda i: -0.4 if i % 25 < 10 else 0.5)
     assert ret.accFaulted
 
-  def test_echo_lag_at_the_start_never_faults(self):
-    # the echo trails the first race frames by up to 60 ms
+  def test_one_lost_cycle_in_a_second_is_tolerated(self):
+    # one of the PCM's 50 ms samples (three echo frames) per second, as the odd late race frame
     CI = car_interface(alpha_long=True)
-    ret, _ = self.drive(CI, 2.0, race_accel=0.5, echo=lambda i: -0.4 if i < 6 else 0.5)
+    ret, _ = self.drive(CI, 5.0, race_accel=0.5, echo=lambda i: -0.4 if 50 <= i % 100 < 56 else 0.5)
+    assert not ret.accFaulted
+
+  def test_echo_lag_at_the_start_never_faults(self):
+    # the echo trails the first race frames by up to 110 ms
+    CI = car_interface(alpha_long=True)
+    ret, _ = self.drive(CI, 2.0, race_accel=0.5, echo=lambda i: -0.4 if i < 11 else 0.5)
+    assert not ret.accFaulted
+
+  def test_a_frozen_echo_faults(self):
+    # the PCM stops updating its echo: neither ours nor the radar's (route 21d103861daeed11/163)
+    CI = car_interface(alpha_long=True)
+    ret, n = self.drive(CI, 1.0, race_accel=0.5, echo=0.5)
+    # stale once our 0.5 has left the echo's window
+    P = CarControllerParams
+    ret, n = self.drive(CI, P.RACE_ECHO_WINDOW_T + P.RACE_FREEZE_T - 0.05, race_accel=0.2, echo=0.5, start=n)
+    assert not ret.accFaulted
+    ret, _ = self.drive(CI, 0.1, race_accel=0.2, echo=0.5, start=n)
+    assert ret.accFaulted
+
+  def test_a_stale_read_never_faults(self):
+    # PXFG-188K2-C held an old echo for 0.2 s (route 7c735af5fce56485/00000260 t+1730.7)
+    CI = car_interface(alpha_long=True)
+    ret, n = self.drive(CI, 1.0, race_accel=0.5, echo=0.5)
+    ret, n = self.drive(CI, 0.2, race_accel=0.2, echo=0.5, start=n)
+    ret, _ = self.drive(CI, 1.0, race_accel=0.2, echo=0.2, start=n)
     assert not ret.accFaulted
 
   # Route 7c735af5fce56485/00000260 t+322.4-323.3: a foot resting on the pedal, PEDAL_GAS 0/4.
@@ -312,13 +340,13 @@ class TestRaceMonitor:
 
   def test_gas_flicker_never_faults(self):
     CI = car_interface(alpha_long=True)
-    ret, n = self.drive(CI, 5.0, race_accel=0.5, echo=self.flicker_echo, gas=self.flicker)
-    assert not ret.accFaulted
-    assert sum(CI.CS.race_misses) <= 0.1 * len(CI.CS.race_misses)  # the start's echo lag only
+    for start in range(0, 500, 10):
+      ret, _ = self.drive(CI, 0.1, race_accel=0.5, echo=self.flicker_echo, gas=self.flicker, start=start)
+      assert not ret.accFaulted
 
   def test_a_loss_under_gas_flicker_still_faults(self):
-    # the PCM stops taking the race frames while the driver keeps tapping: the frames between taps,
-    # once the gas has settled, still fill the share
+    # the PCM stops taking the race frames while the driver keeps tapping: the echoes between taps,
+    # once the gas has settled, still count
     CI = car_interface(alpha_long=True)
     faulted = False
     for start in range(0, 500, 10):
@@ -330,8 +358,7 @@ class TestRaceMonitor:
     CI = car_interface(alpha_long=True)
     ret, n = self.drive(CI, 0.5, race_accel=0.5, echo=-0.4, gas=lambda i: True)
     assert not ret.accFaulted
-    ret, _ = self.drive(CI, CarControllerParams.RACE_GAS_SETTLE_T + CarControllerParams.RACE_LOST_MIN_T + 0.05,
-                        race_accel=0.5, echo=-0.4, start=n)
+    ret, _ = self.drive(CI, CarControllerParams.RACE_SETTLE_T + 0.1, race_accel=0.5, echo=-0.4, start=n)
     assert ret.accFaulted
 
   def test_no_race_frames_never_faults(self):
