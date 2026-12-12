@@ -47,6 +47,8 @@ EPS_PROJECTIONS = {
   "cx9": (CAR.MAZDA_CX9, None, False, False),
   "mazda3": (CAR.MAZDA_3, None, False, False),
   "mazda6": (CAR.MAZDA_6, None, False, False),
+  # the 2016 Atenza's own EPS is legacy firmware: the 45 kph floor, stock long on the radar's tracks
+  "mazda6_gj": (CAR.MAZDA_6_GJ, b'G46D-3210X-B-00' + b'\x00' * 9, False, False),
   # the first-generation radar speaks no track dialect: the swap lifts the floor, no teardown is offered
   "ke": (CAR.MAZDA_CX5_KE, None, False, False),
   "ke_swapped_eps": (CAR.MAZDA_CX5_KE, SWAPPED_EPS_FW, True, False),
@@ -106,7 +108,7 @@ class TestMazdaEps:
     assert swapped.wheelbase == stock.wheelbase
     assert swapped.tireStiffnessFactor == stock.tireStiffnessFactor
 
-  @pytest.mark.parametrize("candidate", [CAR.MAZDA_CX5_KE, CAR.MAZDA_CX5, CAR.MAZDA_CX9, CAR.MAZDA_3, CAR.MAZDA_6])
+  @pytest.mark.parametrize("candidate", [CAR.MAZDA_CX5_KE, CAR.MAZDA_CX5, CAR.MAZDA_CX9, CAR.MAZDA_3, CAR.MAZDA_6, CAR.MAZDA_6_GJ])
   def test_docs_are_generated_without_firmware(self, candidate):
     # car_fw is empty in docs mode, and the car picker consumes docs mode: every platform must
     # stay selectable there.

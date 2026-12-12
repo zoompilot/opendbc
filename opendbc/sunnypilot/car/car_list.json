@@ -3001,6 +3001,16 @@
     ],
     "package": "All"
   },
+  "Mazda 6 2016": {
+    "platform": "MAZDA_6_GJ",
+    "make": "Mazda",
+    "brand": "mazda",
+    "model": "6",
+    "year": [
+      "2016"
+    ],
+    "package": "All"
+  },
   "Mazda 6 2017-20": {
     "platform": "MAZDA_6",
     "make": "Mazda",
