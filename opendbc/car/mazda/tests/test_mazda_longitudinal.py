@@ -155,6 +155,25 @@ def test_own_latched_hold_releases_on_one_pulse(cc, cs):
   assert all(accel_cmd_raw([(CRZ_INFO, d, 0)]) <= 250 for d in sent)
 
 
+def test_still_stopped_launch_climbs_at_stocks_release_ramp(cc, cs):
+  """Stock lets a stop go at +25 raw a frame (1.22 m/s3) the whole way to motion. The breakaway
+  climbed at 2.5 and reached its 1.45 ceiling the moment the car moved, 0.5 over stock's command at
+  motion; motion came 0.76 to 0.82 s after the DSC let go whatever the ramp (routes 000001ad-b1).
+  Race only: teardown keeps its 2.5 climb, which its golden transmit pins."""
+  assert cc.accel_shaper.race
+  stop(cc, cs, 3.0)
+  cmds = []
+  for _ in range(seconds(3.0)):
+    step_long(cc, cs, accel=0.8, standstill=True, cruise_engaged=True)
+    cmds.append(cc.accel_last)
+  # from stock's one-frame relax on
+  relaxed = cmds.index(pytest.approx(CarControllerParams.ACCEL_RELEASE_BAND, abs=1e-6))
+  climb = np.diff(cmds[relaxed:])
+  assert climb.max() <= CarControllerParams.ACCEL_RELEASE_RAMP * DT_CTRL + 1e-9
+  # it still gets there: the full breakaway ceiling while the car has not moved
+  assert cmds[-1] == pytest.approx(CarControllerParams.ACCEL_BREAKAWAY_MAX, abs=1e-6)
+
+
 def test_radar_hold_takes_the_bits_back(cc, cs):
   stop(cc, cs, 1.0)
   for dat in stop(cc, cs, 1.0, radar_hold=True, radar_accel=-1.0):
@@ -323,19 +342,23 @@ def test_brake_release_is_bounded_and_gives_up(cc, cs):
 def test_teardown_keeps_its_brake_release():
   """The radar teardown keeps the release it drove with: up to +0.45 at any speed, back down at the lift rate."""
   shaper, sm = AccelShaper(race=False), StandstillHold()
+
+  def step(accel, friction_braking=True):
+    return shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=friction_braking)
+
   accel, peak = 0., 0.
   for _ in range(seconds(0.5)):
-    accel = shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=True)
+    accel = step(accel)
     peak = max(peak, accel)
   assert peak == pytest.approx(CarControllerParams.ACCEL_BRAKE_RELEASE_MAX, abs=1e-6)
-  after = shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=False)
+  after = step(accel, friction_braking=False)
   assert after == pytest.approx(accel + CarControllerParams.ACCEL_LIFT_LIMIT * DT_CTRL, abs=1e-6)
   # and gives up after its own 0.75 s
   shaper = AccelShaper(race=False)
   for _ in range(seconds(CarControllerParams.ACCEL_BRAKE_RELEASE_T)):
-    accel = shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=True)
+    accel = step(accel)
   assert accel == pytest.approx(CarControllerParams.ACCEL_BRAKE_RELEASE_MAX, abs=1e-6)
-  accel = shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=True)
+  accel = step(accel)
   assert accel < CarControllerParams.ACCEL_BRAKE_RELEASE_MAX
 
 

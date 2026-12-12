@@ -61,13 +61,14 @@ def test_grade_lowers_the_coast_and_is_slewed():
 def test_grade_holds_through_braking_and_shifts(cause):
   m = CoastModel()
   run(m, 3.)
+  gear = 5 if cause == "shift" else 6
   if cause == "dsc":
     run(m, 1., acc_x=1.0, dsc_braking=True)
   else:
-    run(m, DT_CTRL, gear=5)
-  out = run(m, GRADE_HOLD - 0.05, acc_x=1.0, gear=5 if cause == "shift" else 6)
+    run(m, DT_CTRL, gear=gear)
+  out = run(m, GRADE_HOLD - 0.05, acc_x=1.0, gear=gear)
   assert out.observer_frozen and out.grade == pytest.approx(0., abs=1e-6)
-  out = run(m, 1., acc_x=1.0, gear=5 if cause == "shift" else 6)
+  out = run(m, 1., acc_x=1.0, gear=gear)
   assert not out.observer_frozen and out.grade > 0.5
 
 

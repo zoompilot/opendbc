@@ -15,7 +15,7 @@ from opendbc.car import structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carstate import ButtonType, LKAS_REARM_FRAMES, LKAS_REARM_FAULT_FRAMES, STEER_REFUSED_ALERT_FRAMES
-from opendbc.car.mazda.tests.conftest import car_interface, car_params, car_params_sp, packer, parse_frame
+from opendbc.car.mazda.tests.conftest import CRZ_CTRL, CRZ_INFO, car_interface, car_params, car_params_sp, packer, parse_frame
 from opendbc.car.mazda.values import CAR, GAS_PRESSED_HOLD, GAS_PRESSED_ON, CarControllerParams
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
@@ -28,7 +28,6 @@ NAV_SPEED_LIMIT = 0x3d1
 CLUSTER_DISPLAY = 0x4f3
 CRZ_EVENTS = 0x21f
 DSC_CRUISE_BRAKE = 0x21e
-CRZ_INFO = 0x21b
 
 # Real CAM_LANEINFO prefixes, captured on two CX-5 2022s running the same FSC firmware
 # (GSH7-67XK2-U). Only byte 1 differs: bit 5 is BIT2, bit 6 is NO_ERR_BIT.
@@ -87,9 +86,6 @@ class TestStockFcw:
     self.feed_21d(CI, self.IDLE)
     ret, _ = feed(CI, 1, (CAM_PEDESTRIAN, bytes.fromhex("07fa3c0000000000"), 2), (CAM_EMPTY, self.IDLE, 2))
     assert ret.stockFcw is True
-
-
-CRZ_CTRL = 0x21c
 
 
 class TestStockRadarAlerts:
