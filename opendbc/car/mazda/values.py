@@ -302,6 +302,14 @@ STEER_TO_ZERO_EPS_FW = {
 # Platforms that ship the steer-to-zero EPS from the factory: what an unread EPS falls back to.
 STEER_TO_ZERO_PLATFORMS = frozenset({CAR.MAZDA_CX5_2022, CAR.MAZDA_CX8_2023})
 
+# Older bodies that run openpilot only with retrofitted parts. Their FW_VERSIONS entries list the
+# engine and transmission alone, the ECUs known to come with the body: the camera, radar, EPS and
+# ABS may have come with the retrofit, donor parts vary car to car, and listing them would fail the
+# exact match of every other combination. What a fitted part changes comes from its own firmware
+# (STEER_TO_ZERO_EPS_FW, G46L_RADAR_FW), whatever the platform.
+RETROFIT_PLATFORMS = frozenset({CAR.MAZDA_CX5_KE})
+RETROFIT_BODY_ECUS = frozenset({Ecu.engine, Ecu.transmission})
+
 # The 2016.5-era radar an EPS-swapped older body can keep: no tracks on bus 0, one static frame
 # (docs/zoompilot/mazda-longitudinal.md). Stored unpadded and matched with nulls stripped.
 G46L_RADAR_FW = {

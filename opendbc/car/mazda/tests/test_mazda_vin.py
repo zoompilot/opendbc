@@ -9,7 +9,7 @@ import pytest
 from opendbc.car.fw_versions import match_fw_to_car
 from opendbc.car.mazda.fingerprints import FW_VERSIONS
 from opendbc.car.mazda.tests.conftest import Ecu, car_fw
-from opendbc.car.mazda.values import CAR, match_fw_to_car_fuzzy, platform_from_vin
+from opendbc.car.mazda.values import CAR, RETROFIT_BODY_ECUS, RETROFIT_PLATFORMS, match_fw_to_car_fuzzy, platform_from_vin
 from opendbc.car.vin import VIN_UNKNOWN
 
 # a steer-to-zero EPS a swap donates; the CX-5 2022 list also carries legacy firmware now
@@ -28,6 +28,34 @@ def swap_fw(eps=DONOR_EPS_FW, engine=UNKNOWN_ENGINE_FW, trans=UNKNOWN_TRANS_FW) 
   """A swapped EPS on dealer-updated body ECUs, as the real matcher sees it."""
   return [car_fw(Ecu.eps, 0x730, eps), car_fw(Ecu.engine, 0x7e0, engine),
           car_fw(Ecu.abs, 0x760, UNKNOWN_ABS_FW), car_fw(Ecu.transmission, 0x7e1, trans)]
+
+
+# Logged firmware responses of retrofit cars. Only the engine and transmission are known to
+# have come with the body (RETROFIT_PLATFORMS); every other ECU may be a donor part.
+FW_ADDRS = {Ecu.eps: 0x730, Ecu.engine: 0x7e0, Ecu.fwdRadar: 0x764, Ecu.abs: 0x760, Ecu.fwdCamera: 0x706,
+            Ecu.transmission: 0x7e1}
+# the 2016.5 CX-5 KE: a 2022 CX-5 EPS swapped onto first-generation ECUs
+KE_REPORT = {
+  Ecu.eps: DONOR_EPS_FW,
+  Ecu.engine: b'PYAS-188K2-C' + b'\x00' * 12,
+  Ecu.fwdRadar: b'G46L-67XA1-C' + b'\x00' * 12,
+  Ecu.abs: b'KA0G-437AS-0-03' + b'\x00' * 9,
+  Ecu.fwdCamera: b'GMG6-67XK2-G' + b'\x00' * 12,
+  Ecu.transmission: b'PYAS-21PS1-D' + b'\x00' * 12,
+}
+# firmware no platform lists, in place of a different donor part
+OTHER_PART_FW = {
+  Ecu.eps: UNKNOWN_EPS_FW,
+  Ecu.fwdRadar: b'ZZ99-67XK2-Z' + b'\x00' * 12,
+  Ecu.abs: UNKNOWN_ABS_FW,
+  Ecu.fwdCamera: b'ZZ99-67XK2-Y' + b'\x00' * 12,
+}
+
+
+def report_fw(report: dict, changed: dict | None = None) -> list:
+  """A logged report with some ECUs' firmware replaced, keyed by Ecu."""
+  changed = changed or {}
+  return [car_fw(ecu, FW_ADDRS[ecu], changed.get(ecu, version)) for ecu, version in report.items()]
 
 
 def make_vin(wmi: str, chassis_code: str, year_code: str) -> str:
@@ -200,13 +228,12 @@ class TestMatchFwToCarVinFallback:
     assert exact_match
     assert matches == {str(CAR.MAZDA_CX9_2021)}
 
-  def test_reported_ke_exact_matches_on_its_body_ecus(self):
-    # the 2016.5 report: a 2022 CX-5 EPS swap riding on first-generation body ECUs.
-    # The swap firmware stays under MAZDA_CX5_2022; the body ECUs alone exact-match
-    # the chassis, and no EPS entry exists to contradict the swap
-    donor_eps = FW_VERSIONS[CAR.MAZDA_CX5_2022][(Ecu.eps, 0x730, None)][1]  # KSD5, the reported swap
-    body = [car_fw(ecu, addr, versions[0]) for (ecu, addr, _), versions in FW_VERSIONS[CAR.MAZDA_CX5_KE].items()]
-    exact_match, matches = match_fw_to_car(body + [car_fw(Ecu.eps, 0x730, donor_eps)], make_vin('JM3', 'KE', 'G'))
+  @pytest.mark.parametrize("ecu", [None, *OTHER_PART_FW])
+  def test_reported_ke_exact_matches_on_its_body_ecus(self, ecu):
+    # the 2016.5 report: the engine and transmission alone exact-match the chassis, whatever
+    # camera, radar, EPS or ABS the car carries. The swap firmware stays under MAZDA_CX5_2022
+    changed = {ecu: OTHER_PART_FW[ecu]} if ecu else {}
+    exact_match, matches = match_fw_to_car(report_fw(KE_REPORT, changed), make_vin('JM3', 'KE', 'G'))
     assert exact_match
     assert matches == {str(CAR.MAZDA_CX5_KE)}
 
@@ -251,3 +278,12 @@ class TestMatchFwToCarVinFallback:
     # with no usable VIN the same engine names its platform
     for vin in (VIN_UNKNOWN, 'JM3KF2L50NI000042', make_vin('JM0', 'TC', 'A')):
       assert match_fw_to_car(fw, vin)[1] == {str(CAR.MAZDA_3)}, vin
+
+
+class TestRetrofitPlatforms:
+  @pytest.mark.parametrize("platform", sorted(RETROFIT_PLATFORMS))
+  def test_fingerprint_lists_only_the_engine_and_transmission(self, platform):
+    # any other ECU on a retrofit body may be a donor part: it identifies the donor, not the car
+    ecus = {ecu for ecu, _, _ in FW_VERSIONS[platform]}
+    assert ecus <= RETROFIT_BODY_ECUS, f"{platform} lists {sorted(ecus - RETROFIT_BODY_ECUS)}"
+    assert ecus == RETROFIT_BODY_ECUS, f"{platform} needs both its engine and transmission"
