@@ -39,7 +39,7 @@ from opendbc.car import DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda.tests.eps_sim import EpsModel
 from opendbc.car.mazda.interface import CarInterface
-from opendbc.car.mazda.mazdacan import crz_info_accel
+from opendbc.car.mazda.mazdacan import CRZ_INFO_IDLE, crz_info_accel
 from opendbc.car.mazda.tests.conftest import (DBC_NAME, LongCtrlState, SendButtonState, VisualAlert, car_control, car_control_sp, car_controller, car_params,
                                               car_params_sp, eps_fw, mazda_car_state, radar_fw, set_car_state, split_inputs)
 from opendbc.car.mazda.values import CAR, G46L_RADAR_FW
@@ -314,11 +314,8 @@ class SimCar:
       "SEATBELT": {"DRIVER_SEATBELT": 1},
       "CRZ_BTNS": {"CTR": self.btn_counter, **IDLE_BUTTONS, **BUTTONS[s["button"]]},
       "CRZ_CTRL": {"CRZ_AVAILABLE": s["armed"] or s["active"], "CRZ_ACTIVE": s["active"]},
-      # the CX-5 radar's idle fields (byte 0 0x01, the second accel field at 0.0): a frame without them is an
-      # emergency to the panda's race (mazda.h, mazda_radar_frame_acc_only)
-      "CRZ_INFO": {"COUNTER": f // 2 % 16, "ACC_ACTIVE": s["active"], "ACCEL_CMD": -1.0 if hold else s["radar_accel"],
-                   "STOPPING": hold, "STOPPING_2": hold, "RESUME_UNLATCHING": s["active"] and s["radar_resume"],
-                   "ERROR_STATUS": 1, "STATIC_1": 0x7FF},
+      "CRZ_INFO": {**CRZ_INFO_IDLE, "COUNTER": f // 2 % 16, "ACC_ACTIVE": s["active"], "ACCEL_CMD": -1.0 if hold else s["radar_accel"],
+                   "STOPPING": hold, "STOPPING_2": hold, "RESUME_UNLATCHING": s["active"] and s["radar_resume"]},
       "CAM_LKAS": {"CTR": f // 2 % 16, "BIT_1": 1},
       "CAM_EMPTY": {"STATUS": 0x7f}, "CAM_PEDESTRIAN": {},
       "CAM_SETTINGS": {"LKAS_INERVENTION_ON1": s["lane_keep"]},

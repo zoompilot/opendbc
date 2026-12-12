@@ -10,7 +10,7 @@ from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.mazda import angle, eps_model, mazdacan
 from opendbc.car.mazda.longitudinal import AccelShaper, StandstillHold
-from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags
+from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags, radar_race
 
 from opendbc.sunnypilot.car.mazda.icbm import IntelligentCruiseButtonManagementInterface
 from opendbc.sunnypilot.car.mazda.mads import MadsCarController
@@ -82,6 +82,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.dash_warning_on_bus = False
     # The angle EPS (angle.py): 0x243 carries M1 angle frames only, never a torque request.
     self.angle_sender = angle.AngleSender() if CP.flags & MazdaFlags.ANGLE_EPS else None
+    self.radar_race = radar_race(CP)
 
   def update(self, CC, CC_SP, CS, now_nanos):
     CS.update_mads_feedback(CC, CC_SP)
@@ -143,12 +144,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.angle_sender is not None:
       apply_torque = 0
 
-    # A disengage of openpilot's own (a fault, a lockout) never cancels cruise while the cruise brake is
-    # on: the radar's command takes the PCM back (the panda hands back the harder of ours and the
-    # radar's first), so the car keeps braking as stock MRCC would until the brake is done, where a
-    # cancel left it coasting mid-stop. The driver's own cancels (brake, the wheel button) end cruise
-    # in the car without this.
-    braking_through = self.CP.openpilotLongitudinalControl and CS.friction_braking
+    # Under the race a disengage of openpilot's own (a fault, a lockout) does not cancel while the cruise
+    # brake is on: the radar takes the PCM back and finishes the stop, where a cancel left the car coasting.
+    braking_through = self.radar_race and CS.friction_braking
     if CC.cruiseControl.cancel and not braking_through:
       # A CANCEL landing with cruise already off is the stock main-off. The car answers its own
       # cancels (brake, the wheel button) 60 to 90 ms after openpilot disengages on them, and the

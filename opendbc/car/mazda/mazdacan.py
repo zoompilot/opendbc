@@ -17,13 +17,17 @@ def mazda_checksum(address: int, sig, d: bytearray) -> int:
   return crz_info_checksum(d)
 
 
+# CRZ_INFO's fields that never change in the radar's cruise frames (byte 0 0x01, the second accel field
+# at 0.0). A frame without them is an emergency to the panda's race (mazda.h, mazda_radar_frame_acc_only).
+CRZ_INFO_IDLE = {"ERROR_STATUS": 1, "STATIC_1": 0x7ff}
+
+
 def create_accel_request(packer, counter, accel, stopping=False, resume_unlatching=False):
   """openpilot's request for the panda's race slot. The panda takes ACCEL_CMD and the standstill
   bits from it and puts them in the live radar's next CRZ_INFO (mazda.h, mazda_race_build); the
   rest is a well-formed engaged frame so the request reads sensibly in logs."""
   values = {
-    "ERROR_STATUS": 1,
-    "STATIC_1": 0x7ff,
+    **CRZ_INFO_IDLE,
     "COUNTER": counter % 16,
     "ACCEL_CMD": accel,
     "NEW_SIGNAL_7": 1,

@@ -407,6 +407,11 @@ class Buttons:
   CANCEL = 4
 
 
+def radar_race(CP) -> bool:
+  """Longitudinal by the radar race: the panda splices openpilot's accel into the live radar's CRZ_INFO."""
+  return any(cfg.safetyParam & MazdaSafetyFlags.RADAR_RACE for cfg in CP.safetyConfigs)
+
+
 def platform_from_vin(vin: str) -> str | None:
   """The one platform the VIN's fields identify, or None when the VIN is unknown to
   every platform or ambiguous.

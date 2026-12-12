@@ -614,8 +614,8 @@ static bool mazda_tx_hook(const CANPacket_t *msg) {
 // its emergency braking rides in this frame, not in ACCEL_CMD: a deceleration level (7|6), two
 // stage flags (20|3, 46|3) and an active flag (53), which the brake ECU reads directly (ADVICS
 // GMD7-437AS) and the PCM does not. Its second accel field (1|13) idles at 0.0, and the flags the
-// PCM hands braking off on (32) or ends cruise on (35, 36) are clear. Every ACC-active frame of
-// the CX-5's radar in 81 h of logs and in the race's own drives matched (mazda_re
+// PCM hands braking off on (32) or ends cruise on (35, 36) are clear. Every ACC-active frame in
+// 81 h of logs matched, the CX-5's and 290 segments of other owners' cars and a CX-9 (mazda_re
 // radar/aeb_under_race_2026-12-11.md). Anything else is an emergency, and the race frame then
 // keeps every byte of the radar's (mazda_race_build).
 static bool mazda_radar_frame_acc_only(const CANPacket_t *stock) {
@@ -636,11 +636,14 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
   const bool op_stopping = GET_BIT(op, MAZDA_CRZ_INFO_STOPPING_BIT) || GET_BIT(op, MAZDA_CRZ_INFO_STOPPING_2_BIT);
   const bool radar_stop = GET_BIT(stock, MAZDA_CRZ_INFO_STOPPING_BIT) || GET_BIT(stock, MAZDA_CRZ_INFO_STOPPING_2_BIT);
   const bool radar_release = GET_BIT(stock, MAZDA_CRZ_INFO_RESUME_BIT) && fresh && !op_stopping && (op_accel > 0);
+  const bool radar_hold = radar_stop || radar_release;
   // In an emergency the race frame is the radar's, with the harder of the two accels and the next
   // counter. Racing on rather than stepping aside matters: the brake ECU drops a frame whose counter
   // repeats the last one, so the radar's first frame after ours would be lost (20 ms).
   const bool emergency = !mazda_radar_frame_acc_only(stock);
-  const bool radar_hold = (radar_stop || radar_release) && !emergency;
+  // openpilot's accel goes in unless the radar holds; its own bits only outside both
+  const bool splice_accel = emergency || !radar_hold;
+  const bool our_bits = !emergency && !radar_hold;
   // an older request only extends the race for a while moving, and for as long as it takes stopped
   // or the emergency lasts
   const bool extends = (op_age_us < MAZDA_RACE_HOLD_US) || !safety.vehicle_moving || emergency;
@@ -668,8 +671,8 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
     }
     bool stopping = false;
     bool resume = false;
-    // never a hold against the driver's gas, nor any bit of ours in an emergency
-    if (!radar_hold && !emergency && !safety_setup.mazda_race_probe && !safety.gas_pressed_prev &&
+    // never a hold against the driver's gas
+    if (our_bits && !safety_setup.mazda_race_probe && !safety.gas_pressed_prev &&
         (safety.vehicle_speed.max < MAZDA_RACE_STOP_BITS_SPEED)) {
       if (fresh) {
         stopping = op_stopping && (accel <= 0);
@@ -683,13 +686,13 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
     *out = *stock;
     out->returned = 0U;
     out->rejected = 0U;
-    if (!radar_hold) {
+    if (splice_accel) {
       out->data[2] = (uint8_t)((stock->data[2] & 0xFCU) | ((accel_raw >> 11) & 0x03U));
       out->data[3] = (uint8_t)((accel_raw >> 3) & 0xFFU);
       out->data[4] = (uint8_t)((stock->data[4] & 0x1FU) | ((accel_raw << 5) & 0xE0U));
     }
     out->data[6] = (uint8_t)((stock->data[6] & 0xF0U) | ((mazda_get_counter(stock) + 1U) & 0x0FU));
-    if (!radar_hold && !emergency) {
+    if (our_bits) {
       out->data[6] = (uint8_t)(out->data[6] & 0xBFU);  // a release pulse that is not the radar's to send
     }
     if (stopping) {
@@ -699,18 +702,11 @@ static bool mazda_race_build(const CANPacket_t *stock, const CANPacket_t *op, ui
     if (resume) {
       out->data[6] |= 0x40U;  // RESUME_UNLATCHING
     }
-    if (emergency) {
-      // The radar's own checksum, moved by exactly what changed (the accel bytes and the counter):
-      // emergency bits the checksum function was never verified on keep whatever sum the radar gave
-      // them, so a receiver that takes the radar's frame takes this one.
-      const uint32_t was = (uint32_t)stock->data[2] + (uint32_t)stock->data[3] + (uint32_t)stock->data[4] +
-                           ((uint32_t)stock->data[6] & 0x0FU);
-      const uint32_t now = (uint32_t)out->data[2] + (uint32_t)out->data[3] + (uint32_t)out->data[4] +
-                           ((uint32_t)out->data[6] & 0x0FU);
-      out->data[7] = (uint8_t)(((uint32_t)stock->data[7] + was - now) & 0xFFU);
-    } else {
-      out->data[7] = mazda_crz_info_checksum(out->data);
-    }
+    // The radar's own checksum, moved by what changed. Equal to mazda_crz_info_checksum for every frame
+    // the radar has been seen to send; bits that function was never verified on (an emergency's) keep
+    // whatever sum the radar gave them, so a receiver that takes the radar's frame takes this one.
+    out->data[7] = (uint8_t)(((uint32_t)stock->data[7] + (uint32_t)mazda_crz_info_checksum(out->data) -
+                              (uint32_t)mazda_crz_info_checksum(stock->data)) & 0xFFU);
   }
   return race;
 }
