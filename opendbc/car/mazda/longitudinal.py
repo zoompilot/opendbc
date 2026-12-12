@@ -227,7 +227,7 @@ class AccelShaper:
         # at the relaxed command until the body lets go.
         accel = self.release_ramp
         if not (sm.latched_release and body_hold):
-          quick = breakaway and self.breakaway_frames > RELEASE_SHAPE_FRAMES
+          quick = breakaway and not self.race and self.breakaway_frames > RELEASE_SHAPE_FRAMES
           ramp = CarControllerParams.ACCEL_BREAKAWAY_RAMP if quick else CarControllerParams.ACCEL_RELEASE_RAMP
           if sm.resume_unlatching:
             # Stay under the pulse's clamp so the command cannot step up when it lifts.

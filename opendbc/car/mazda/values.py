@@ -163,7 +163,10 @@ class CarControllerParams:
   # Permit a bounded breakaway ramp because Mazda longitudinal control has no integrator.
   ACCEL_BREAKAWAY_MAX = 1.45  # m/s2, ceiling for the still-stopped release ramp
   ACCEL_BREAKAWAY_OVERSHOOT = 0.75  # m/s2 above the plan the still-stopped ramp may climb
-  ACCEL_BREAKAWAY_RAMP = 2.5  # m/s3, the still-stopped climb once past stock's release frames
+  # m/s3, teardown's still-stopped climb once past stock's release frames. The race climbs at stock's
+  # ramp throughout: at 2.5 its command hit the 1.45 ceiling as the car moved (stock ~0.94) and the car
+  # moved no sooner, 0.76-0.82 s after the DSC let go whatever the ramp (routes 000001ad-b1).
+  ACCEL_BREAKAWAY_RAMP = 2.5
 
   # Positive command ceiling and build rate by speed. In town the plan already limits jerk, so the
   # build matches the 3-4 m/s3 other ports send and the ceiling only binds from 11 m/s. At highway
