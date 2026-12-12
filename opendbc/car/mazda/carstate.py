@@ -462,6 +462,16 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ped = cp_cam.vl["CAM_PEDESTRIAN"]
     ret.stockFcw = (self.cam_empty_seen and cam_empty["STATUS"] != 0x7F) or \
                    ped["PED_WARNING"] == 1 or ped["BRAKE_WARNING"] == 1
+    # The camera's brake request, which the brake ECU acts on (0x25D byte 0 bit 3; idle in 13.7 M frames).
+    ret.stockAeb = ped["BRAKE_REQUEST"] == 1
+    if not self.radar_teardown:
+      # The radar's own: its pre-collision warning in CRZ_CTRL (5 in about 100 h, cruise on or off, the two
+      # fields only ever together), and its emergency braking in CRZ_INFO (the Mazda 6 radar's fields, never
+      # set in any log). See mazda-longitudinal.md, The car's emergency braking under the race.
+      crz_ctrl = cp.vl["CRZ_CTRL"]
+      ret.stockFcw = ret.stockFcw or (crz_ctrl["FCW_DISPLAY"] == 3 and crz_ctrl["FCW_ALARM"] in (7, 8))
+      info = cp.vl_all["CRZ_INFO"]
+      ret.stockAeb = ret.stockAeb or any(info["SBS_DECEL_LEVEL"]) or any(info["SBS_ACTIVE"])
 
     if self.radar_teardown:
       self.update_teardown(ret, cp, cp_cam, cam_laneinfo_fresh)
@@ -655,6 +665,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     elif CP.openpilotLongitudinalControl:
       # The race copies the live radar's CRZ_INFO, so it is checked like any vehicle message.
       pt_messages.append(("CRZ_INFO", 50))
+    else:
+      # Read for the radar's emergency braking only (stockAeb).
+      pt_messages.append(("CRZ_INFO", float("nan")))
     if CP.openpilotLongitudinalControl:
       # The DSC's cruise-brake status only shapes the brake release, so it never gates canValid.
       pt_messages.append(("NEW_MSG_33", float("nan")))

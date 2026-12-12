@@ -89,6 +89,64 @@ class TestStockFcw:
     assert ret.stockFcw is True
 
 
+CRZ_CTRL = 0x21c
+
+
+class TestStockRadarAlerts:
+  """The radar's own pre-collision warning (CRZ_CTRL 46|4 = 3 with 51|4 = 7) and emergency braking (CRZ_INFO
+  level 7|6 and flag 53, the Mazda 6 radar's fields), and the camera's brake request (0x25D byte 0 bit 3).
+  CRZ_CTRL frames from route 000001a8 t=416.2-416.9, the radar warning during a hard stop under the race."""
+
+  BEFORE = bytes.fromhex("0a010f0000001000")
+  WARNING = bytes.fromhex("0a018f6000181700")
+  CRUISE = bytes.fromhex("01ffe230a68006c1")  # the radar's plain cruise CRZ_INFO (drives 000001a5-a9)
+
+  @staticmethod
+  def with_bits(dat, byte, mask, checksum=False):
+    d = bytearray(dat)
+    d[byte] ^= mask
+    if checksum:
+      d[7] = mazdacan.crz_info_checksum(d)
+    return bytes(d)
+
+  @pytest.mark.parametrize("alpha_long", [False, True])
+  def test_radar_warning_is_stock_fcw(self, alpha_long):
+    CI = car_interface(alpha_long)
+    assert feed(CI, 0, (CRZ_CTRL, self.BEFORE, 0))[0].stockFcw is False
+    assert feed(CI, 1, (CRZ_CTRL, self.WARNING, 0))[0].stockFcw is True
+    assert feed(CI, 2, (CRZ_CTRL, self.BEFORE, 0))[0].stockFcw is False
+
+  @pytest.mark.parametrize("display, alarm", [(7, 0), (0, 1), (0, 6), (0, 7), (3, 0)])
+  def test_other_display_states_are_not(self, display, alarm):
+    # 46|4 = 7 on every cruise cancel, 51|4 = 1 the hands-off echo, 6 with the disengage alert; never alone
+    d = bytearray(self.BEFORE)
+    d[5] = (d[5] & 0x87) | (display << 3)
+    d[6] = (d[6] & 0xF0) | alarm
+    assert feed(car_interface(), 0, (CRZ_CTRL, bytes(d), 0))[0].stockFcw is False
+
+  @pytest.mark.parametrize("alpha_long", [False, True])
+  @pytest.mark.parametrize("byte, mask", [(0, 60 << 2), (0, 25 << 2), (6, 0x20)])
+  def test_radar_emergency_braking_is_stock_aeb(self, alpha_long, byte, mask):
+    CI = car_interface(alpha_long)
+    assert feed(CI, 0, (CRZ_INFO, self.CRUISE, 0))[0].stockAeb is False
+    assert feed(CI, 1, (CRZ_INFO, self.with_bits(self.CRUISE, byte, mask, checksum=True), 0))[0].stockAeb is True
+    # read from the frames of each update only
+    assert feed(CI, 2)[0].stockAeb is False
+
+  def test_camera_brake_request_is_stock_aeb(self):
+    CI = car_interface()
+    idle = bytes.fromhex("0700000000000000")  # PED_BRAKE 3, as in all 13.7 M logged frames
+    assert feed(CI, 0, (CAM_PEDESTRIAN, idle, 2))[0].stockAeb is False
+    assert feed(CI, 1, (CAM_PEDESTRIAN, self.with_bits(idle, 0, 0x08), 2))[0].stockAeb is True
+
+  def test_teardown_reads_no_radar(self):
+    # the teardown silences the radar: its frames are never registered, so canValid does not wait on them
+    CI = car_interface(alpha_long=True, teardown=True)
+    ret, _ = feed(CI, 0, (CRZ_CTRL, self.WARNING, 0))
+    assert ret.stockFcw is False
+    assert CRZ_CTRL not in CI.can_parsers[Bus.pt].addresses
+
+
 class TestFrictionBraking:
   """The PCM asks the DSC to brake in CRZ_EVENTS (0x21F) and the DSC answers in 0x21E while it
   does. Frames from route 0000016d, with the command openpilot was sending."""

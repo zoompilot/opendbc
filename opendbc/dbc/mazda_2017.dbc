@@ -122,6 +122,7 @@ BO_ 605 CAM_PEDESTRIAN: 8 XXX
  SG_ AEB_NOT_ENGAGED : 13|1@0+ (1,0) [0|1] "" XXX
  SG_ PED_WARNING : 9|1@0+ (1,0) [0|255] "" XXX
  SG_ PED_BRAKE : 3|3@0+ (1,0) [0|7] "" XXX
+ SG_ BRAKE_REQUEST : 3|1@0+ (1,0) [0|1] "" XXX
  SG_ RST_CTR : 23|6@0+ (1,0) [0|63] "" XXX
  SG_ S1 : 29|4@0+ (1,0) [0|31] "" XXX
  SG_ BRAKE_WARNING : 25|1@0+ (1,0) [0|1] "" XXX
@@ -601,6 +602,8 @@ BO_ 540 CRZ_CTRL: 8 XXX
  SG_ NEW_SIGNAL_10 : 30|1@0+ (1,0) [0|1] "" XXX
  SG_ MSG_1 : 0|1@0+ (1,0) [0|3] "" XXX
  SG_ 5_SEC_DISABLE_TIMER : 45|3@0+ (1,0) [0|7] "" XXX
+ SG_ FCW_DISPLAY : 46|4@0+ (1,0) [0|15] "" XXX
+ SG_ FCW_ALARM : 51|4@0+ (1,0) [0|15] "" XXX
  SG_ NEW_SIGNAL_3 : 13|1@0+ (1,0) [0|3] "" XXX
  SG_ MSG_1_INV_COPY : 8|1@0+ (1,0) [0|7] "" XXX
  SG_ RADAR_HAS_LEAD : 23|1@0+ (1,0) [0|1] "" XXX
@@ -621,6 +624,8 @@ BO_ 539 CRZ_INFO: 8 XXX
  SG_ STATIC_1 : 15|11@0+ (1,0) [0|16383] "" XXX
  SG_ STATIC_2 : 18|3@1+ (1,0) [0|3] "" XXX
  SG_ ERROR_STATUS : 7|8@0+ (1,0) [0|255] "" XXX
+ SG_ SBS_DECEL_LEVEL : 7|6@0+ (1,0) [0|63] "" XXX
+ SG_ SBS_ACTIVE : 53|1@0+ (1,0) [0|1] "" XXX
 
 BO_ 121 EPB: 8 XXX
  SG_ NEW_SIGNAL_1 : 4|4@0+ (1,0) [0|255] "" XXX
