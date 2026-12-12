@@ -186,6 +186,11 @@ class AccelShaper:
 
   def __init__(self, race: bool = False):
     self.race = race
+    # The race lets a stop go at stock's ramp throughout; the teardown climbs faster once past stock's release frames.
+    self.breakaway_ramp = CarControllerParams.ACCEL_RELEASE_RAMP if race else CarControllerParams.ACCEL_BREAKAWAY_RAMP
+    # The brake release's ceiling: by speed under the race, the teardown's fixed one at any speed.
+    self.brake_release_top = (CarControllerParams.ACCEL_BRAKE_RELEASE_BP, CarControllerParams.ACCEL_BRAKE_RELEASE_V) if race else \
+                             ([0.], [CarControllerParams.ACCEL_BRAKE_RELEASE_MAX])
     self.brake_release_bound = BRAKE_RELEASE_FRAMES_RACE if race else BRAKE_RELEASE_FRAMES
     self.release_ramp: float | None = None
     self.breakaway_frames = 0
@@ -227,8 +232,8 @@ class AccelShaper:
         # at the relaxed command until the body lets go.
         accel = self.release_ramp
         if not (sm.latched_release and body_hold):
-          quick = breakaway and not self.race and self.breakaway_frames > RELEASE_SHAPE_FRAMES
-          ramp = CarControllerParams.ACCEL_BREAKAWAY_RAMP if quick else CarControllerParams.ACCEL_RELEASE_RAMP
+          quick = breakaway and self.breakaway_frames > RELEASE_SHAPE_FRAMES
+          ramp = self.breakaway_ramp if quick else CarControllerParams.ACCEL_RELEASE_RAMP
           if sm.resume_unlatching:
             # Stay under the pulse's clamp so the command cannot step up when it lifts.
             ramp_ceiling = min(ramp_ceiling, CarControllerParams.ACCEL_RESUME_PULSE_MAX)
@@ -250,8 +255,7 @@ class AccelShaper:
         if friction_braking and plan_accel >= 0. and not standstill and self.brake_release_frames < self.brake_release_bound:
           # The plan is done braking but the DSC is not: cross the PCM's release threshold.
           self.brake_release_frames += 1
-          top = float(np.interp(v_ego, CarControllerParams.ACCEL_BRAKE_RELEASE_BP, CarControllerParams.ACCEL_BRAKE_RELEASE_V)) \
-                if self.race else CarControllerParams.ACCEL_BRAKE_RELEASE_MAX
+          top = float(np.interp(v_ego, *self.brake_release_top))
           lifted = min(accel_last + CarControllerParams.ACCEL_BRAKE_RELEASE_RAMP * DT_CTRL, top)
           if self.race and lifted > accel:
             self.brake_release_base = accel

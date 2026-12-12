@@ -18,7 +18,9 @@ starts land within 1 s. The cals are this PCM's; another engine or gearbox needs
 from dataclasses import dataclass
 import math
 
-from opendbc.car import DT_CTRL
+from opendbc.car import DT_CTRL, rate_limit
+from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.common.filter_simple import FirstOrderFilter
 
 # 6-speed automatic ratios and final drive (0x0904326C..8C)
 GEAR_RATIOS = {1: 3.552, 2: 2.022, 3: 1.452, 4: 1.000, 5: 0.708, 6: 0.599}
@@ -79,23 +81,25 @@ class CoastModel:
   def __init__(self):
     self.coast_f: float | None = None
     self.coast_prev = 0.
-    self.grade_lpf: float | None = None
+    self.grade_lpf = FirstOrderFilter(0., GRADE_TAU, DT_CTRL, initialized=False)
     self.grade_held = 0.
     self.observer = 0.
     self.frozen_until = -1.
     self.t = 0.
     self.gear_prev = 0
-    self.out = CoastState()
 
   def update(self, v_ego: float, gear: int, rpm: float, acc_x: float, a_ego: float, dsc_braking: bool) -> CoastState:
     """One 100 Hz frame. gear is the gearbox's (GEAR.GEAR_BOX), 0 or out of range while unknown."""
     self.t += DT_CTRL
-    v_kph = v_ego * 3.6
+    v_kph = v_ego * CV.MS_TO_KPH
     known = gear in GEAR_RATIOS
 
     # the coast reference, faded and low-passed like the PCM's
-    flat = coast_flat(v_kph, gear, rpm) if known else 0.
-    c = fade(flat, v_kph) if known else self.coast_prev
+    if known:
+      flat = coast_flat(v_kph, gear, rpm)
+      c = fade(flat, v_kph)
+    else:
+      flat, c = 0., self.coast_prev
     k = DT_CTRL / (2 * COAST_TAU + DT_CTRL)
     if self.coast_f is None:
       self.coast_f = c
@@ -108,17 +112,14 @@ class CoastModel:
       self.frozen_until = self.t + GRADE_HOLD
     if known:
       self.gear_prev = gear
-    raw = acc_x - a_ego
-    alpha = DT_CTRL / (GRADE_TAU + DT_CTRL)
-    self.grade_lpf = raw if self.grade_lpf is None else self.grade_lpf + alpha * (raw - self.grade_lpf)
+    grade = self.grade_lpf.update(acc_x - a_ego)
     frozen = self.t < self.frozen_until
     if not frozen:
-      self.grade_held = self.grade_lpf
+      self.grade_held = grade
     step = OBSERVER_SLEW * DT_CTRL
-    self.observer = min(max(self.grade_held, self.observer - step), self.observer + step)
+    self.observer = rate_limit(self.grade_held, self.observer, -step, step)
 
     coast = self.coast_f - self.observer
-    self.out = CoastState(valid=known and math.isfinite(coast), coast_flat=flat, grade=self.observer, coast=coast,
-                          brake_line=coast - BRAKE_ON_OFFSET, gear=gear if known else 0,
-                          fuel_cut=rpm >= FUEL_CUT_RPM, observer_frozen=frozen)
-    return self.out
+    return CoastState(valid=known and math.isfinite(coast), coast_flat=flat, grade=self.observer, coast=coast,
+                      brake_line=coast - BRAKE_ON_OFFSET, gear=gear if known else 0,
+                      fuel_cut=rpm >= FUEL_CUT_RPM, observer_frozen=frozen)
