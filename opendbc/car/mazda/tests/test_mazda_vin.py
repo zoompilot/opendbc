@@ -253,6 +253,28 @@ class TestMatchFwToCarVinFallback:
     assert exact_match
     assert matches == {str(CAR.MAZDA_6_GJ)}
 
+  @pytest.mark.parametrize("ecu", list(OTHER_PART_FW))
+  def test_atenza_exact_matches_whatever_parts_are_fitted(self, ecu):
+    exact_match, matches = match_fw_to_car(report_fw(ATENZA_REPORT, {ecu: OTHER_PART_FW[ecu]}), VIN_UNKNOWN)
+    assert exact_match
+    assert matches == {str(CAR.MAZDA_6_GJ)}
+
+  @pytest.mark.parametrize("vin", [VIN_UNKNOWN, OCEANIA_VIN])
+  def test_atenza_dealer_updated_transmission_falls_back_to_the_engine(self, vin):
+    exact_match, matches = match_fw_to_car(report_fw(ATENZA_REPORT, {Ecu.transmission: UNKNOWN_TRANS_FW}), vin)
+    assert not exact_match
+    assert matches == {str(CAR.MAZDA_6_GJ)}
+
+  @pytest.mark.parametrize("vin", [VIN_UNKNOWN, OCEANIA_VIN])
+  @pytest.mark.parametrize("eps", [UNKNOWN_EPS_FW, DONOR_EPS_FW])
+  def test_atenza_engine_alone_names_it_without_a_vin(self, vin, eps):
+    # the JDM case the engine fallback exists for: no VIN, the transmission and ABS dealer-updated,
+    # so only the SHBT engine is known. It names the GJ whatever EPS is fitted
+    engine = FW_VERSIONS[CAR.MAZDA_6_GJ][(Ecu.engine, 0x7e0, None)][0]
+    exact_match, matches = match_fw_to_car(swap_fw(eps=eps, engine=engine), vin)
+    assert not exact_match
+    assert matches == {str(CAR.MAZDA_6_GJ)}
+
   def test_gj_model_year_names_the_gj_platform(self):
     # the 2016 GJ by VIN; the 2017 GL stays the MAZDA_6
     assert match_fw_to_car_fuzzy({}, make_vin('JM1', 'GJ', 'G'), FW_VERSIONS) == {str(CAR.MAZDA_6_GJ)}
