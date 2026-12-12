@@ -7,7 +7,7 @@ from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.mazdacan import crz_info_accel
 from opendbc.car.mazda.radar_interface import RadarInterface
-from opendbc.car.mazda.angle import ANGLE_MODEL_BODIES, ANGLE_MODEL_PLATFORM, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, SAS_ADDR, decode_m1
+from opendbc.car.mazda.angle import ANGLE_MODEL_BODIES, ANGLE_MODEL_PLATFORM, FB_FAST_ADDR, FB_SLOW_ADDR, LKAS_ADDR, MARKER, decode_m1
 from opendbc.car.mazda.angle import MIN_STEER_SPEED as ANGLE_MIN_STEER_SPEED, STEER_ACTUATOR_DELAY as ANGLE_STEER_ACTUATOR_DELAY, \
   STEER_LIMIT_TIMER as ANGLE_STEER_LIMIT_TIMER
 from opendbc.car.mazda.values import ANGLE_EPS_FW, DBC, G46L_RADAR_FW, LKAS_LIMITS, STEER_TO_ZERO_EPS_FW, \
@@ -160,9 +160,8 @@ class CarInterface(CarInterfaceBase):
           raw, received = bytes(dat), True
         elif addr == 0x21B and src == 128 and len(dat) == 8:
           race_accels.append(crz_info_accel(bytes(dat)))
-        # the angle EPS's telemetry, checked frame by frame (angle.AngleFeedback): kept out of the parser.
-        # 0x082 too, in the same arrival order, so THETA pairs with the wheel angle around it (RefCheck)
-        elif angle_fb is not None and src == 0 and addr in (FB_FAST_ADDR, FB_SLOW_ADDR, SAS_ADDR):
+        # the angle EPS's telemetry, checked frame by frame (angle.AngleFeedback): kept out of the parser
+        elif angle_fb is not None and src == 0 and addr in (FB_FAST_ADDR, FB_SLOW_ADDR):
           angle_fb.add_frame(addr, bytes(dat), _t)
         # openpilot's own M1 frames the panda sent (returned, src 128): openpilot owns 0x243 (carstate's no-DRIVE fault)
         elif angle_fb is not None and src == 128 and addr == LKAS_ADDR and len(dat) == 8 and decode_m1(dat)["marker"] == MARKER:

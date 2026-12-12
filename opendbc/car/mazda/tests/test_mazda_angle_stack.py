@@ -28,7 +28,6 @@ import pytest
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.mazda import angle, eps_model
-from opendbc.car.mazda import angle_legacy
 from opendbc.car.mazda.angle import Reason
 from opendbc.car.mazda.carstate import CarState
 from opendbc.car.mazda.tests.conftest import car_control_sp, eps_fw
@@ -50,7 +49,7 @@ def steer_frame(angle_01deg, ctr):
   return bytes(d)
 
 
-PAGE_SEQ = angle.PAGE_CYCLE_LAYOUT4   # the older pairs' cadence; each stand-in sends its firmware's (angle.page_cycle)
+PAGE_SEQ = angle.PAGE_CYCLE
 RESTART_FRAMES = 2   # counter-0 frames per run (revision 2.2)
 
 
@@ -93,8 +92,8 @@ class AngleEpsCar(SimCar):
     self.engine_data_lost = False   # 0x202 stops (spec22 ERRATA E4): the EPS holds its last speed
     self.held_kph = None            # the EPS's speed from the last 0x202, while it is lost
     self.lost_frames = 0
-    self.cal_id = angle.CAL_ID_R5   # the IDENT page's CAL_ID: cal_target_r5, build 0x0A's pair
-    self.build = angle.BUILD_IDS[0]  # the IDENT page's BUILD
+    self.cal_id = angle.CAL_ID   # the IDENT page's CAL_ID: the listed pair's
+    self.build = angle.BUILD_ID  # the IDENT page's BUILD
     # the stock LKAS gate around the angle loop (the EPS's state 6): left below 0.5 km/h of its 0x202 speed, entered again
     # after 750 ticks (3.0 s) in a row at 1.0 km/h or more [read in the KSD5 listing, 0x4AD14 / 0x4AC54, by the eps_angle
     # authors]. On the exit stock fades its own term out (fade state 3, about 4 s to zero at a stop [executed,
@@ -119,7 +118,7 @@ class AngleEpsCar(SimCar):
     self.seed_stop = False
     self.seed_frames = 0      # angle frames in a row the EPS took (any stock frame starts it over)
     self.seed_frame_tick = -1
-    self.seeds = 0            # seed writes (page TBAR SEEDS)
+    self.seeds = 0            # seed writes (page LAW SEEDS)
     self.cal_valid = True
     self.gap_storm = False    # every call a detected call gap: reason 12, counter 0, IDENT, ARMED 0 (rev24 stress)
     self.lose = 0             # telemetry pairs still to lose on the bus: built (counter and page advance), never received
@@ -152,9 +151,8 @@ class AngleEpsCar(SimCar):
       self.ctr, page, self.page_ix = angle.CTR_RESTART, angle.Page.IDENT, 0
     else:
       self.ctr = angle.next_counter(self.ctr)
-      seq = angle.page_cycle((self.build, self.cal_id))
-      page = seq[self.page_ix % len(seq)]
-      self.page_ix = (self.page_ix + 1) % len(seq)
+      page = PAGE_SEQ[self.page_ix % len(PAGE_SEQ)]
+      self.page_ix = (self.page_ix + 1) % len(PAGE_SEQ)
     armed = self.armed and not self.fault
     theta = int(round((self.theta_sign * self.wheel + self.theta_offset) * 16)) & 0xFFFF
     flags = ((int(self.drive and self.reason == Reason.STEERING) << 3) | (int(self.latched) << 2) |
@@ -164,8 +162,8 @@ class AngleEpsCar(SimCar):
     msgs.append((angle.FB_FAST_ADDR, fast, 0))
     if page == angle.Page.IDENT:
       payload = [self.build, *self.cal_id.to_bytes(2, "big")]
-    elif page == angle.Page.TBAR:
-      payload = [0, 0, self.seeds & 0xFF]
+    elif page == angle.Page.LAW:
+      payload = [0, self.seeds & 0x7F, 0]   # SEEDS on page LAW byte 5
     elif page == angle.Page.SPEED:
       # 0x202 lost: SPD_USED holds the last frame's speed until the EPS's ~1.0 s rx timeout (A14C bit 22), then
       # SPEED_BAD (spec22 ERRATA E4)
@@ -186,7 +184,7 @@ class AngleEpsCar(SimCar):
     self.sent.append((tick, fast, closing))
 
   def page_payload(self, page):
-    """Bytes 4-6 of the pages this stand-in does not model (LAW, LOOP, MOTOR)."""
+    """Bytes 4-6 of the pages this stand-in does not model (LOOP, MOTOR)."""
     return [0, 0, 0]
 
   def _eps_tick(self, msgs, tick):
@@ -306,134 +304,6 @@ class AngleEpsCar(SimCar):
       self.wheel += (wheel_target - self.wheel) * 0.3
 
 
-class Rev27EpsCar(AngleEpsCar):
-  """The stand-in as a revision 2.7 EPS (build 0x0D), as far as this side depends on it, after spec27 stage_h,
-  stage_law27 and wire_hands with cal_target_r9a's numbers at 100 Hz. The driver's torque is the sim's driver_torque
-  (0x240 counts, positive toward positive 0x082).
-  - H: against the loop's demand above 24 counts for more than 5 frames (h_n 12 ticks, 48 ms) the gain drops at once,
-    to 0 at 36 counts, and comes back over 0.2 s; a helping hand keeps full gain. At gain zero the output goes to zero
-    at the slew (9 counts a frame), the frame still says STEERING with RUNNING set, and the hand moves the wheel.
-  - the latch: over 30 counts against the DELIVERED output for a net 0.75 s (leaky), or stock's own exit counter at
-    0.54 s (it runs while stock's low-passed |torque| is over 30 counts and the torque is against the output, and
-    starts over on any other frame); so a hand that H has taken the output from does not latch. Latched: reason 7,
-    LAW_LATCHED, HANDS 3, until 0.1 s under 15 counts; then the gain comes back over 0.5 s. Reason 7 only while latched
-    (the first frame of an engage is STEERING with a small AUTH).
-  - HANDS 1 after 0.2 s over 10 counts, until 0.2 s at 8 or under. DRV_OPPOSE: H's input (steering, not latched, the
-    torque over 24 counts against the demand for more than 5 frames). DRV_SIGN: the hand pushes op-positive.
-  - YIELD reads 0, HANDS is never 2.
-  Not the spec's reference: no loop, no tables."""
-
-  H_LO, H_HI, H_FRAMES, RAMP_FRAMES = 24., 36., 5, 20
-  LATCH_T, LATCH_FRAMES, STOCK_FRAMES, RELEASE_T, RELEASE_FRAMES, LATCH_RAMP_FRAMES = 30., 75, 54, 15., 10, 50
-  STOCK_LPF = 0.031            # stock's low-pass of |torque| per frame (k 412 / 32768 per 4 ms tick)
-  HANDS_T_ON, HANDS_T_OFF, HANDS_FRAMES = 10., 8., 20
-  DEMAND_MIN = 0.05            # deg: a demand under this opposes nobody (h_dmin)
-  SLEW = 9.                    # counts a frame (909 counts/s)
-  HAND_DEG_PER_COUNT = 0.004   # deg per frame per count of driver torque the EPS does not resist
-  FOLLOW = 0.3                 # share of the demand the wheel closes per frame at full gain
-
-  def __init__(self, cal_id=angle.CAL_ID_R9A):
-    super().__init__()
-    self.build, self.cal_id = angle.BUILD_13, cal_id
-    self.g_auth = 0.          # the authority ramp, 0..1
-    self.gh = 1.              # the opposing-hand gain
-    self.h_ctr = 0            # frames in a row against the demand above H_LO
-    self.hands = 0            # the hands-on level less the latch (0 / 1)
-    self.hand_ctr = 0
-    self.demand = 0.          # the loop's demand, deg
-    self.out = 0.             # the output delivered, LKAS_EFFECTIVE counts, slewed
-    self.gain_fault = False   # a fault: every gain at zero with no hand, the frame still STEERING
-    self.hands_noise: int | None = None   # HANDS as reported whatever the torque
-    self.oppose_stuck = False             # a fault: DRV_OPPOSE reported 1 whatever the torque (with DRV_SIGN the torque's)
-    self.drop_driver_pages = False        # pages LAW and MOTOR stop coming
-    self.torque_is_noise = False          # driver_torque is the sensor's reading only: nothing pushes the wheel
-    self.law_latched = 0                  # the backstop latch: 1 while latched
-    self.latch_ctr = 0                    # leaky: frames over 30 counts against the delivered output
-    self.stock_l = 0.                     # stock's low-passed |torque|
-    self.stock_ctr = 0                    # stock's exit counter: frames in a row with that over 30 counts against the output
-    self.calm_frames = 0                  # frames under 15 counts while latched (release at RELEASE_FRAMES)
-    self.gl = 1.                          # the post-latch ramp, 0.5 s
-    self.auth_seen: list[int] = []        # AUTH of every LAW page sent
-    self.gain_seen: list[float] = []      # the gain on every steering frame
-
-  @property
-  def gain(self):
-    return 0. if self.gain_fault or self.law_latched else min(self.g_auth, self.gh, self.gl)
-
-  def page_payload(self, page):
-    t = self.state["driver_torque"]
-    if page == angle.Page.LAW:
-      auth = min(255, int(self.gain * 65536) >> 8)
-      self.auth_seen.append(auth)
-      return [auth, self.law_latched << 7, 0]
-    if page == angle.Page.MOTOR:
-      hands = 3 if self.law_latched else self.hands
-      if self.hands_noise is not None:
-        hands = self.hands_noise
-      steering = self.drive and self.reason == Reason.STEERING
-      oppose = steering and (self.oppose_stuck or (not self.law_latched and self.h_ctr > self.H_FRAMES))
-      return [0, 0, (hands << 1) | (int(oppose) << 3) | (int(t > 0) << 4)]
-    return [0, 0, 0]
-
-  def _send(self, msgs, tick, closing):
-    n = len(msgs)
-    super()._send(msgs, tick, closing)
-    if self.drop_driver_pages and len(msgs) > n and msgs[-1][0] == angle.FB_SLOW_ADDR and \
-       (msgs[-1][1][1] >> 5) in (angle.Page.LAW, angle.Page.MOTOR):
-      # the frame goes out with its counter, as a page this side reads nothing from
-      b = bytearray(msgs[-1][1][:7])
-      b[1] = (angle.Page.LOOP << 5) | (b[1] & 0x1F)
-      b[4:7] = bytes(3)
-      msgs[-1] = (angle.FB_SLOW_ADDR, bytes(b) + bytes([angle.fb_checksum(angle.FB_SLOW_ADDR, bytes(b))]), 0)
-
-  def react(self, sends, allowed):
-    super().react(sends, allowed)
-    t = abs(self.state["driver_torque"])
-    if self.hands:
-      self.hand_ctr = self.hand_ctr + 1 if t <= self.HANDS_T_OFF else 0
-    else:
-      self.hand_ctr = self.hand_ctr + 1 if t > self.HANDS_T_ON else 0
-    if self.hand_ctr >= self.HANDS_FRAMES:
-      self.hands, self.hand_ctr = 1 - self.hands, 0
-    steering = self.drive and self.reason in (Reason.STEERING, Reason.AUTHORITY_ZERO) and self.override_wheel is None
-    if not steering:
-      self.g_auth, self.gh, self.h_ctr, self.demand, self.out = 0., 1., 0, 0., 0.
-      self.law_latched, self.latch_ctr, self.stock_ctr, self.gl = 0, 0, 0, 1.
-      self.eps_effective = 0.
-      return
-    # latched: reason 7 with RUNNING clear, LAW_LATCHED and HANDS 3; otherwise STEERING, at gain zero too
-    self.reason = Reason.AUTHORITY_ZERO if self.law_latched else Reason.STEERING
-    self.g_auth = min(1., self.g_auth + 1. / self.RAMP_FRAMES)
-
-  def follow(self, wheel_target):
-    t = self.state["driver_torque"]
-    # latched, the reference is on the wheel: no demand
-    self.demand = demand = 0. if self.law_latched else wheel_target - self.wheel
-    against = t * demand < 0 and abs(demand) > self.DEMAND_MIN
-    if self.law_latched:
-      self.calm_frames = self.calm_frames + 1 if abs(t) < self.RELEASE_T else 0
-      if self.calm_frames >= self.RELEASE_FRAMES:
-        self.law_latched, self.latch_ctr, self.stock_ctr, self.gl = 0, 0, 0, 0.
-    else:
-      self.gl = min(1., self.gl + 1. / self.LATCH_RAMP_FRAMES)
-      # the latch counts on the DELIVERED output (last frame's), as stock's own exit does
-      delivered = abs(t) > self.LATCH_T and t * self.out < 0
-      self.latch_ctr = min(self.latch_ctr + 1, 255) if delivered else max(self.latch_ctr - 1, 0)
-      self.stock_l += self.STOCK_LPF * (abs(t) - self.stock_l)
-      self.stock_ctr = min(self.stock_ctr + 1, 255) if self.stock_l > self.LATCH_T and t * self.out < 0 else 0
-      if self.latch_ctr >= self.LATCH_FRAMES or self.stock_ctr >= self.STOCK_FRAMES:
-        self.law_latched, self.calm_frames, self.stock_ctr = 1, 0, 0
-    self.h_ctr = min(self.h_ctr + 1, 255) if against and abs(t) > self.H_LO else 0
-    target_gain = 1. - min(1., (abs(t) - self.H_LO) / (self.H_HI - self.H_LO)) if self.h_ctr > self.H_FRAMES else 1.
-    self.gh = target_gain if target_gain < self.gh else min(target_gain, self.gh + 1. / self.RAMP_FRAMES)
-    g = 0. if self.stuck else self.gain   # stuck: a dead output the EPS does not report (AUTH stays what it was)
-    self.gain_seen.append(g)
-    # the output, slewed; a positive output turns the wheel positive
-    want = float(np.clip(300. * g * demand, -2047, 2047))
-    self.out = self.eps_effective = float(np.clip(want, self.out - self.SLEW, self.out + self.SLEW))
-    self.wheel += g * demand * self.FOLLOW + (0. if self.torque_is_noise else (1. - 0.9 * g) * t * self.HAND_DEG_PER_COUNT)
-
-
 def car_control(lat_active, angle_deg):
   cc = structs.CarControl()
   cc.enabled = lat_active
@@ -489,19 +359,14 @@ def run(phases, v=20., sim=None, controlsd=False, pause=None):
                       "fault_temp": cs.steerFaultTemporary, "fault_perm": cs.steerFaultPermanent, "wheel": cs.steeringAngleDeg,
                       "panda_lat": safety.get_controls_allowed(), "eps_runs": sim.runs, "eps_armed": sim.armed,
                       "sim_frame": sim.frame, "sas": cast(CarState, ci.CS).sas_deg,
-                      "meas_offset": cast(CarState, ci.CS).angle_fb.meas_offset, "can_valid": cs.canValid,
+                      "can_valid": cs.canValid,
                       "lat": lat, "t_us": sim.frame * 10_000, "auth_clipped": cast(CarState, ci.CS).angle_auth_clipped,
                       "v_ego": cs.vEgo, "standstill": cs.standstill, "reason": sim.reason, "eps_drive": sim.drive,
                       "cause": ci.CC.angle_sender.cause, "pressed": cs.steeringPressed,
-                      "sender_trips": cast(CarState, ci.CS).angle_fb.sender_check.trips,
                       "fault_cause": cast(CarState, ci.CS).angle_fault_cause,
                       "monitor": cast(CarState, ci.CS).angle_fb.monitor_cause,
                       "self_clearing": cast(CarState, ci.CS).angle_fault_self_clearing,
-                      "fade_s": getattr(ci.CC.angle_sender, "fade_s", angle_legacy.ENGAGE_FADE_S), "desired": desired(i),
-                      "hand": (lambda h: (h.hold, h.pause, h.latch_fault, h.lost))(ci.CC.angle_sender.eps_hand),
-                      "led": ci.CC.angle_sender.eps_hand.led, "plaus_trips": cast(CarState, ci.CS).angle_fb.plaus.trips,
-                      "track_trips": ci.CC.angle_sender.track_trips,
-                      "track_frames": ci.CC.angle_sender.track.frames, "u": cast(CarState, ci.CS).lkas_effective})
+                      "desired": desired(i), "u": cast(CarState, ci.CS).lkas_effective})
       sim.react(sends, allowed)
   return records
 
@@ -530,8 +395,8 @@ class TestAngleStack:
     assert all(r["mode"] == angle.MODE_STANDBY and not r["ok"] for r in idle)
     # engaged: STANDBY while the EPS arms, then DRIVE, every frame passed by the panda
     first_drive = next(r["i"] for r in engaged if r["mode"] == angle.MODE_DRIVE)
-    # (the reference check first needs REF_OFFSET_SAMPLES still pairs, about one per 0x082, every 20 ms here)
-    assert angle_legacy.REF_OFFSET_SAMPLES <= first_drive <= 2 * angle_legacy.REF_OFFSET_SAMPLES + angle.STANDBY_HOLD_FRAMES
+    # (as soon as the stream is up and STANDBY was held)
+    assert angle.STANDBY_HOLD_FRAMES <= first_drive <= 30
     assert all(r["ok"] for r in engaged), [r["i"] for r in engaged if not r["ok"]]
     assert all(r["mode"] == angle.MODE_DRIVE for r in engaged[first_drive:])
     assert not any(r["fault_temp"] or r["fault_perm"] for r in engaged)
@@ -655,121 +520,6 @@ class TestAngleStack:
     # every DRIVE the panda saw was allowed, and the EPS never got one it was not armed for
     assert all(r["ok"] for r in recs if r["mode"] == angle.MODE_DRIVE)
     assert sim.drive_unarmed == 0 and sim.runs == 2   # the engage run and the one after the gap
-
-  def test_latched_offset_refused_until_it_is_gone(self):
-    # the EPS latched its reference 2 deg off (control/rev2 6): it arms, but openpilot's still-wheel estimate
-    # refuses DRIVE and says so (steerFaultTemporary); not latching: when THETA agrees again, DRIVE returns
-    sim = AngleEpsCar()
-    sim.theta_offset = 2.
-    recs = run([("off", 150, True, lambda i: 0., None),
-                ("ok", 150, True, lambda i: 0., lambda sim, i: setattr(sim, "theta_offset", 0.))], sim=sim)
-    off, ok = phase(recs, "off"), phase(recs, "ok")
-    assert all(r["mode"] == angle.MODE_STANDBY and r["ok"] for r in off)
-    assert any(r["eps_armed"] for r in off)
-    shown = next(r["i"] for r in off if r["fault_temp"])
-    # shown by the reference check itself, before the generic no-DRIVE alert (1 s of lateral without DRIVE)
-    from opendbc.car.mazda.carstate import ANGLE_UNAVAILABLE_ALERT_FRAMES
-    assert shown < ANGLE_UNAVAILABLE_ALERT_FRAMES and all(r["fault_temp"] for r in off[shown:])
-    first_drive = next(r["i"] for r in ok if r["mode"] == angle.MODE_DRIVE)
-    # the estimate turns (half a window of pairs, every 20 ms here), then the measured angle slews 1.5 deg back
-    settle = round(angle_legacy.REF_OFFSET_MAX_DEG / angle_legacy.REF_MEAS_SLEW_DEG_S / DT_CTRL)
-    assert first_drive <= angle_legacy.REF_OFFSET_SAMPLES + settle + angle.STANDBY_HOLD_FRAMES + 5
-    # (carState runs before the controller: the no-DRIVE alert of the "off" phase clears one frame later)
-    assert not any(r["fault_temp"] for r in ok[first_drive + 1:])
-    assert sim.drive_unarmed == 0
-
-  def test_offset_within_the_gate_steers(self):
-    sim = AngleEpsCar()
-    sim.theta_offset = 1.4
-    recs = run([("engaged", 200, True, _sine(5., 150), None)], sim=sim)
-    assert any(r["mode"] == angle.MODE_DRIVE for r in recs) and not any(r["fault_temp"] for r in recs)
-
-  def test_sign_flip_ends_drive_and_stays_off(self):
-    # THETA's sign flips mid-drive (the fault a latched offset can mask from the EPS's own check): the
-    # dynamic check drops to STANDBY, shows it, and keeps it off for this reference even with the wheel back
-    sim = AngleEpsCar()
-    recs = run([("engage", 200, True, _sine(8., 150), None),
-                ("flip", 200, True, _sine(8., 150), lambda sim, i: setattr(sim, "theta_sign", -1)),
-                ("centre", 100, True, lambda i: 0., None)], sim=sim)
-    engage, flip, centre = phase(recs, "engage"), phase(recs, "flip"), phase(recs, "centre")
-    assert engage[-1]["mode"] == angle.MODE_DRIVE
-    drop = next(r["i"] for r in flip if r["mode"] == angle.MODE_STANDBY)
-    assert drop <= 40
-    assert all(r["mode"] == angle.MODE_STANDBY and r["fault_temp"] for r in flip[drop:] + centre)
-
-  def test_driver_torque_holds_the_estimate(self):
-    # carState's 0x240 torque reaches the reference check: with the driver holding 8 counts the wheel is not
-    # quiet, so no offset is estimated and no DRIVE is sent; with the hands off it engages
-    def held(sim, i):
-      sim.state["driver_torque"] = angle_legacy.REF_STILL_TORQUE + 3
-    recs = run([("held", 150, True, lambda i: 0., held),
-                ("free", 150, True, lambda i: 0., lambda sim, i: sim.state.update(driver_torque=0))])
-    assert all(r["mode"] == angle.MODE_STANDBY for r in phase(recs, "held"))
-    assert any(r["mode"] == angle.MODE_DRIVE for r in phase(recs, "free"))
-
-  def test_measured_angle_is_0x082_and_the_wire_thetas_frame(self):
-    # a latched offset of 1 deg: openpilot's measured angle is 0x082 itself, and the sender adds the estimate (reached
-    # by a slew, never a step) to the plan, so a held plan of 3 deg ends with the wheel (0x082) at 3 deg and THETA at 4
-    # (a plan sent as it is would settle the wheel at 2 deg while openpilot asked for 3: a standing error)
-    sim = AngleEpsCar()
-    sim.theta_offset = 1.
-    recs = run([("hold", 400, True, lambda i: 3., None),
-                ("silent", 50, True, lambda i: 3., lambda sim, i: setattr(sim, "silent", True)),
-                ("back", 300, True, lambda i: 3., lambda sim, i: setattr(sim, "silent", False))], sim=sim)
-    hold, silent, back = phase(recs, "hold"), phase(recs, "silent"), phase(recs, "back")
-    for a, b in zip(recs, recs[1:], strict=False):
-      assert abs(b["meas_offset"] - a["meas_offset"]) <= angle_legacy.REF_MEAS_SLEW_DEG_S * DT_CTRL + 1e-9
-    assert all(r["wheel"] == pytest.approx(r["sas"], abs=1e-4) for r in recs)   # float32 in carState
-    assert hold[-1]["meas_offset"] == pytest.approx(1., abs=0.07)
-    assert abs(hold[-1]["wheel"] - 3.) < 0.15 and abs(sim.wheel - 3.) < 0.15 and abs(hold[-1]["target"] / 10. - 4.) < 0.15
-    # no step when the telemetry goes: the offset is held
-    assert all(r["meas_offset"] == hold[-1]["meas_offset"] for r in silent)
-    # nor when it comes back as a new run without an estimate yet: held until the new estimate, then DRIVE again
-    assert back[0]["eps_runs"] > hold[-1]["eps_runs"] and back[0]["meas_offset"] == hold[-1]["meas_offset"]
-    assert any(r["mode"] == angle.MODE_DRIVE for r in back)
-    assert abs(back[-1]["wheel"] - 3.) < 0.15
-    # the panda passed every frame: STANDBY at 0x082, DRIVE from there
-    assert all(r["ok"] for r in recs if r["mode"] == angle.MODE_DRIVE or r["panda_lat"])
-    first = next(i for i, r in enumerate(hold) if r["mode"] == angle.MODE_DRIVE)
-    assert hold[first]["target"] == hold[first - 1]["target"] == round(hold[first - 1]["sas"] * 10)
-    # actuatorsOutput.steeringAngleDeg is in openpilot's frame, the plan's (rev 2.5 item 5): in STANDBY the measured angle
-    # (so a plan that matches it is never "limited by safety"), in DRIVE the wire target less the offset it carries
-    assert all(r["angle_out"] == pytest.approx(r["wheel"], abs=1e-4) for r in recs if r["mode"] == angle.MODE_STANDBY)
-    assert all(r["angle_out"] == pytest.approx(r["target"] / 10. - r["meas_offset"], abs=1e-4)
-               for r in recs if r["mode"] == angle.MODE_DRIVE)
-
-  def test_measured_angle_does_not_step_with_a_new_run(self):
-    # review 2026-12-08 (openpilot finding 4): the EPS latches a different reference on a new run (0 -> 0.3 deg here, the
-    # size seen between runs on route 00000156). openpilot's measured angle is 0x082 throughout: it never moves while
-    # the wheel holds still, and the wheel holds the plan once the sender's offset has followed the new estimate
-    sim = AngleEpsCar()
-
-    def gap(s, i):
-      s.silent = i < 20
-      if i == 10:
-        s.theta_offset = 0.3
-    recs = run([("hold", 400, True, lambda i: 2., None), ("gap", 400, True, lambda i: 2., gap)], sim=sim)
-    hold, after = phase(recs, "hold"), phase(recs, "gap")
-    assert sim.runs == 2 and hold[-1]["meas_offset"] == pytest.approx(0., abs=0.05)
-    assert after[-1]["meas_offset"] == pytest.approx(0.3, abs=0.05)
-    assert all(r["wheel"] == pytest.approx(r["sas"], abs=1e-4) for r in recs)
-    assert abs(hold[-1]["wheel"] - 2.) < 0.15 and abs(after[-1]["wheel"] - 2.) < 0.15
-    assert after[-1]["mode"] == angle.MODE_DRIVE and all(r["ok"] for r in after if r["mode"] == angle.MODE_DRIVE)
-
-  def test_moving_estimate_does_not_end_drive(self):
-    # review item E1: the latched offset moves by 0.5 deg mid-drive (here THETA's frame itself, as a lash change moves the
-    # quiet pairs): the estimate moves with it, meas_offset follows at its slew, and DRIVE goes on throughout, every
-    # frame inside the panda's limits; the wheel (0x082) stays on the plan
-    sim = AngleEpsCar()
-
-    def shift(s, i):
-      s.theta_offset = 0.5
-    recs = run([("hold", 400, True, lambda i: 2., None), ("shift", 300, True, lambda i: 2., shift)], sim=sim, v=27.)
-    sh = phase(recs, "shift")
-    assert phase(recs, "hold")[-1]["mode"] == angle.MODE_DRIVE
-    assert all(r["mode"] == angle.MODE_DRIVE and r["ok"] for r in sh)
-    assert sh[-1]["meas_offset"] == pytest.approx(0.5, abs=0.05) and abs(sh[-1]["wheel"] - 2.) < 0.15
-    assert abs(sh[-1]["target"] / 10. - 2.5) < 0.15
 
   def test_every_reengage_resumes_from_the_wheel(self):
     # after a fault (closing frame), a call gap (closing frame, new run) and a disengage: the first DRIVE target
@@ -907,13 +657,6 @@ class TestFaultHolds:
     assert any(r["mode"] == angle.MODE_DRIVE for r in g[back:])
     assert not any(r["fault_temp"] for r in g[back:])
 
-  def test_reference_check_fault_holds(self):
-    sim = AngleEpsCar()
-    sim.theta_offset = 2.
-    recs = run([("x", 600, True, lambda i: 0., None)], sim=sim, controlsd=True)
-    first = next(i for i, r in enumerate(recs) if r["fault_temp"])
-    assert all(r["fault_temp"] for r in recs[first:])
-
   def test_controlsd_pause_is_not_a_fault(self):
     # lateral wanted and the panda engaged, but controlsd keeps latActive off (blinker pause): the sender sends STANDBY by
     # choice, the EPS is ready, nothing is raised
@@ -927,20 +670,14 @@ class TestFaultHolds:
 
   def test_fault_class(self):
     # rev 2.5 item 6: the class of the angle path's fault, for openpilot's alert choice. Indefinite causes are never
-    # self-clearing (a silent EPS: NO_TELEMETRY; the reference check: REF_CHECK); a storm of call gaps is CALL_GAP and
-    # self-clearing, but only for ANGLE_REF_PENDING_ALERT_T of not-ready, then indefinite too
+    # self-clearing (a silent EPS: NO_TELEMETRY); a storm of call gaps is CALL_GAP and self-clearing, but only for
+    # ANGLE_SELF_CLEARING_T of not-ready, then indefinite too
     sim = AngleEpsCar()
     recs = run([("engage", 400, True, lambda i: 2., None),
                 ("silent", 300, True, lambda i: 2., lambda s, i: setattr(s, "silent", True))], sim=sim, controlsd=True)
     faulted = [r for r in phase(recs, "silent") if r["fault_temp"]]
     assert faulted and all(r["fault_cause"] == angle.Cause.NO_TELEMETRY and not r["self_clearing"] for r in faulted)
     assert all(r["fault_cause"] == angle.Cause.NONE and not r["self_clearing"] for r in recs if not r["fault_temp"])
-    sim = AngleEpsCar()
-    sim.theta_offset = 2.
-    recs = run([("x", 600, True, lambda i: 0., None)], sim=sim, controlsd=True)
-    faulted = [r for r in recs if r["fault_temp"]]
-    assert faulted and not any(r["self_clearing"] for r in faulted)
-    assert {r["fault_cause"] for r in faulted} <= {angle.Cause.REF_CHECK, angle.Cause.REF_PENDING}
     sim = AngleEpsCar()
     recs = run([("engage", 400, True, lambda i: 2., None),
                 ("storm", 800, True, lambda i: 2., lambda s, i: setattr(s, "gap_storm", True))], sim=sim, controlsd=True)
@@ -1240,64 +977,6 @@ class TestCeilingStep:
     assert any(r["reason"] == Reason.AUTHORITY_ZERO and r["mode"] == angle.MODE_DRIVE for r in recs)
 
 
-class TestQuickResume:
-  """Review finding 3: a short break in DRIVE (here telemetry pairs lost on the bus, a counter jump the one-skip rule
-  does not cover) re-enters through STANDBY as before, but with the engage fade shortened in proportion to the break."""
-
-  PLAN = staticmethod(_sine(5., 300))
-
-  def _run(self, setup, v=25., refused=0):
-    sim = AngleEpsCar()
-    recs = run([("engage", 600, True, self.PLAN, None), ("break", 400, True, self.PLAN, setup)], sim=sim, v=v)
-    brk = phase(recs, "break")
-    # (a telemetry silence past the panda's 36 ms but inside the car side's 100 ms host age: the panda refuses the DRIVE
-    # frames in between, and the refusal ends DRIVE here too; see FB_HOST_MAX_AGE_S)
-    assert sum(not r["ok"] for r in brk) == refused and sim.drive_unarmed == 0
-    assert all(r["ok"] for r in brk if r["mode"] == angle.MODE_STANDBY)
-    assert all(r["mode"] == angle.MODE_DRIVE for r in brk[:145])
-    s0 = next(r["i"] for r in brk if r["mode"] == angle.MODE_STANDBY)
-    back = next(r["i"] for r in brk[s0:] if r["mode"] == angle.MODE_DRIVE)
-    # panda's and the spec's re-entry: STANDBY at the wheel, and the first DRIVE target is the last STANDBY target
-    assert brk[back]["target"] == brk[back - 1]["target"]
-    assert abs(brk[back - 1]["target"] / 10. - brk[back - 1]["sas"]) <= 0.1
-    return sim, brk, s0, back
-
-  def test_counter_jump_resumes_with_a_short_fade(self):
-    # two pairs lost at the sine's steepest point: the panda's 36 ms window runs out, DRIVE drops, the plan moves on
-    def setup(s, i):
-      if i == 148:
-        s.lose = 2
-    sim, brk, s0, back = self._run(setup)
-    assert back - s0 <= 12 and sim.runs == 1
-    assert brk[back]["fade_s"] < 0.5 * angle_legacy.ENGAGE_FADE_S
-    # the resume's fade is a cap: sizing it again on the frames after never takes it past ENGAGE_FADE_S x gap / RESUME_WINDOW_S
-    assert max(r["fade_s"] for r in brk[back:back + 60]) == pytest.approx(0.4, abs=0.06)
-    # back on the plan 0.4 s after the re-entry (the full fade would still be a quarter of the way there)
-    assert max(abs(r["target"] / 10. - r["desired"]) for r in brk[back + 40:back + 125]) <= 0.3
-    assert not any(r["fault_temp"] for r in brk)
-
-  def test_long_break_takes_the_sized_fade(self):
-    def setup(s, i):
-      if i == 148:
-        s.lose = 30
-    _, brk, s0, back = self._run(setup, refused=1)
-    assert (back - s0) * DT_CTRL > angle_legacy.RESUME_WINDOW_S
-    # no quick resume: the fade is the one the gap needs, as on any engage: 4.7 deg at 25 m/s at the re-entry (0.93 s), then
-    # as much as the plan moving away asks for, the full fade at most
-    assert brk[back]["fade_s"] == pytest.approx(0.93, abs=0.05)
-    assert 1.0 <= max(r["fade_s"] for r in brk[back:]) <= 1.25
-
-  def test_new_run_takes_the_sized_fade(self):
-    # a call gap of a few frames: the EPS starts a new run (counter 0), re-arms, and DRIVE comes back with the fade a fresh engage gets
-    def setup(s, i):
-      s.silent = 148 <= i < 151
-    sim, brk, s0, back = self._run(setup)
-    assert sim.runs == 2 and (back - s0) * DT_CTRL <= angle_legacy.RESUME_WINDOW_S
-    # 2.3 deg at 25 m/s at the re-entry (0.46 s), growing with the plan past the 0.4 s a quick resume would be capped at
-    assert brk[back]["fade_s"] == pytest.approx(0.46, abs=0.05)
-    assert 1.0 <= max(r["fade_s"] for r in brk[back:]) <= 1.25
-
-
 class TestLkaSetting:
   """The car's own lane keep (CAM_SETTINGS) switched off while angle steering at road speed: the EPS goes to stock standby
   by design and stockLkasOff is the message. As on the torque path (update_lkas_state), no steerFaultTemporary for it."""
@@ -1390,23 +1069,23 @@ class TestSteeringPressed:
 
 
 class TestHandsOnWiring:
-  """The sender's monitors are gated on the sustained hand on the wheel (angle.HandsOn), not on carState.steeringPressed."""
+  """A run-start refusal's wait reads the sustained hand on the wheel (angle.HandsOn), not carState.steeringPressed."""
 
   def _run(self, monkeypatch, torque):
     seen = []
-    real = angle_legacy.LegacyAngleSender.update
+    real = angle.AngleSender.update
 
-    def spy(self, lat_active, desired_deg, wheel_deg, v_ego_raw, fb, drive_rejected, hands_on=False, *a, **kw):
-      seen.append(hands_on)
-      return real(self, lat_active, desired_deg, wheel_deg, v_ego_raw, fb, drive_rejected, hands_on, *a, **kw)
-    monkeypatch.setattr(angle_legacy.LegacyAngleSender, "update", spy)
+    def spy(self, lat_active, desired_deg, wheel_deg, v_ego_raw, fb, drive_rejected):
+      seen.append(fb.hands_on)
+      return real(self, lat_active, desired_deg, wheel_deg, v_ego_raw, fb, drive_rejected)
+    monkeypatch.setattr(angle.AngleSender, "update", spy)
 
     def setup(s, i):
       s.state["driver_torque"] = torque(i)
     return run([("x", 400, True, lambda i: 0., setup)], controlsd=True), seen
 
   def test_blips_press_but_are_not_hands_on(self, monkeypatch):
-    # 16 counts for 60 ms every 0.95 s (the review's case): steeringPressed comes and goes, the monitors' gate never sets
+    # 16 counts for 60 ms every 0.95 s (the review's case): steeringPressed comes and goes, the hand never sets
     recs, seen = self._run(monkeypatch, lambda i: 16 if i % 95 < 6 else 0)
     assert len(seen) == len(recs) and any(r["pressed"] for r in recs) and not any(seen)
 
@@ -1417,113 +1096,25 @@ class TestHandsOnWiring:
     assert 250 + 18 <= on + seen[on:].index(False) <= 250 + 23
 
 
-class _MutedBus(AngleEpsCar):
-  """The car's bus silent (a bus-off) for frames in mute: nothing received, the controller keeps packing frames."""
-
-  def __init__(self, mute):
-    super().__init__()
-    self.mute = mute
-
-  def can(self):
-    msgs = super().can()
-    return [] if self.frame in self.mute else msgs
-
-
-class TestSenderCounter:
-  """SenderCheck's counter rule on the whole stack (CarController's own counter, carstate, the panda)."""
-
-  def test_healthy_stack_never_trips(self):
-    # start, steering, and a 0.5 s bus-off in the middle: the read-back is of the frame packed, whose counter moves once
-    # per call whatever the bus did
-    sim = _MutedBus(mute=range(500, 550))
-    recs = run([("engage", 400, True, _sine(5., 200), None), ("busoff", 600, True, _sine(5., 200), None)], sim=sim)
-    assert not any(r["cause"] == angle.Cause.SENDER_CHECK or r["sender_trips"] for r in recs)
-    ctrs = [r["frame"]["ctr"] for r in recs]
-    assert all(b == (a + 1) % 16 for a, b in zip(ctrs, ctrs[1:], strict=False))
-
-  @pytest.mark.parametrize("bug", ["skip", "repeat"])
-  def test_counter_bug_is_a_sender_fault(self, monkeypatch, bug):
-    # negative control: a packer whose counter skips one (or repeats one) once, mid-drive. The frame goes out (the EPS never
-    # checks a skip; a repeat is the panda's to refuse), the next frame is STANDBY, Cause.SENDER_CHECK, not permanent, and
-    # DRIVE comes back after the block
-    from opendbc.car.mazda import mazdacan
-    real = mazdacan.create_angle_control
-    calls = [0]
-
-    def packer(p, frame, mode, target):
-      calls[0] += 1
-      if calls[0] >= 300:
-        frame += 1 if bug == "skip" else -1
-      return real(p, frame, mode, target)
-
-    monkeypatch.setattr(mazdacan, "create_angle_control", packer)
-    recs = run([("engage", 299, True, _sine(5., 200), None), ("bug", 400, True, _sine(5., 200), None)])
-    bugged = phase(recs, "bug")
-    assert all(r["mode"] == angle.MODE_DRIVE for r in recs[200:299])
-    assert bugged[0]["mode"] == angle.MODE_DRIVE and bugged[0]["sender_trips"] == 1 and recs[298]["sender_trips"] == 0
-    assert bugged[1]["mode"] == angle.MODE_STANDBY and bugged[1]["fault_temp"] and not bugged[1]["fault_perm"]
-    # a skip reaches the EPS as a good frame, so the sender check is the only reaction; a repeat the panda also refuses
-    # (and the EPS ignores), so the sender's cause may name that instead
-    assert bugged[1]["cause"] == angle.Cause.SENDER_CHECK or bug == "repeat"
-    assert all(r["sender_trips"] == 1 for r in bugged)
-    # the offset stays one, so the rule sees consecutive counters again and the block runs out
-    assert any(r["mode"] == angle.MODE_DRIVE for r in bugged[round(angle_legacy.SENDER_BLOCK_S * 100) + 1:])
-
-
-def _session_sha(build, cal_id):
-  """One fixed session (a fault, lost telemetry, a disengage, a step past the ceiling) for an EPS reporting this pair:
-  the sha of every 0x243 sent with the panda's verdict on it, and the DRIVE frames it took."""
-  import hashlib
-  sim = AngleEpsCar()
-  sim.build, sim.cal_id = build, cal_id
-
-  def setup(s, i):
-    if i == 300:
-      s.inject_fault = True
-    if i == 700:
-      s.lose = 3
-  recs = run([("standby", 300, True, lambda i: 0., None), ("sine", 1500, True, lambda i: 25. * math.sin(i / 80.), setup),
-              ("off", 100, False, lambda i: 0., None), ("step", 800, True, lambda i: 200. if i > 100 else 0., None)], sim=sim)
-  h = hashlib.sha256()
-  for r in recs:
-    h.update(r["dat"] + bytes([int(r["ok"]), int(r["panda_lat"])]))
-  return h.hexdigest(), sum(r["mode"] == angle.MODE_DRIVE and r["ok"] for r in recs)
-
-
 class TestListedPairs:
-  def test_one_session_for_every_listed_pair(self):
-    # adding a pair adds a row to two lists and nothing else: an EPS that reports any listed pair (and nothing on the new
-    # fields) gets the same frames and the same verdicts, bit for bit. Measured the same way against mazda.h before
-    # build 0x0D was listed: the three older pairs gave this sha there too (the port report)
-    # (the pairs that check themselves run the standard path, TestThinPath, and are a session of their own)
-    out = {pair: _session_sha(*pair) for pair in angle.FIRMWARES if pair not in angle.THIN_FIRMWARES}
-    assert len(set(out.values())) == 1, out
-    assert next(iter(out.values()))[1] > 2000
-
-  @pytest.mark.parametrize("build,cal_id", [(0x0D, 0xAC27), (0x0D, 0x19B9), (0x0D, 0xF2CD), (0x0D, 0xB85B), (0x0D, 0x539A), (0x0D, 0xFF17),
-                                            (0x0D, 0xB581), (0x0D, 0x62E4), (0x0D, 0x6427), (0x0D, 0xD3D5), (0x0D, 0x4DA6), (0x0D, 0xDAA2),
-                                            (0x0D, angle.CAL_ID_R9A ^ 1),
-                                            (0x0C, angle.CAL_ID_R9A), (0x0A, 0x4DA6), (0x10, angle.CAL_ID_R9A),
-                                            (0x0D, angle.CAL_ID_R9B), (0x0E, angle.CAL_ID_R9B), (0x11, angle.CAL_ID_R9B),
-                                            (0x0D, 0x6073), (0x10, 0x6073),   # r9a v12: not listed
-                                            # builds 0x0E and 0x0F never shipped: their pairs are void
-                                            (0x0E, 0x7228), (0x0E, 0xEF73), (0x0F, angle.CAL_ID_R9B), (0x0F, 0x6073)])
+  @pytest.mark.parametrize("build,cal_id", [(0x0A, 0xF272), (0x0C, 0x7D80), (0x0C, 0xDAA2), (0x0D, 0x1598), (0x0D, 0x4DA6),
+                                            (0x0E, angle.CAL_ID), (0x0F, angle.CAL_ID), (0x10, angle.CAL_ID), (0x12, angle.CAL_ID), (0x12, 0x1598),
+                                            (angle.BUILD_ID, 0x6073), (angle.BUILD_ID, 0x1598), (angle.BUILD_ID, angle.CAL_ID ^ 1)])
   def test_wrong_or_unknown_pair_never_drives(self, build, cal_id):
-    # the trial's earlier CAL_IDs, its swing block (not listed), an older calibration on the new build, the new one on an older build, one bit off, a
-    # later build: STANDBY only, a fault the driver sees, for good
+    # every older firmware (no longer driven: eps_flash updates it), a newer build, the listed build with any other
+    # calibration: STANDBY only, a permanent fault the driver sees (the alert names which side to update), for good
     sim = AngleEpsCar()
     sim.build, sim.cal_id = build, cal_id
     recs = run([("x", 400, True, lambda i: 5., None)], sim=sim)
     assert all(r["mode"] == angle.MODE_STANDBY for r in recs)
-    # (a build not listed at all, 0x0E, between listed ones: the plain build cause)
-    want = (angle.Cause.BUILD_NEW if build > angle.BUILD_IDS[-1] else angle.Cause.CAL_UNKNOWN if build in angle.BUILD_IDS
-            else angle.Cause.BUILD)
-    assert recs[-1]["cause"] == want and recs[-1]["fault_temp"]
+    want = (angle.Cause.BUILD_OLD if build < angle.BUILD_ID else angle.Cause.BUILD_NEW if build > angle.BUILD_ID else
+            angle.Cause.CAL_UNKNOWN)
+    assert recs[-1]["cause"] == want and recs[-1]["fault_perm"]
 
 
 class ThinEpsCar(AngleEpsCar):
-  """The stand-in reporting build 0x10's pair (revision 2.8, angle.THIN_FIRMWARES): the EPS checks itself, this side runs
-  the standard angle-car path. Its tracking self-check is modelled minimally, after spec27 track_check without its
+  """The stand-in with the build's own checks (revisions 2.8 and 2.9): the EPS checks itself, this side runs the standard angle-car
+  path. Its tracking self-check is modelled minimally, after spec27 track_check without its
   excuses: a leaky counter, +1 per STEERING frame with |target - wheel| over TRACK_BAND, -1 inside it, TRACK_FAULT at
   TRACK_N (1.0 s, tc_n 250 ticks). The trip counter is spec27's tc_trips: the first trip of the power cycle is latched
   until a STANDBY, from the TRIPS_MAX-th (TC_TRIPS_MAX 2) FAULT, ARMED 0 and REASON 15 stay on every frame until power-off.
@@ -1534,7 +1125,6 @@ class ThinEpsCar(AngleEpsCar):
 
   def __init__(self):
     super().__init__()
-    self.build, self.cal_id = angle.BUILD_16, angle.CAL_ID_R9B
     self.blackout = False   # the telemetry is lost on the bus (both frames, every one): the EPS goes on as it was
     # revision 2.8's run-start gate: |THETA - 0x082| over the reference's latch tolerance (a wheel turning fast, 0x082
     # behind). A test sets the gap; over the gate tolerance a DRIVE that is not steering yet gets REASON 6, not latched.
@@ -1585,10 +1175,6 @@ class ThinEpsCar(AngleEpsCar):
     msgs = super().can()
     return [m for m in msgs if m[0] not in (angle.FB_FAST_ADDR, angle.FB_SLOW_ADDR)] if self.blackout else msgs
 
-  def page_payload(self, page):
-    # revision 2.8: SEEDS on page LAW byte 5 (no TBAR page)
-    return [0, self.seeds & 0x7F, 0] if page == angle.Page.LAW else super().page_payload(page)
-
   def _send(self, msgs, tick, closing):
     if not self.in_run:
       self.dropping = False
@@ -1602,7 +1188,7 @@ class ThinEpsCar(AngleEpsCar):
 
 
 class TestThinPath:
-  """Build 0x10 end to end: the sender, carstate and the panda on the standard angle path (Tesla's, VW MEB's). DRIVE from
+  """The listed build end to end: the sender, carstate and the panda on the standard angle path (Tesla's, VW MEB's). DRIVE from
   the wheel under the panda row's limits with no reference wait, an EPS fault that is a temporary steer fault and recovers
   through STANDBY, the driver's latch (reason 7) that is not, a telemetry timeout that is, and steeringPressed from 0x240."""
 
@@ -1618,13 +1204,10 @@ class TestThinPath:
 
   def test_engage_far_from_the_plan_is_rate_limited_with_no_wait(self):
     # the wheel at -6 deg, the plan at +6: DRIVE starts at the wheel and walks to the plan under the panda row's step, every
-    # frame taken; it starts as soon as the stream is ready and STANDBY was held, not after a reference estimate
-    v = 10.
-    sims = {}
-    for name, sim in (("thin", ThinEpsCar()), ("legacy", AngleEpsCar())):
-      sim.wheel = -6.
-      sims[name] = (run([("x", 400, True, lambda i: 6., None)], v=v, sim=sim), sim)
-    recs, _ = sims["thin"]
+    # frame taken; it starts as soon as the stream is ready and STANDBY was held
+    sim = ThinEpsCar()
+    sim.wheel = -6.
+    recs = run([("x", 400, True, lambda i: 6., None)], v=10., sim=sim)
     k = self._first_drive(recs)
     assert recs[k]["target"] == recs[k - 1]["target"] == -60   # no jump: the first DRIVE target is the last STANDBY's
     drive = [r["target"] for r in recs[k:] if r["mode"] == angle.MODE_DRIVE]
@@ -1632,9 +1215,8 @@ class TestThinPath:
     step = max(abs(b - a) for a, b in zip(drive, drive[1:], strict=False))
     assert 0 < step <= angle.AngleLimits.ANGLE_LIMITS.MAX_ANGLE_RATE * angle.DEG_TO_CAN + 1e-6
     assert drive[-1] == 60 and len(set(drive[:5])) == 5          # moving from the first frame, no fade's slow start
-    # no wait: within the stream's start and the STANDBY hold, and earlier than the older pairs' reference check allows
-    legacy_k = self._first_drive(sims["legacy"][0])
-    assert k <= 30 and k < legacy_k, (k, legacy_k)
+    # no wait: within the stream's start and the STANDBY hold
+    assert k <= 30, k
     assert not any(r["fault_temp"] for r in recs)
 
   def _steer_then(self, setup, n=600, controlsd=True, plan=3.):
@@ -1782,7 +1364,7 @@ class TestThinPath:
     assert not any(r["fault_perm"] for r in x) and all(r["ok"] for r in x)
 
   def test_a_drift_mismatch_at_rest_ends_in_a_clear_fault(self):
-    # build 0x10's drift check (REV28R4_REVIEW finding 4): steering with the wheel at rest and hands off, the EPS raises
+    # the build's drift check (REV28R4_REVIEW finding 4): steering with the wheel at rest and hands off, the EPS raises
     # REASON 9 ANGLE_MISMATCH and drops its reference. The cave's sequence: EPS_FAULT for EPS_FAULT_HOLD_S; then REF_LATCHED 0,
     # so no DRIVE is tried and the ordinary unavailable alert names ANGLE_INVALID; once 0x082 agrees within the gate the
     # reference re-latches, passes the gate on the same tick (no REASON 6) and DRIVE steers again. Never a silent hang:
@@ -1890,421 +1472,3 @@ class TestThinPath:
     on = next(r["i"] for r in recs if r["pressed"])
     assert 23 <= on <= 26 and not any(r["pressed"] for r in recs if 100 <= r["i"] < 150)
     assert not any(r["fault_temp"] for r in recs)
-
-
-class TestRev27:
-  """Build 0x0D end to end (Rev27EpsCar): the EPS owns the driver override. A hand on the wheel is never a fault, an
-  alert or a reason to leave DRIVE; a gain that is down with no hand, a latch with no hand and a lost report still are,
-  each within a stated time (TestRev27Bounds)."""
-
-  PLAN = 8.
-
-  def _run(self, torque, n, sim=None, plan=None, v=60 / 3.6, setup=None):
-    sim = Rev27EpsCar() if sim is None else sim
-
-    def each(s, i):
-      s.state["driver_torque"] = torque(i)
-      if setup is not None:
-        setup(s, i)
-    plan = (lambda i: self.PLAN) if plan is None else plan
-    return run([("x", n, True, plan, each)], v=v, sim=sim, controlsd=True), sim
-
-  @staticmethod
-  def _quiet(recs, start):
-    """From the first DRIVE on: DRIVE on every frame, every frame taken by the panda, no steer fault, no cause, one EPS
-    run, the sender's check never tripped."""
-    tail = recs[start:]
-    assert all(r["mode"] == angle.MODE_DRIVE and r["ok"] for r in tail), next(r for r in tail if r["mode"] != angle.MODE_DRIVE or not r["ok"])
-    assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
-    assert all(r["cause"] == angle.Cause.NONE for r in tail)
-    assert tail[-1]["eps_runs"] == tail[0]["eps_runs"] and tail[-1]["sender_trips"] == 0
-
-  @staticmethod
-  def _first_drive(recs):
-    return next(i for i, r in enumerate(recs) if r["mode"] == angle.MODE_DRIVE)
-
-  @staticmethod
-  def _plan_goes_out(recs):
-    """No host-side yield and no following of the wheel: the target is the plan, to the 0.1 deg grid, and never steps."""
-    assert all(abs(r["target"] / 10. - r["desired"] - r["meas_offset"]) <= 0.06 for r in recs)
-    assert max(abs(b["target"] - a["target"]) for a, b in zip(recs, recs[1:], strict=False)) <= 1
-    assert len({r["fade_s"] for r in recs}) == 1
-    # openpilot's own view: the angle reported as sent is the plan (not "limited")
-    assert all(abs(r["angle_out"] - r["desired"]) <= 0.06 for r in recs)
-
-  def test_hands_off_baseline(self):
-    recs, sim = self._run(lambda i: 0, 600)
-    d = self._first_drive(recs)
-    self._quiet(recs, d)
-    assert recs[-1]["wheel"] == pytest.approx(self.PLAN, abs=0.2) and recs[-1]["target"] == round(self.PLAN * 10)
-    assert max(sim.auth_seen) == 255 and not any(r["pressed"] for r in recs)
-    assert not any(any(r["hand"]) for r in recs)
-    # reason 7 only while latched: the first frames of the engage are STEERING with a small AUTH
-    assert not any(r["reason"] == Reason.AUTHORITY_ZERO for r in recs) and min(sim.auth_seen) < 255
-
-  @pytest.mark.parametrize("sign,counts,frames", [(1, 30, 400), (-1, 40, 100)], ids=["helping", "opposing"])
-  def test_a_steady_hand(self, sign, counts, frames):
-    # from 3 s in, while the plan asks for 4 deg more: 30 counts toward it for 4 s (helping: full gain, the wheel on the
-    # plan), or 40 counts against it for 1 s (the gain goes to zero and the hand takes the wheel away)
-    end = 300 + frames
-    recs, sim = self._run(lambda i: sign * counts if 300 <= i < end else 0, end + 500, plan=lambda i: self.PLAN + (4. if 300 <= i < end else 0.))
-    d = self._first_drive(recs)
-    self._quiet(recs, d)
-    hand = [r for r in recs if 320 <= r["i"] < end]
-    if sign > 0:
-      assert min(sim.gain_seen[100:]) == 1. and min(sim.auth_seen[len(sim.auth_seen) // 4:]) == 255   # a helping hand keeps full gain
-      assert hand[-1]["wheel"] == pytest.approx(self.PLAN + 4., abs=0.3)
-      assert not any(r["hand"][0] for r in recs)
-    else:
-      assert min(sim.auth_seen) == 0 and min(r["wheel"] for r in hand) < self.PLAN - 5.   # released: the hand has the wheel
-      # a hold from the page that says so (within 0.25 s of the push) to the end of the push
-      assert all(r["hand"][0] for r in recs if 325 <= r["i"] < end) and not any(r["hand"][0] for r in recs[:305])
-      assert not any(r["reason"] == Reason.AUTHORITY_ZERO for r in recs)   # 40 counts: H has the output, no latch
-    # the plan goes out as it is all along (no host-side yield): once past its own steps' rate limit the target is the
-    # plan, to the 0.1 deg grid, with the hand on and after it
-    settled = [r for r in recs[d + 200:] if not (300 <= r["i"] < 350 or end <= r["i"] < end + 50)]
-    assert all(abs(r["target"] / 10. - r["desired"] - r["meas_offset"]) <= 0.06 for r in settled)
-    # pressed by the torque path's rule within 5-8 frames of the torque, on this build too
-    on = next(r["i"] for r in recs if r["pressed"])
-    assert 300 + 5 <= on <= 300 + 8
-    # and the wheel is back on the plan afterwards
-    assert recs[-1]["wheel"] == pytest.approx(self.PLAN, abs=0.3)
-
-  @pytest.mark.parametrize("period", [30, 50, 110])
-  def test_a_hand_hovering_across_the_gain_window(self, period):
-    # the contract's case: for 10 s a hand against the demand, 20 to 40 counts and back several times a second, so the
-    # EPS's gain falls and comes back each time. Zero faults, DRIVE never left, no new engage (no fade restart, no
-    # STANDBY), no target jump: the target is the plan on every frame
-    def tq(i):
-      return -(30 + 10 * math.sin(2 * math.pi * i / period)) if 300 <= i < 1300 else 0
-    sim = Rev27EpsCar()
-    sim.FOLLOW = 0.03   # the loop's real pace: the hand has the wheel off the plan while it pushes
-    recs, sim = self._run(tq, 1600, sim=sim)
-    d = self._first_drive(recs)
-    self._quiet(recs, d)
-    seen = sim.gain_seen
-    assert min(seen[300:]) < 0.3 and max(sim.auth_seen[len(sim.auth_seen) // 2:]) == 255
-    assert sum(1 for a, b in zip(seen, seen[1:], strict=False) if b < a) >= 900 // period   # down and back, every swing
-    self._plan_goes_out(recs[d + 200:])
-    assert all(r["pressed"] for r in recs if 310 <= r["i"] < 1300)
-    assert recs[-1]["wheel"] == pytest.approx(self.PLAN, abs=0.3)
-
-  def test_short_pushes_that_never_reach_hands_on(self):
-    # 0.3 s of 40 counts against the plan every 0.8 s for 10 s: never the 0x240 HandsOn state (it needs 0.5 s), the gain
-    # at zero in every push and the wheel 2 deg and more off after each. No trip, no fault
-    # (the wheel comes back at the loop's real pace here, about 0.3 s, not the stand-in's usual 30 ms)
-    sim = Rev27EpsCar()
-    sim.FOLLOW = 0.03
-    recs, sim = self._run(lambda i: -40 if 300 <= i < 1300 and i % 80 < 30 else 0, 1600, v=30., sim=sim)
-    self._quiet(recs, self._first_drive(recs))
-    assert min(sim.auth_seen) == 0
-    assert min(r["wheel"] for r in recs if 300 <= r["i"] < 1300) < self.PLAN - 2.
-
-  @pytest.mark.parametrize("sign", [1, -1])
-  def test_lane_change_nudge(self, sign):
-    # a 0.44 s nudge of 25 counts on a straight (route 0000016a's two missed ones were that long): pressed in 5-8 frames
-    recs, _ = self._run(lambda i: sign * 25 if 300 <= i < 344 else 0, 600, plan=lambda i: 0.)
-    self._quiet(recs, self._first_drive(recs))
-    on = next(r["i"] for r in recs if r["pressed"])
-    assert 300 + 5 <= on <= 300 + 8 and sum(r["pressed"] for r in recs) >= 35
-
-  @pytest.mark.parametrize("off", [7., 12.])
-  @pytest.mark.parametrize("hi,lo,dip,period", [(40, 5, 3, 40), (40, 12, 5, 45), (45, 0, 2, 30), (40, 5, 10, 45), (38, 14, 8, 40)])
-  def test_a_hand_whose_torque_dips_is_never_dropped(self, off, hi, lo, dip, period):
-    # review 3 finding 3 (p2c.py): a hand holding the wheel 7 or 12 deg off the plan at gain zero for 60 s, its torque
-    # dipping for 2-10 frames two or three times a second, so the 0x240 HandsOn state never sets. As the spec builds it
-    # the EPS does not latch (H has taken the output): reason 0, AUTH 0, for the whole minute. No drop, no fault
-    sim = Rev27EpsCar()
-    sim.FOLLOW = 0.03
-    follow = sim.follow
-
-    def held(wheel_target):
-      follow(wheel_target)
-      sim.wheel = max(sim.wheel, wheel_target - off)   # the hand holds it there
-    sim.follow = held
-    n = 6600
-    recs, sim = self._run(lambda i: (-hi if i % period >= dip else -lo) if 300 <= i < n - 300 else 0, n, sim=sim)
-    d = self._first_drive(recs)
-    self._quiet(recs, d)
-    held_recs = [r for r in recs if 400 <= r["i"] < n - 300]
-    assert not any(r["reason"] == Reason.AUTHORITY_ZERO for r in recs) and min(sim.auth_seen) == 0
-    # (in the longer dips the gain is half back and the loop pulls the wheel part of the way before the hand has it again)
-    assert all(r["wheel"] < self.PLAN - off / 2 for r in held_recs)
-    assert sum(r["hand"][0] for r in held_recs) >= 0.97 * len(held_recs)
-    self._plan_goes_out(recs[d + 200:])
-    assert recs[-1]["wheel"] == pytest.approx(self.PLAN, abs=0.3)
-
-  def test_backstop_latch(self):
-    # 33 counts against the plan: H leaves a quarter of the gain, so the output is still delivered against the hand and
-    # the backstop latches after 0.75 s of it (reason 7, RUNNING clear, LAW_LATCHED, HANDS 3); the driver holds 2 s more
-    # and lets go; the EPS releases 0.1 s later and ramps back over 0.5 s. No fault, no cause, DRIVE on every frame, one
-    # engage, and the target is the plan on every frame, so nothing steps when the latch lets go
-    sim = Rev27EpsCar()
-    sim.FOLLOW = 0.03
-    recs, sim = self._run(lambda i: -33 if 300 <= i < 600 else 0, 1100, sim=sim)
-    d = self._first_drive(recs)
-    self._quiet(recs, d)
-    latched = [r for r in recs if r["reason"] == Reason.AUTHORITY_ZERO]
-    assert 195 <= len(latched) <= 240 and latched[0]["i"] in range(374, 400) and latched[-1]["i"] in range(608, 613)
-    assert all(r["hand"][1] and not r["hand"][2] for r in latched[12:])    # paused: the torque bears the latch out
-    assert min(r["wheel"] for r in latched) < self.PLAN - 15.              # the driver took it well away
-    self._plan_goes_out(recs[d + 200:])
-    assert all(r["pressed"] for r in recs if 310 <= r["i"] < 600)
-    assert recs[-1]["wheel"] == pytest.approx(self.PLAN, abs=0.3)
-
-  def test_a_wobbling_hand_latches_on_stocks_counter(self):
-    # the latch's second trigger (no wire change: reason 7 and LAW_LATCHED as before): 60 counts and 20 counts against
-    # the plan, 0.15 s each. The leaky counter gains nothing (as many frames under 30 counts as over), stock's low-passed
-    # torque stays over 30 and its counter runs to the latch. This side: paused as for any latch, no fault, the target the
-    # plan, and DRIVE on every frame through the release
-    sim = Rev27EpsCar()
-    sim.FOLLOW = 0.03
-    recs, sim = self._run(lambda i: (-60 if i % 30 < 15 else -20) if 300 <= i < 700 else 0, 1200, sim=sim)
-    d = self._first_drive(recs)
-    self._quiet(recs, d)
-    latched = [r for r in recs if r["reason"] == Reason.AUTHORITY_ZERO]
-    assert latched and latched[0]["i"] in range(354, 520) and latched[-1]["i"] in range(700, 725) and sim.latch_ctr < sim.LATCH_FRAMES
-    assert all(r["hand"][1] and not r["hand"][2] for r in latched[12:-12])
-    self._plan_goes_out(recs[d + 200:])
-    assert recs[-1]["wheel"] == pytest.approx(self.PLAN, abs=0.3)
-
-  @staticmethod
-  def _deeper(sim, n, off=8., out=260.):
-    """From 3 s to 3 s before the end the driver has the wheel `off` deg past the plan, and the EPS's output still points
-    into the turn (review 4's case: about 260 counts at 60 km/h, where hands off it holds the turn with 600)."""
-    follow = sim.follow
-
-    def held(wheel_target):
-      follow(wheel_target)
-      if 300 <= sim.frame - sim.frame0 < n - 300:
-        sim.wheel = min(max(sim.wheel, sim.wheel_was + 0.1), wheel_target + off)
-        sim.out = sim.eps_effective = out
-      sim.wheel_was = sim.wheel
-    sim.FOLLOW, sim.follow, sim.frame0, sim.wheel_was = 0.03, held, sim.frame, 0.
-    return sim
-
-  @pytest.mark.parametrize("tq", [lambda i: 5 if i % 40 < 3 else 22, lambda i: 4 if i % 45 < 5 else 20, lambda i: 16 if i % 35 < 5 else 0],
-                           ids=["dips_3_in_40", "dips_5_in_45", "5_frames_every_0.35s"])
-  def test_a_hand_deeper_into_the_turn_is_never_dropped(self, tq):
-    # review 4 finding 1 (repro_turn.py): the hand takes the wheel 8 deg further into the turn than the plan with 16-22
-    # counts, dipping under 15 so the 0x240 HandsOn state never sets. To the EPS that hand is helping: full authority,
-    # no DRV_OPPOSE, no latch. A minute of it: DRIVE on every frame, no fault, neither monitor trips, the target is
-    # the plan; and nothing trips while the wheel comes back after it
-    n = 6600
-    recs, sim = self._run(lambda i: tq(i) if 300 <= i < n - 300 else 0, n, sim=self._deeper(Rev27EpsCar(), n))
-    d = self._first_drive(recs)
-    self._quiet(recs, d)
-    held = [r for r in recs if 500 <= r["i"] < n - 300]
-    assert all(r["wheel"] == pytest.approx(self.PLAN + 8., abs=0.3) for r in held) and min(sim.auth_seen[len(sim.auth_seen) // 10:]) == 255
-    assert all(r["led"] for r in held) and not any(r["hand"][0] or r["hand"][1] for r in held)
-    assert recs[-1]["track_trips"] == 0 and recs[-1]["plaus_trips"] == 0
-    self._plan_goes_out(recs[d + 200:])
-    assert recs[-1]["wheel"] == pytest.approx(self.PLAN, abs=0.3)
-
-  @pytest.mark.parametrize("tq", [lambda i: 0, lambda i: 14, lambda i: -5 if i % 40 < 3 else -22, lambda i: 40 if i % 10 < 4 else 0],
-                           ids=["none", "resting", "toward_the_plan", "runs_of_4"])
-  def test_the_same_wheel_without_a_leading_hand_is_a_trip(self, tq):
-    # the wheel 8 deg past the plan with the output pointing away from it (a wrong-way output) and nobody steering it
-    # there: no hand, a hand resting under 15 counts, torque toward the plan, spikes. DRIVE ends as on every firmware
-    # (the plausibility monitor's fast tier at this speed; the tracking monitor where the torque keeps that one out)
-    n = 1500
-    recs, _ = self._run(lambda i: tq(i) if 300 <= i < n - 300 else 0, n, sim=self._deeper(Rev27EpsCar(), n))
-    out = next(r for r in recs[300:] if r["mode"] != angle.MODE_DRIVE)
-    assert out["cause"] in (angle.Cause.TRACKING, angle.Cause.PLAUSIBILITY) and out["i"] <= 300 + 80 + 160 + 150 + 20
-    assert not any(r["led"] for r in recs)
-
-  def test_lost_driver_pages(self):
-    # pages LAW and MOTOR stop while the rest of the stream goes on (not something one stream does by itself): a hold for
-    # EPS_REPORT_LOST_S, then no DRIVE and a steer fault the driver sees (NO_TELEMETRY), no DRIVE while they stay away;
-    # DRIVE again once they are back
-    def setup(s, i):
-      s.drop_driver_pages = 400 <= i < 1200
-    recs, _ = self._run(lambda i: 0, 1800, setup=setup)
-    assert all(r["mode"] == angle.MODE_DRIVE for r in recs[300:400])
-    out = next(r["i"] for r in recs[400:] if r["mode"] != angle.MODE_DRIVE)
-    assert 400 + 100 <= out <= 400 + 100 + 40
-    assert recs[out]["cause"] == angle.Cause.NO_TELEMETRY and any(r["fault_temp"] for r in recs[out:out + 5])
-    assert all(r["mode"] == angle.MODE_STANDBY for r in recs[out:1200]) and not any(r["fault_perm"] for r in recs)
-    # (the fault takes lateral away, the block runs out without a stream, lateral comes back, the page is still missing)
-    assert sum(r["fault_temp"] for r in recs[out:1200]) >= 0.3 * (1200 - out)
-    assert all(r["mode"] == angle.MODE_DRIVE and not r["fault_temp"] and r["cause"] == angle.Cause.NONE for r in recs[1600:])
-
-
-class TestRev27Bounds(TestRev27):
-  """How long a fault can hide behind the driver report on build 0x0D, in seconds, against the same fault on an older
-  pair (reviews 2 and 3). Each scenario: the fault from 4 s, the plan stepping away at 5 s; the time is from the step
-  to the first frame out of DRIVE."""
-  __test__ = True
-  test_hands_off_baseline = test_a_steady_hand = test_a_hand_hovering_across_the_gain_window = None
-  test_short_pushes_that_never_reach_hands_on = test_lane_change_nudge = test_a_hand_whose_torque_dips_is_never_dropped = None
-  test_backstop_latch = test_lost_driver_pages = test_a_wobbling_hand_latches_on_stocks_counter = None
-  test_a_hand_deeper_into_the_turn_is_never_dropped = test_the_same_wheel_without_a_leading_hand_is_a_trip = None
-
-  def _out(self, sim, fault, torque=lambda i: 0, step=20., v=60 / 3.6, n=3000, noise=True):
-    """(s after the plan's step, cause) of the first frame out of DRIVE, None if never in n frames. fault(sim, i) from
-    4 s. The torque is the sensor's reading only (noise: nobody pushes the wheel)."""
-    if hasattr(sim, "torque_is_noise"):
-      sim.torque_is_noise = noise
-
-    def setup(s, i):
-      if i >= 400:
-        fault(s, i)
-    recs, _ = self._run(torque, n, sim=sim, plan=lambda i: step if i >= 500 else 0., v=v, setup=setup)
-    assert all(r["mode"] == angle.MODE_DRIVE for r in recs[300:500])
-    return next((((r["i"] - 500) / 100., r["cause"]) for r in recs[500:] if r["mode"] != angle.MODE_DRIVE), None)
-
-  @staticmethod
-  def _dead(s, i):
-    if isinstance(s, Rev27EpsCar):
-      s.gain_fault = True      # AUTH 0 reported, reason STEERING
-    else:
-      s.stuck = True
-
-  @staticmethod
-  def _dead_and_lying(s, i):
-    s.gain_fault = s.oppose_stuck = True   # and DRV_OPPOSE set whatever the torque
-
-  NOISE = {
-    "none": lambda i: 0,
-    "20 counts, 1 frame every 0.9 s": lambda i: 20 if i % 90 == 0 else 0,
-    "20 counts, 1 frame every 1.25 s": lambda i: 20 if i % 125 == 0 else 0,
-    "31 counts, 2 frames every 0.3 s": lambda i: 31 if i % 30 < 2 else 0,
-    "16 counts, 1 frame every 2.5 s": lambda i: 16 if i % 250 == 0 else 0,
-    "16 counts, 40 of 45 frames": lambda i: 16 if i >= 450 and i % 45 < 40 else 0,
-    "16 counts, 47 of 49 frames": lambda i: 16 if i >= 450 and i % 49 < 47 else 0,
-    "-16 counts, 47 of 49 frames": lambda i: -16 if i >= 450 and i % 49 < 47 else 0,
-    "-19 counts, 47 of 49 frames": lambda i: -19 if i >= 450 and i % 49 < 47 else 0,
-  }
-
-  @pytest.mark.parametrize("noise", list(NOISE))
-  @pytest.mark.parametrize("step,v", [(3., 30.), (20., 60 / 3.6)], ids=["3deg_30ms", "20deg_60kph"])
-  def test_dead_output_under_torque_noise(self, noise, step, v):
-    # review 3 findings 1 and 4 (p2b.py B and C): the output dead, nobody on the wheel, the torque sensor reading single
-    # samples or hands-off levels up to 96 % of the time, either sign. 3 deg at 30 m/s is the plausibility monitor's case
-    # (under the tracking monitor's 5 deg + 10 %), 20 deg the tracking monitor's. Build 0x0D reporting AUTH 0, and
-    # reporting DRV_OPPOSE with it whatever the torque (a faulty EPS), against an older pair's stuck wheel: out of DRIVE
-    # within 2 s and never later than the older pair by more than 0.15 s
-    tq = self.NOISE[noise]
-    old = self._out(AngleEpsCar(), self._dead, tq, step, v)
-    for fault in (self._dead, self._dead_and_lying):
-      new = self._out(Rev27EpsCar(), fault, tq, step, v)
-      if old is None:
-        # 16 counts or more 89-96 % of the time with the wheel 3 deg off: the plausibility monitor leaves out every frame
-        # at 15 counts or more on every firmware (and so does stock's own override), and 3 deg is under the tracking
-        # monitor. Not this build's: the older pair never sees it either
-        assert step == 3. and "of 4" in noise
-        continue
-      assert new is not None and new[1] == old[1] and new[0] <= old[0] + 0.15, (noise, fault.__name__, new, old)
-      assert old[0] <= 2.0 or (step == 3. and "of 4" in noise), old
-
-  def test_missing_report_with_a_stuck_wheel(self):
-    # review 3 finding 2 (p2.py D): the LAW / MOTOR pages missing and the wheel stuck 20 deg from the plan. With the
-    # pages it is the tracking or plausibility trip; without them DRIVE ends EPS_REPORT_LOST_S after the page went
-    # unknown (0.25 s after the last one), with a steer fault: never more than 1.4 s after whichever came last
-    def stuck(s, i):
-      s.stuck = True
-    with_pages = self._out(Rev27EpsCar(), stuck)
-    assert with_pages is not None and with_pages[0] <= 1.3
-
-    def stuck_no_pages(s, i):
-      s.stuck = s.drop_driver_pages = True
-    out = self._out(Rev27EpsCar(), stuck_no_pages)       # pages gone 1 s before the plan steps: the fault 0.25 s after it
-    assert out is not None and out[1] == angle.Cause.NO_TELEMETRY and out[0] <= 0.4
-
-    def pages_go_with_the_step(s, i):
-      s.stuck, s.drop_driver_pages = True, i >= 500
-    out = self._out(Rev27EpsCar(), pages_go_with_the_step)
-    assert out is not None and out[0] <= angle_legacy.DRIVER_PAGE_MAX_AGE_S + angle_legacy.EPS_REPORT_LOST_S + 0.15
-
-  @pytest.mark.parametrize("torque,name", [(lambda i: 0, "none"), (lambda i: 40 if i % 100 == 0 else 0, "40 counts, 1 frame a second"),
-                                           (lambda i: 14 if i >= 300 else 0, "14 counts steady"),
-                                           (lambda i: 12 if i % 190 < 5 else 0, "12 counts, 5 frames every 1.9 s")])
-  def test_latch_reported_with_no_hand(self, torque, name):
-    # review 3 finding 2 (p2.py D2): LAW_LATCHED and reason 7 with nobody on the wheel (an EPS logic fault), the plan 20
-    # deg away. The firmware lets go 0.1 s after the torque is under 15 counts, so EPS_LATCH_QUIET_S of it without torque
-    # is a fault: the monitors then judge it as STEERING. Bound from the latch's first frame: the 2 s, the hold-off, the
-    # stuck tier
-    def latch(s, i):
-      s.law_latched, s.calm_frames = 1, 0
-    out = self._out(Rev27EpsCar(), latch, torque)
-    bound = angle_legacy.EPS_LATCH_QUIET_S + angle_legacy.TRACK_HOLDOFF_S + angle_legacy.TRACK_TRIP_S - 1.0   # the latch began 1 s before the step
-    assert bound == 2.0 and out is not None and out[1] in (angle.Cause.TRACKING, angle.Cause.PLAUSIBILITY) and out[0] <= bound + 0.2, (name, out)
-
-  @pytest.mark.parametrize("step,v,fault", [(3., 30., "dead"), (20., 60 / 3.6, "pushing")], ids=["dead_3deg_30ms", "stuck_20deg_60kph"])
-  def test_limit_flags_excuse_for_two_seconds_not_for_good(self, step, v, fault):
-    # review 4 finding 2: an output that is dead or stuck saturates the EPS's loop, so D_SAT and STOCK_CLIP are set on
-    # every 0x6B3 from then on, and the plausibility monitor leaves such frames out. Dead, 3 deg off at 30 m/s (under
-    # the tracking monitor's bound), and a stuck wheel 20 deg off with the EPS reporting 600 counts toward the plan
-    # (not the tracking monitor's case either): an older pair never trips. Build 0x0D: PLAUS_LIMIT_MAX_S of it with the
-    # error over the tolerance, then (the wheel is at centre, not held out toward the target) the fast tier's 0.3 s
-    def setup(s, i):
-      s.limit_flags = 5
-      if fault == "dead":
-        self._dead(s, i)
-      else:
-        s.stuck, s.eps_effective = True, 600.
-    assert self._out(AngleEpsCar(), setup, step=step, v=v) is None
-    out = self._out(Rev27EpsCar(), setup, step=step, v=v)
-    assert out is not None and out[1] == angle.Cause.PLAUSIBILITY and 2.3 <= out[0] <= 3.5, out
-
-    # the flags on one frame in three (a loop at its limit now and then): no excuse lasts, the trip is the usual one
-    def now_and_then(s, i):
-      setup(s, i)
-      s.limit_flags = 5 if i % 3 == 0 else 0
-    late = self._out(Rev27EpsCar(), now_and_then, step=step, v=v)
-    assert late is not None and late[0] <= out[0] - 0.5
-
-  def test_an_eps_at_its_limit_in_a_tight_turn_is_excused_while_it_holds_the_wheel_out(self):
-    # the other side of the same rule: 20 km/h, the plan 100 deg, the EPS pushing toward it (D_SAT and STOCK_CLIP on
-    # every 0x6B3, 800 counts on 0x241: under 0.7 of the 1244-count ceiling) with the wheel held at 60 deg: 40 deg short,
-    # over the slow tier's 18.5. Hands off for 25 s: no trip on either pair (no flags: the slow tier's 2 s). Then the
-    # output dies and the wheel comes back to 5 deg, under the 9.2 deg that shows an output at this speed: build 0x0D
-    # trips within the fast tier's time, the older pair never does
-    def held(flags, lost=None, u=800.):
-      def f(s, i):
-        s.limit_flags, s.stuck, s.eps_effective = flags, True, u
-        if i >= 500:
-          s.wheel = 60. if lost is None or i < lost else 5.
-      return f
-    kw = dict(step=100., v=20 / 3.6)
-    for car in (AngleEpsCar, Rev27EpsCar):
-      slow = self._out(car(), held(0), **kw)
-      assert slow is not None and slow[1] == angle.Cause.PLAUSIBILITY and 2.0 <= slow[0] <= 3.6
-      assert self._out(car(), held(5), **kw) is None
-      # the flags clear and the output at 0.9 of the ceiling (the first second of the turn's exit): limited all the same
-      assert self._out(car(), held(0, u=1120.), **kw) is None
-      # until the wheel is no longer held out there
-      out = self._out(car(), held(0, lost=1500, u=1120.), **kw)
-      assert out is not None and out[1] == angle.Cause.PLAUSIBILITY and 10.3 <= out[0] <= 10.6, out
-    assert self._out(AngleEpsCar(), held(5, lost=1500), **kw) is None
-    out = self._out(Rev27EpsCar(), held(5, lost=1500), **kw)
-    assert out is not None and out[1] == angle.Cause.PLAUSIBILITY and 10.3 <= out[0] <= 10.6, out
-
-  def test_a_dead_output_the_eps_does_not_know_of_under_a_sensor_that_reads_a_leading_hand(self):
-    # what the led rule cannot see, stated: an output that is dead while the EPS still reports full authority, AND 0x240
-    # reading 15 counts or more on the side the wheel is off the plan on, 5 frames in a row at least every 0.35 s, without
-    # ever staying 0.5 s (that would be the 0x240 HandsOn state, which pauses the monitors on every firmware). Held for
-    # as long as it lasts; the older pair trips there (its yield gives up a third of the target at 19 counts, not all).
-    # Under 15 counts, the other sign, or shorter runs: the usual trip, in the older pair's time or sooner
-    def unknown(s, i):
-      s.stuck = True
-    for tq in (lambda i: 0, lambda i: -14, lambda i: 19 if i % 49 < 47 else 0, lambda i: -40 if i % 10 < 4 else 0):
-      old = self._out(AngleEpsCar(), unknown, lambda i, tq=tq: tq(i) if i >= 450 else 0)
-      new = self._out(Rev27EpsCar(), unknown, lambda i, tq=tq: tq(i) if i >= 450 else 0)
-      # (the older pair never trips under the 40-count runs: its yield gives the whole target up to them)
-      assert new is not None and new[0] <= 1.7 and (old is None or new[0] <= old[0] + 0.15), (new, old)
-    old = self._out(AngleEpsCar(), unknown, lambda i: -19 if i >= 450 and i % 49 < 47 else 0)
-    assert old is not None and old[0] <= 1.7
-    assert self._out(Rev27EpsCar(), unknown, lambda i: -19 if i >= 450 and i % 49 < 47 else 0) is None
-    assert self._out(Rev27EpsCar(), unknown, lambda i: -16 if i >= 450 and i % 35 < 5 else 0) is None
-
-  def test_a_faulty_eps_with_a_sensor_that_reads_a_hand(self):
-    # what is left, stated: AUTH 0 and DRV_OPPOSE for no reason AND 0x240 reading 30 counts against the demand for 6
-    # frames in a row every 0.3 s. Nothing tells that from a hand: held for as long as it lasts with no fault and no
-    # alert (the target stays the plan), as the 0x240 HandsOn state would be on any firmware if the torque stayed 0.5 s.
-    # The same sensor with the EPS not saying so, or saying it with the other sign, is caught as above
-    tq = lambda i: -30 if i >= 450 and i % 30 < 6 else 0   # noqa: E731
-    assert self._out(Rev27EpsCar(), self._dead_and_lying, tq) is None
-    for fault, torque in ((self._dead, lambda i: 30 if i >= 450 and i % 30 < 6 else 0),):
-      out = self._out(Rev27EpsCar(), fault, torque)
-      assert out is not None and out[0] <= 2.0

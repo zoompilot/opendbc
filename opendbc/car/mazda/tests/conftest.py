@@ -15,7 +15,6 @@ import pytest
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, gen_empty_fingerprint, structs
-from opendbc.car.mazda import angle_legacy
 from opendbc.car.mazda.carcontroller import CarController
 from opendbc.car.mazda.carstate import CarState, CAM_LANEINFO_FRESH_FRAMES, FSC_SETTLE_FRAMES, STOCK_RADAR_ALIVE_FRAMES, \
   STOCK_RADAR_GUARD_FRAMES
@@ -343,14 +342,6 @@ def accel_cmd_raw(sends, bus=0) -> int | None:
 @pytest.fixture(name="packer")
 def packer_fixture() -> CANPacker:
   return packer()
-
-
-@pytest.fixture
-def no_plausibility(monkeypatch):
-  """Turn the target plausibility monitor off, for tests whose scripted wheel does not follow the target and that are
-  about another reaction (the tracking monitor's, the yield's)."""
-  monkeypatch.setattr(angle_legacy, "PLAUS_TIERS", {})
-  monkeypatch.setattr(angle_legacy, "PLAUS_TIERS_R5", ())
 
 
 @pytest.fixture

@@ -4,8 +4,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, Cause, HandsOn
-from opendbc.car.mazda.angle_legacy import LegacyAngleFeedback
+from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, AngleFeedback, Cause, HandsOn
 from opendbc.car.mazda.coast import CoastModel
 from opendbc.car.mazda.radar_session import RadarSessionManager
 from opendbc.car.mazda.values import DBC, GAS_PRESSED_HOLD, GAS_PRESSED_ON, LKAS_LIMITS, CarControllerParams, MazdaFlags, radar_race, \
@@ -21,7 +20,7 @@ LKAS_REARM_FRAMES = round(CarControllerParams.LKAS_REARM_T / DT_CTRL)
 LKAS_REARM_FAULT_FRAMES = round(CarControllerParams.LKAS_REARM_FAULT_T / DT_CTRL)
 # The angle EPS could not be put in DRIVE for this long while lateral is active: steerFaultTemporary
 ANGLE_UNAVAILABLE_ALERT_FRAMES = round(CarControllerParams.ANGLE_UNAVAILABLE_ALERT_T / DT_CTRL)
-ANGLE_REF_PENDING_ALERT_FRAMES = round(CarControllerParams.ANGLE_REF_PENDING_ALERT_T / DT_CTRL)
+ANGLE_SELF_CLEARING_FRAMES = round(CarControllerParams.ANGLE_SELF_CLEARING_T / DT_CTRL)
 ANGLE_STOCK_GATE_FRAMES = round(CarControllerParams.ANGLE_STOCK_GATE_T / DT_CTRL)
 ANGLE_STOCK_OVERRIDE_FRAMES = round(CarControllerParams.ANGLE_STOCK_OVERRIDE_T / DT_CTRL)
 ANGLE_OWN_FRAME_FRAMES = round(CarControllerParams.ANGLE_OWN_FRAME_T / DT_CTRL)
@@ -173,8 +172,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # decoded there, every 0x6B3 page included (angle_fb.pages, angle_fb.cal_id), the DRIVE frames the
     # panda refused, and how long the controller has wanted DRIVE and could not send it.
     self.angle_eps = bool(CP.flags & MazdaFlags.ANGLE_EPS)
-    # (the older firmware pairs' checks on top of angle.AngleFeedback, which a THIN_FIRMWARES pair gets as it is)
-    self.angle_fb = LegacyAngleFeedback()
+    self.angle_fb = AngleFeedback()
     self.angle_fb.plan_lead = not CP_SP.flags & MazdaFlagsSP.ANGLE_NO_PLAN_LEAD
     self.angle_hands_on = HandsOn()
     self.angle_drive_rejected = 0
@@ -189,7 +187,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # The angle path's steerFaultTemporary and its class, for openpilot's alert choice (rev 2.5 item 6): the feedback's
     # cause while the angle path raises the fault (Cause.NONE when it raises none), and whether that fault may be shown
     # silently. Only the self-clearing causes (angle.SELF_CLEARING_CAUSES), with no other source of steerFaultTemporary
-    # this frame, for less than ANGLE_REF_PENDING_ALERT_T of not-ready: anything else must be shown as a fault.
+    # this frame, for less than ANGLE_SELF_CLEARING_T of not-ready: anything else must be shown as a fault.
     self.angle_fault_cause = Cause.NONE
     self.angle_fault_self_clearing = False
     self.sas_deg = 0.            # 0x082 STEER_ANGLE, whatever steeringAngleDeg carries
@@ -400,11 +398,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     ret.steeringAngleDeg = cp.vl["STEER"]["STEER_ANGLE"]
     ret.steeringTorque = cp.vl["STEER_TORQUE"]["STEER_TORQUE_SENSOR"]
     ret.steeringPressed = self.update_steering_pressed(abs(ret.steeringTorque) > LKAS_LIMITS.STEER_THRESHOLD, 5)
-    # the angle EPS: the same rule (values.py) on every firmware, one that reports its own hands-on level included
-    # (angle.EPS_OVERRIDE_FIRMWARES: its pages come every 48 and 96 ms, too slow for a lane-change nudge).
-    # The sustained hand on the wheel (angle.HandsOn) is what excuses the EPS from steering: the older pairs' monitors, the
-    # stock-inhibit alert's timers below and a run-start refusal's wait read it, never the fast steeringPressed. (The sender adds the EPS's own report
-    # where there is one, angle.EpsHand; the alert timers below stay on 0x240 alone.)
+    # the angle EPS: the same rule (values.py), not the EPS's own hands report (its pages come every 48 and 96 ms, too slow
+    # for a lane-change nudge). The sustained hand on the wheel (angle.HandsOn) is what the stock-inhibit alert's timers
+    # below and a run-start refusal's wait read, never the fast steeringPressed.
     hands_on = self.angle_hands_on.update(ret.steeringTorque)
 
     ret.steeringTorqueEps = cp.vl["STEER_TORQUE"]["STEER_TORQUE_MOTOR"]
@@ -441,12 +437,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.angle_drive_rejected = sum(1 for marker, mode in zip(lkas["ANG_MARKER"], lkas["ANG_MODE"], strict=True)
                                       if marker == MARKER and mode == MODE_DRIVE)
       # 0x082 as parsed: openpilot's measured angle (carState steeringAngleDeg, as on the torque path), the panda's
-      # measurement, the sender's STANDBY target and the reference check's input. The EPS closes its loop in THETA's
-      # frame, which moves with each latched reference; the sender adds the offset estimate to the plan (angle.py
-      # REF_MEAS_*), so paramsd learns its angle offset on a frame that does not step at every EPS run
+      # measurement and the sender's STANDBY target
       self.sas_deg = ret.steeringAngleDeg
-      self.angle_fb.update(self.sas_deg, ret.steeringTorque, speed_kph=self.eps_speed * CV.MS_TO_KPH,
-                           wheel_speed_kph=ret.vEgoRaw * CV.MS_TO_KPH)
+      self.angle_fb.update(speed_kph=self.eps_speed * CV.MS_TO_KPH)
       self.angle_auth_clipped = self.angle_fb.auth_clipped
 
     if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
@@ -583,27 +576,21 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       lkas_setting_off = ret.invalidLkasSetting or (self.lkas_arming and self.lkas_arming_frames < LKAS_REARM_FAULT_FRAMES)
       counting = owned and stock_gate_open and not self.angle_fb.ready and not lkas_setting_off
       self.angle_unavailable_frames = min(self.angle_unavailable_frames + 1, 10000) if counting else 0
-      # (the reference check's estimate and the measured angle's slew take about 1.5 s after each new run: the alert
-      # waits longer while that is all that is missing)
-      alert_frames = ANGLE_REF_PENDING_ALERT_FRAMES if self.angle_fb.ready_pending else ANGLE_UNAVAILABLE_ALERT_FRAMES
       other_fault = ret.steerFaultTemporary
       # The EPS should be talking now (its telemetry timeout counts only then: a closing frame lost at a stop is no fault),
       # and the driver's sustained hand, which lets a run-start refusal wait (angle.ENGAGE_ACCEPT_S)
       self.angle_fb.hands_on = hands_on
       self.angle_fb.set_stream_expected(owned and stock_gate_open)
       # A latched EPS fault (FAULT, or REASON 15 TRACK_FAULT: the EPS ended steering itself), a refused run start or a
-      # telemetry timeout on a pair that checks itself; on the older pairs the sender's own frame, openpilot's reference
-      # check (angle_legacy.RefCheck: the EPS's latched offset is too large, or THETA and 0x082 disagreed) or one of the
-      # sender's monitors (the wheel did not reach the target, 0x082 against the yaw rate). At once and at any speed; it
-      # clears when the check does.
+      # telemetry timeout. At once and at any speed; it clears when the check does.
       monitor = self.angle_fb.monitor_blocked
-      angle_fault = ((self.angle_unavailable_frames >= alert_frames and
+      angle_fault = ((self.angle_unavailable_frames >= ANGLE_UNAVAILABLE_ALERT_FRAMES and
                       ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED) or monitor)
       ret.steerFaultTemporary |= angle_fault
       self.angle_fault_cause = self.angle_fb.cause if angle_fault else Cause.NONE
       self.angle_fault_self_clearing = (angle_fault and not other_fault and not monitor and
                                         self.angle_fault_cause in SELF_CLEARING_CAUSES and
-                                        self.angle_unavailable_frames < ANGLE_REF_PENDING_ALERT_FRAMES)
+                                        self.angle_unavailable_frames < ANGLE_SELF_CLEARING_FRAMES)
 
     self.acc_active_last = ret.cruiseState.enabled
 

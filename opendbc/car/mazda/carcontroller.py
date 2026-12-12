@@ -8,11 +8,11 @@ from opendbc.car import Bus, DT_CTRL, rate_limit, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.lateral import apply_driver_steer_torque_limits
 from opendbc.car.interfaces import CarControllerBase
-from opendbc.car.mazda import angle_legacy, eps_model, mazdacan
+from opendbc.car.mazda import eps_model, mazdacan
+from opendbc.car.mazda.angle import AngleSender
 from opendbc.car.mazda.longitudinal import AccelShaper, LeadIcon, StandstillHold
 from opendbc.car.mazda.radar_session import RadarSessionManager, RadarSessionState
 from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags, radar_race, radar_teardown
-from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
 from opendbc.sunnypilot.car.mazda.icbm import IntelligentCruiseButtonManagementInterface
 from opendbc.sunnypilot.car.mazda.mads import MadsCarController
@@ -92,13 +92,8 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.radar_session = RadarSessionManager()
     self.lead_icon = LeadIcon()
     self.dash_warning_on_bus = False
-    # The angle EPS (angle.py): 0x243 carries M1 angle frames only, never a torque request. The older firmware pairs' path on
-    # top of angle.AngleSender's (angle_legacy), which a THIN_FIRMWARES pair gets as it is.
-    self.angle_sender = angle_legacy.LegacyAngleSender() if CP.flags & MazdaFlags.ANGLE_EPS else None
-    if self.angle_sender is not None and CP_SP.flags & MazdaFlagsSP.ANGLE_LOW_SPEED_HOLD:
-      self.angle_sender.low_speed_hold = True
-    if self.angle_sender is not None and CP_SP.flags & MazdaFlagsSP.ANGLE_ROLL_BOOST:
-      self.angle_sender.roll_boost_on = True
+    # The angle EPS (angle.py): 0x243 carries M1 angle frames only, never a torque request.
+    self.angle_sender = AngleSender() if CP.flags & MazdaFlags.ANGLE_EPS else None
 
   def update(self, CC, CC_SP, CS, now_nanos):
     CS.update_mads_feedback(CC, CC_SP)
@@ -200,18 +195,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       can_sends.append(mazdacan.create_steering_control(self.packer, self.CP,
                                                         self.frame, apply_torque, CS.cam_lkas))
     else:
-      # the calibrated pose's yaw rate (car frame, z) and the curvature controlsd measures from 0x082, for the yaw check
-      pose = len(CC.angularVelocity) == 3
       mode, angle_target = self.angle_sender.update(CC.latActive, CC.actuators.steeringAngleDeg, CS.sas_deg,
-                                                    CS.eps_speed, CS.angle_fb, CS.angle_drive_rejected > 0,
-                                                    CS.angle_hands_on.on, CS.lkas_effective, CS.out.steeringTorque,
-                                                    curvature=CC.currentCurvature if pose else None,
-                                                    yaw_rate=CC.angularVelocity[2] if pose else None,
-                                                    roll=CC.orientationNED[0] if len(CC.orientationNED) == 3 else None)
-      angle_msg = mazdacan.create_angle_control(self.packer, self.frame, mode, angle_target)
-      # what goes on the wire, read back against what the sender computed (angle_legacy.SenderCheck; not on THIN_FIRMWARES)
-      self.angle_sender.check_wire(CS.angle_fb, angle_msg[1])
-      can_sends.append(angle_msg)
+                                                    CS.eps_speed, CS.angle_fb, CS.angle_drive_rejected > 0)
+      can_sends.append(mazdacan.create_angle_control(self.packer, self.frame, mode, angle_target))
 
     # Suppress ICBM while cancel/resume is active or the MRCC cleanup owns CRZ_BTNS:
     # the wheel's press pattern owns the counter stream until release.
@@ -228,8 +214,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       # the angle EPS closes its own loop: what it delivers (0x241), on the same scale, while it steers, so the
       # torque bar's rail (EPS_CEILING_LOOKUP / STEER_MAX) shows the share of its ceiling in use
       new_actuators.torque = CS.lkas_effective / self.params.STEER_MAX if self.angle_sender.drive else 0.
-      # the angle sent, in openpilot's frame (0x082's, the plan's): in DRIVE the target on the wire, the plan limited
-      # in THETA's frame, less the offset estimate it carries; in STANDBY the wheel, which the frame carries
+      # the angle sent, in openpilot's frame (0x082's, the plan's): in DRIVE the target on the wire, in STANDBY the wheel
       new_actuators.steeringAngleDeg = self.angle_sender.output_deg
     # Report the command sent on the wire after clipping, holds, slew, and overrides.
     new_actuators.accel = self.accel_last

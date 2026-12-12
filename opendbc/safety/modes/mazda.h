@@ -87,8 +87,7 @@
 // forwarded, openpilot's STANDBY at the wheel (the inactive frame other brands may always send) still reaches the
 // EPS: it steers nothing and ends the angle loop at once. DRIVE stays refused, and 0x440 stays the camera's.
 #define MAZDA_ANGLE_RELEASE_MAX 100000U  // us
-// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (spec revisions 2.5.3 and 2.6.x,
-// mazda_angle_firmware_known)
+// Telemetry layout 4: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (mazda_angle_firmware_known)
 #define MAZDA_ANGLE_LAYOUT       0x4U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
 #define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 4
@@ -220,41 +219,15 @@ static bool mazda_angle_fb_checksum_valid(const CANPacket_t *msg) {
 
 static bool mazda_openpilot_controlling(void);
 
-// The EPS firmwares DRIVE is allowed with, as (BUILD, CAL_ID) pairs from the IDENT page (car/mazda/angle.py FIRMWARES,
-// the same pairs, checked by test). CAL_ID is the calibration block's CRC, so a pair pins the code and the tune; a listed
-// CAL_ID on the other listed build, any other build or any other block is refused like a wrong build. 0x0A is revision
-// 2.5.3; 0x0C is revision 2.6.x, which changes only the EPS's loop law and its calibration format (v8), not the wire.
-#define MAZDA_ANGLE_CAL_ID_R5   0xF272U  // cal_target_r5, calibration v6
-#define MAZDA_ANGLE_CAL_ID_R8N  0x7D80U  // cal_target_r8n, calibration v8 (the spec26 serialiser's, as the build reports)
-#define MAZDA_ANGLE_CAL_ID_R8Q  0xDAA2U  // cal_target_r8q, calibration v8, revision 2.6.4's chosen tuning
-// 0x0D is revision 2.7 (a trial image, 2026-12-10), calibration v9: the driver override moves into the EPS; the wire and
-// everything this mode checks are unchanged. Its CAL_ID changes with every rebuild of the block: this line is the one to
-// edit (car/mazda/angle.py CAL_ID_R9A with it). The swing study's A/B block is not listed until the firmware review
-// clears it.
-#define MAZDA_ANGLE_CAL_ID_R9A  0x1598U  // cal_target_r9a
-// 0x10 is revision 2.8, calibration v12: the EPS checks itself (car/mazda/angle.py THIN_FIRMWARES); the wire and everything
-// this mode checks are unchanged. These lines are its pair (car/mazda/angle.py BUILD_16 / CAL_ID_R9B, checked by test).
-// Builds 0x0E and 0x0F (the 2.8 trials) never shipped and are not listed.
-#define MAZDA_ANGLE_BUILD_16    0x10U
-#define MAZDA_ANGLE_CAL_ID_R9B  0x13B7U  // cal_target_r9b, calibration v12
-typedef struct {
-  uint8_t build;
-  uint16_t cal_id;
-} MazdaAngleFirmware;
+// The EPS firmware DRIVE is allowed with, as the (BUILD, CAL_ID) pair from the IDENT page (car/mazda/angle.py BUILD_ID /
+// CAL_ID, checked by test). CAL_ID is the calibration block's CRC, so the pair pins the code and the tune; any other build
+// or block is refused. One pair: every car runs the current firmware (owner, 2026-12-11), 0x11 (revision 2.9). Its
+// calibration block is 0x10's (revision 2.8), so the build is what refuses 2.8: (0x10, 0x13B7) is not known.
+#define MAZDA_ANGLE_BUILD   0x11U
+#define MAZDA_ANGLE_CAL_ID  0x13B7U  // cal_target_r9b, calibration v12
 
 static bool mazda_angle_firmware_known(uint8_t build, uint16_t cal_id) {
-  static const MazdaAngleFirmware MAZDA_ANGLE_FIRMWARES[] = {
-    {0x0AU, MAZDA_ANGLE_CAL_ID_R5},   // revision 2.5.3
-    {0x0CU, MAZDA_ANGLE_CAL_ID_R8N},  // revision 2.6.x
-    {0x0CU, MAZDA_ANGLE_CAL_ID_R8Q},  // revision 2.6.4
-    {0x0DU, MAZDA_ANGLE_CAL_ID_R9A},  // revision 2.7
-    {MAZDA_ANGLE_BUILD_16, MAZDA_ANGLE_CAL_ID_R9B},  // revision 2.8
-  };
-  bool known = false;
-  for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_FIRMWARES) / sizeof(MAZDA_ANGLE_FIRMWARES[0])); i++) {
-    known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && (MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id));
-  }
-  return known;
+  return (build == MAZDA_ANGLE_BUILD) && (cal_id == MAZDA_ANGLE_CAL_ID);
 }
 
 // The angle EPS's telemetry. Not an rx check: it exists only while the EPS is in angle mode on the

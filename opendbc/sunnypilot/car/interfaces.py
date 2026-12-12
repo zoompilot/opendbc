@@ -239,11 +239,6 @@ def _initialize_mazda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
       CP_SP.safetyParam |= MazdaSafetyFlagsSP.TJA_BUTTON
     # alpha long by radar teardown (the default) or the radar race, as the driver chose
     mazda_apply_long_mode(CP, params_dict)
-    # the angle EPS's trial switches: the plan lead is on unless the param says off (a missing param is on), the low-speed
-    # hold off unless it says on
+    # the angle EPS's trial switch: the plan lead is on unless the param says off (a missing param is on)
     if not _switch(params_dict, "MazdaEpsAnglePlanLead", True):
       CP_SP.flags |= MazdaFlagsSP.ANGLE_NO_PLAN_LEAD.value
-    if _switch(params_dict, "MazdaEpsAngleLowSpeedHold", False):
-      CP_SP.flags |= MazdaFlagsSP.ANGLE_LOW_SPEED_HOLD.value
-    if _switch(params_dict, "MazdaEpsAngleRollBoost", False):
-      CP_SP.flags |= MazdaFlagsSP.ANGLE_ROLL_BOOST.value

@@ -22,12 +22,7 @@ class MazdaFlagsSP(IntFlag):
   # samples, zero residual, zoompilot/opendbc#7); NA and non-Oceania export clusters show the
   # CAN value exactly. Keyed on the Oceania WMI, so cruiseState.speedCluster is the dash number.
   OCEANIA_CLUSTER = 2
-  # The angle EPS, two trial switches read at car start, for an A/B on the car (opendbc car/mazda/angle.py):
-  # the model is told the EPS loop's delay alone, without PLAN_LEAD_S (param MazdaEpsAnglePlanLead off; default on)
+  # The angle EPS's trial switch, read at car start, for an A/B on the car (opendbc car/mazda/angle.py): the model is
+  # told the EPS loop's delay alone, without PLAN_LEAD_S (param MazdaEpsAnglePlanLead off; default on). (8 and 16 were
+  # the older firmwares' low-speed hold and roll boost switches.)
   ANGLE_NO_PLAN_LEAD = 4
-  # below modeld's 2.5 m/s floor the plan is not followed toward centre on the floor's account (angle.LowSpeedPlan; param
-  # MazdaEpsAngleLowSpeedHold on; default off, as every other angle car sends the plan)
-  ANGLE_LOW_SPEED_HOLD = 8
-  # the roll term's moving part is sent twice above 40 km/h (angle.RollBoost; param MazdaEpsAngleRollBoost on; default
-  # off: simulated only)
-  ANGLE_ROLL_BOOST = 16

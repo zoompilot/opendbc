@@ -116,9 +116,8 @@ class CarControllerParams:
 
   # The angle EPS not ready this long while openpilot's frames reach it, at road speed, is steerFaultTemporary.
   ANGLE_UNAVAILABLE_ALERT_T = 1.0
-  # while the EPS is ready and only the reference check's still-wheel estimate (or the measured angle's slew
-  # to it) is pending, the same alert waits this long: about 1.5 s is normal after each new run
-  ANGLE_REF_PENDING_ALERT_T = 5.0
+  # a self-clearing cause (angle.SELF_CLEARING_CAUSES) may be shown silently for at most this long
+  ANGLE_SELF_CLEARING_T = 5.0
   ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's refusal alert speed (STEER_REFUSED_ALERT_MIN_SPEED)
   # The stock LKAS state the angle loop runs in (state 6) is left below 0.5 km/h of the EPS's own 0x202 speed and entered
   # again only after a debounce at 1.0 km/h or more (KSD5 0x4AD52 / 0x4AC66, ROM 0x56438 = 750 ticks, 3.0 s; a 1.5 s

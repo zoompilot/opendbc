@@ -1,7 +1,10 @@
 # Mazda EPS angle mode (protocol M1): the opendbc and panda side
 
-Status: written and bench-tested only (unit, stack and negative-control tests in this repo). Nothing here
-has run on a car, an EPS, a comma device or a CAN bus.
+Status, 2026-12-11: superseded in part. One firmware is accepted, BUILD 0x11 (v4, revision 2.9) with CAL_ID 0x13B7,
+on the standard angle path (`angle.AngleFeedback` / `angle.AngleSender`). The older builds (0x0A, 0x0C, 0x0D, 0x10)
+are refused with a permanent cause and their code is gone: `angle_legacy.py`, the reference check (`RefCheck`), the
+host-side monitors, `gen_golden_m1.py` and `golden_m1_b12/`. The sections on those below are history; the code and its
+tests are the reference.
 
 The wire protocol is zoompilot-research `eps_angle/spec25/protocol_m1.md`, revision 2.5.1: the 0x243 command
 frame of revision 1, telemetry layout 4 (0x6B2 ARMED, one or more counter-0 frames per run, paged 0x6B3 with page 5

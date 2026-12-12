@@ -36,10 +36,7 @@ TEST_MODULES = (
 )
 
 M = "modes/mazda.h"
-PAIR = "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && (MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id));"
-PAIR_R5 = "    {0x0AU, MAZDA_ANGLE_CAL_ID_R5},   // revision 2.5.3\n"
-PAIR_R8N = "    {0x0CU, MAZDA_ANGLE_CAL_ID_R8N},  // revision 2.6.x\n"
-PAIR_R8Q = "    {0x0CU, MAZDA_ANGLE_CAL_ID_R8Q},  // revision 2.6.4\n"
+PAIR = "return (build == MAZDA_ANGLE_BUILD) && (cal_id == MAZDA_ANGLE_CAL_ID);"
 WHEEL_SPEEDS_RX = ("  {.msg = {{MAZDA_WHEEL_SPEEDS, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, " +
                    ".ignore_quality_flag = true}, { 0 }, { 0 }}},\n")
 # (name, file, original text, mutated text): the original must occur exactly once
@@ -107,43 +104,24 @@ MUTANTS = [
   ("page_last_4", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    4U"),
   ("page_last_6", M, "#define MAZDA_ANGLE_PAGE_LAST    5U", "#define MAZDA_ANGLE_PAGE_LAST    6U"),
   ("page_range_ignored", M, "(page <= MAZDA_ANGLE_PAGE_LAST);", "((page <= MAZDA_ANGLE_PAGE_LAST) || true);"),
-  # the IDENT page's (BUILD, CAL_ID) pair (2026-12-08: r5 on 0x0A, r8n on 0x0C, checked together)
-  ("build_ignored_on_ident", M, PAIR,
-   "known = known || (((MAZDA_ANGLE_FIRMWARES[i].build == build) || true) && (MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id));"),
-  ("cal_ignored", M, PAIR,
-   "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && ((MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id) || true));"),
-  ("pair_checked_apart", M, PAIR,
-   "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && ((MAZDA_ANGLE_FIRMWARES[0].cal_id == cal_id) || " +
-   "(MAZDA_ANGLE_FIRMWARES[1].cal_id == cal_id)));"),
+  # the IDENT page's (BUILD, CAL_ID) pair: one, checked together (2026-12-11: every car runs the current firmware)
+  ("build_ignored_on_ident", M, PAIR, "return ((build == MAZDA_ANGLE_BUILD) || true) && (cal_id == MAZDA_ANGLE_CAL_ID);"),
+  ("cal_ignored", M, PAIR, "return (build == MAZDA_ANGLE_BUILD) && ((cal_id == MAZDA_ANGLE_CAL_ID) || true);"),
+  ("pair_either", M, PAIR, "return (build == MAZDA_ANGLE_BUILD) || (cal_id == MAZDA_ANGLE_CAL_ID);"),
   ("firmware_ignored", M, "status_ok = status_ok && mazda_angle_firmware_known(msg->data[4], cal_id);",
    "status_ok = status_ok && (mazda_angle_firmware_known(msg->data[4], cal_id) || true);"),
-  ("build_value_rev24", M, PAIR_R5, PAIR_R5.replace("0x0AU", "0x09U")),
-  ("build_0b_with_r5", M, PAIR_R5, PAIR_R5.replace("0x0AU", "0x0BU")),
-  ("r8n_on_build_0a", M, PAIR_R8N, PAIR_R8N.replace("0x0CU", "0x0AU")),
-  ("r5_on_build_0c", M, PAIR_R5, PAIR_R5.replace("0x0AU", "0x0CU")),
-  ("build_list_extra", M, PAIR_R8N, PAIR_R8N + "    {0x0DU, MAZDA_ANGLE_CAL_ID_R8N},\n"),
-  ("build_0b_added", M, PAIR_R8N, PAIR_R8N + "    {0x0BU, MAZDA_ANGLE_CAL_ID_R5},\n"),
-  ("pair_list_first_only", M, "for (unsigned int i = 0U; i < (sizeof(MAZDA_ANGLE_FIRMWARES) / sizeof(MAZDA_ANGLE_FIRMWARES[0])); i++) {",
-   "for (unsigned int i = 0U; i < 1U; i++) {"),
-  ("build_known_low_nibble", M, PAIR,
-   "known = known || (((MAZDA_ANGLE_FIRMWARES[i].build & 0x0FU) == (build & 0x0FU)) && (MAZDA_ANGLE_FIRMWARES[i].cal_id == cal_id));"),
-  ("cal_any_listed_byte", M, PAIR,
-   "known = known || ((MAZDA_ANGLE_FIRMWARES[i].build == build) && ((MAZDA_ANGLE_FIRMWARES[i].cal_id & 0xFFU) == (cal_id & 0xFFU)));"),
+  ("build_older_accepted", M, PAIR, "return (build <= MAZDA_ANGLE_BUILD) && (build >= 0x0AU) && (cal_id == MAZDA_ANGLE_CAL_ID);"),
+  ("build_newer_accepted", M, PAIR, "return (build >= MAZDA_ANGLE_BUILD) && (cal_id == MAZDA_ANGLE_CAL_ID);"),
+  ("old_pair_back", M, PAIR, "return ((build == MAZDA_ANGLE_BUILD) && (cal_id == MAZDA_ANGLE_CAL_ID)) || " +
+   "((build == 0x0CU) && (cal_id == 0xDAA2U));"),
+  ("r9a_v12_back", M, PAIR, "return (build == MAZDA_ANGLE_BUILD) && ((cal_id == MAZDA_ANGLE_CAL_ID) || (cal_id == 0x6073U));"),
+  ("build_known_low_nibble", M, PAIR, "return ((build & 0x0FU) == (MAZDA_ANGLE_BUILD & 0x0FU)) && (cal_id == MAZDA_ANGLE_CAL_ID);"),
+  ("cal_any_listed_byte", M, PAIR, "return (build == MAZDA_ANGLE_BUILD) && ((cal_id & 0xFFU) == (MAZDA_ANGLE_CAL_ID & 0xFFU));"),
   ("cal_low_byte_read", M, "const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 5, 2);",
    "const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 4, 2);"),
-  ("cal_list_extra", M, PAIR_R8N, PAIR_R8N + "    {0x0AU, 0x150DU},\n"),
-  ("cal_r8n_is_r8k", M, "#define MAZDA_ANGLE_CAL_ID_R8N  0x7D80U", "#define MAZDA_ANGLE_CAL_ID_R8N  0xA07BU"),
-  ("cal_list_r8k_back", M, PAIR_R8N, PAIR_R8N + "    {0x0CU, 0xA07BU},\n"),
-  ("cal_list_fd_r5_back", M, PAIR_R8N, PAIR_R8N + "    {0x0AU, 0x5F86U},\n"),
-  ("cal_list_fb0_back", M, PAIR_R8N, PAIR_R8N + "    {0x0AU, 0x5636U},\n"),
-  ("cal_list_r8g_added", M, PAIR_R8N, PAIR_R8N + "    {0x0CU, 0xFC18U},\n"),
-  ("r8n_dropped", M, PAIR_R8N, ""),
-  # 2026-12-09: r8q (0xDAA2) the chosen tuning, r8p (0x7ED5) built and not chosen
-  ("r8q_dropped", M, PAIR_R8Q, ""),
-  ("r8q_on_build_0a", M, PAIR_R8Q, PAIR_R8Q.replace("0x0CU", "0x0AU")),
-  ("cal_r8q_is_r8p", M, "#define MAZDA_ANGLE_CAL_ID_R8Q  0xDAA2U", "#define MAZDA_ANGLE_CAL_ID_R8Q  0x7ED5U"),
-  ("cal_list_r8p_added", M, PAIR_R8Q, PAIR_R8Q + "    {0x0CU, 0x7ED5U},\n"),
-  ("r5_dropped", M, PAIR_R5, ""),
+  ("cal_one_bit_off", M, "#define MAZDA_ANGLE_CAL_ID  0x13B7U", "#define MAZDA_ANGLE_CAL_ID  0x13B6U"),
+  ("build_one_off", M, "#define MAZDA_ANGLE_BUILD   0x11U", "#define MAZDA_ANGLE_BUILD   0x10U"),
+  ("build_v3_accepted", M, PAIR, "return ((build == MAZDA_ANGLE_BUILD) || (build == 0x10U)) && (cal_id == MAZDA_ANGLE_CAL_ID);"),
   ("build_checked_on_every_page", M, "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART);",
    "status_ok = status_ok && (counter != MAZDA_ANGLE_CTR_RESTART) && mazda_angle_firmware_known(msg->data[4], " +
    "(uint16_t)GET_BYTES_BE(msg, 5, 2));"),

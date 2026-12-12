@@ -27,9 +27,8 @@ The contract with the EPS:
   when the EPS has not reported STEERING within ENGAGE_GRACE_FRAMES of DRIVE, or when the panda refused
   a DRIVE frame. Never a torque frame: an angle EPS gets zero torque from this side, whatever happens.
 
-This file is the standard angle-car path (Tesla's and VW MEB's shape) for the pairs whose EPS checks itself
-(THIN_FIRMWARES). The older pairs keep this side's own checks (the reference check against 0x082 and the target in THETA's
-frame, the monitors, the engage fade): angle_legacy.py.
+This file is the standard angle-car path (Tesla's and VW MEB's shape): the EPS checks itself (its tracking self-check,
+the driver override), so this side sends the plan under the panda row's limits and turns the EPS's reasons into faults.
 
 Every angle on the wire has the sign of 0x082 STEER_ANGLE (openpilot steeringAngleDeg).
 """
@@ -39,7 +38,7 @@ import numpy as np
 
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.carlog import carlog
-from opendbc.car.lateral import AngleSteeringLimitsVM, apply_steer_angle_limits_vm, get_max_angle_vm
+from opendbc.car.lateral import AngleSteeringLimitsVM, apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
 
 # ---- 0x243, M1 frame (protocol_m1.md section 2) ----
@@ -55,77 +54,22 @@ DEG_TO_CAN = 10
 # ---- 0x6B2 / 0x6B3 (protocol_m1.md section 3) ----
 FB_FAST_ADDR = 0x6B2
 FB_SLOW_ADDR = 0x6B3
-SAS_ADDR = 0x082          # STEER: the angle the target, THETA and the panda all use
-# The EPS firmwares DRIVE is allowed with, as (BUILD, CAL_ID) pairs from the 0x6B3 IDENT page (mazda.h
-# mazda_angle_firmware_known, the same pairs, checked by test). CAL_ID is the CRC-16/CCITT-FALSE of the calibration
-# block (spec consts.cal_id_of), so a pair pins both the code and the tune openpilot steers with (review F12). Build and
-# calibration are checked together: a listed CAL_ID on the other listed build is refused (Cause.CAL_UNKNOWN), and so is
-# any other build (Cause.BUILD_OLD below the first, BUILD_NEW above the last, BUILD between) or calibration. A new
-# firmware is a new pair here and there, and its delay in FIRMWARE_STEER_DELAYS, in the same change.
-# - 0x0A, revision 2.5.3 (spec25, calibration v6): cal_target_r5, the firmware on the tester's car.
-# - 0x0C, revision 2.6.x (spec26, calibration v8; the final revision keeps the build byte): cal_target_r8n, owner-confirmed
-#   2026-12-08 (eps_angle DECISIONS.md): cal_target_r8k with w_ref_max 4819, kv_q16 [6400, 6400, 4800, 0, 0, 0] and
-#   kv_sat 450. 0x0C changes the EPS's loop law (spec26 ERRATA K1 and L1) and calibration format, not the wire: the same
-#   reasons, counters and pages, every telemetry field keeping its meaning (I_TERM and D_PRE come from the R8 law; this
-#   side only logs them).
-#   cal_target_r8q (0xDAA2), revision 2.6.4's chosen tuning (2026-12-09): r8n with ki_q16 / ks_q16 / kf_d changed at the
-#   60 / 80 / 120 km/h knots only. r8n stays accepted (owner-confirmed, an image on the same firmware); r8p (0x7ED5)
-#   was not chosen and is refused.
-# Dropped 2026-12-08, refused again: cal_fd_r5 (0x5F86), BUILD 0x0B (revision 2.5.4) and cal_target_r8k (0xA07B, never
-# off the bench, superseded by r8n).
-CAL_ID_R5 = 0xF272
-# r8n's CAL_ID: the spec26 serialiser's for the block above, the value the firmware build reports. A different build
-# report is corrected here and in mazda.h MAZDA_ANGLE_CAL_ID_R8N.
-CAL_ID_R8N = 0x7D80
-CAL_ID_R8Q = 0xDAA2       # the spec26 serialiser's for cal_target_r8q; mazda.h MAZDA_ANGLE_CAL_ID_R8Q
-BUILD_12 = 0x0C
-# BUILD 0x0C's accepted calibrations, {CAL_ID: spec26 name}. Choosing the final tuning is one entry here and one row in
-# mazda.h's MAZDA_ANGLE_FIRMWARES (the pins in the tests then name it); FIRMWARES, FIRMWARE_STEER_DELAYS and PLAUS_TIERS
-# follow from this. Its delay and plausibility tiers are build 12's (r8n's simulated delay, r5's tiers) until it has its own.
-BUILD_12_CALS = {
-  CAL_ID_R8N: "cal_target_r8n",
-  CAL_ID_R8Q: "cal_target_r8q",
-}
-# - 0x0D, revision 2.7 (spec27, calibration v9), NOT FINAL (2026-12-10: a trial image, not cleared for a car): the driver
-#   override moves into the EPS (a gain that falls while a hand opposes the loop's demand for more than 48 ms: 1 at 24
-#   counts, 0 at 36, back over 0.2 s; a backstop latch after 0.75 s over 30 counts against a delivered output, or on
-#   stock's own exit count at 0.54 s), and it
-#   reports both. The wire is unchanged (layout 4,
-#   0x6B2 as before, ANG_RSVD 0, reason 14 still SLEW); page MOTOR byte 6 and page LAW bytes 4-5 carry the new fields
-#   (decode_slow rev27). No tracking self-check, no low-speed hold, the engage blend off: those stay on this side.
-#   Its tracking words are r8q's, so it takes r8q's loop delay, plan lead and plausibility tiers until it has a drive.
-#   The CAL_ID changes with every rebuild of the block: THE ONE LINE TO EDIT here is CAL_ID_R9A, with mazda.h
-#   MAZDA_ANGLE_CAL_ID_R9A; every table below follows from BUILD_13_CALS. The swing study's A/B block
-#   (cal_target_r9a_swing, 0x4DA6 as built with 0x1598) is not listed: one more entry here and one row in mazda.h, once
-#   the firmware review clears it.
-BUILD_13 = 0x0D
-CAL_ID_R9A = 0x1598        # the spec27 serialiser's for cal_target_r9a; mazda.h MAZDA_ANGLE_CAL_ID_R9A
-BUILD_13_CALS = {
-  CAL_ID_R9A: "cal_target_r9a",
-}
-# - 0x10, revision 2.8 (calibration v12; the final contract, round 4, 2026-12-10): the EPS checks itself (its tracking
-#   self-check ends steering with REASON 15 TRACK_FAULT; the first trip of a power cycle clears on a STANDBY, from the
-#   second the fault holds until power-off; the driver override, its hand-over latch REASON 7 / LAW_LATCHED from stock's
-#   exit counter only), so this side runs the standard angle-car path on it (THIN_FIRMWARES). Wire and layout 4 as
-#   before, its own page cadence (PAGE_CYCLE_REV28: no TBAR) and pages LAW / MOTOR (decode_slow rev28). A run starts only
-#   with |THETA - 0x082| within the tolerance the reference was latched with (it replaces this side's RefCheck): otherwise
-#   REASON 6 ANGLE_INVALID, not latched, tried again every tick (ENGAGE_ACCEPT_S). Builds 0x0E and 0x0F (the 2.8 trials)
-#   never shipped: every pair on them is refused. BUILD_16 and its CAL_IDs are the only place these numbers are written on
-#   this side; mazda.h MAZDA_ANGLE_BUILD_16 / MAZDA_ANGLE_CAL_ID_R9B are the panda's. r9b only, as on the earlier builds
-#   (coordinator, round 4): cal_target_r9a as calibration v12 (0x6073) is built by the spec but not listed.
-BUILD_16 = 0x10
-CAL_ID_R9B = 0x13B7        # cal_target_r9b as calibration v12, the spec27 serialiser's
-BUILD_16_CALS = {
-  CAL_ID_R9B: "cal_target_r9b",
-}
-FIRMWARES = {
-  (0x0A, CAL_ID_R5): "cal_target_r5",
-  **{(BUILD_12, cal_id): name for cal_id, name in BUILD_12_CALS.items()},
-  **{(BUILD_13, cal_id): name for cal_id, name in BUILD_13_CALS.items()},
-  **{(BUILD_16, cal_id): name for cal_id, name in BUILD_16_CALS.items()},
-}
-BUILD_IDS = tuple(sorted({build for build, _ in FIRMWARES}))
-CAL_IDS = {cal_id: name for (_, cal_id), name in FIRMWARES.items()}
+# The EPS firmware angle mode runs on, as the (BUILD, CAL_ID) pair the 0x6B3 IDENT page reports (mazda.h
+# mazda_angle_firmware_known, the same pair, checked by test). CAL_ID is the CRC-16/CCITT-FALSE of the calibration block
+# (spec consts.cal_id_of), so the pair pins both the code and the tune openpilot steers with. One pair (owner, 2026-12-11:
+# every car runs the current firmware, no backwards compatibility): any other build or calibration is refused for the
+# ignition with a permanent cause that says which side needs updating (Cause.BUILD_OLD: the EPS, flash it; BUILD_NEW:
+# openpilot; CAL_UNKNOWN: the EPS's calibration, flash it). The earlier firmwares (0x0A, 0x0C, 0x0D, 0x10) are no longer driven;
+# eps_flash keeps their release lines to recognise and update them. A new firmware is a new pair here and in mazda.h, in
+# the same change. The calibration block is unchanged from 0x10 (v3, revision 2.8), so CAL_ID alone does not tell v3
+# from v4: the build is checked with it, and (0x10, CAL_ID) is refused.
+# The EPS checks itself: its tracking self-check ends steering with REASON 15 TRACK_FAULT (the first trip of a power cycle
+# clears on a STANDBY, from the second the fault holds until power-off), and it owns the driver override (the hand-over
+# latch, REASON 7 / LAW_LATCHED, from stock's exit counter). A run starts only with |THETA - 0x082| within its latch
+# tolerance: otherwise REASON 6 ANGLE_INVALID, not latched, tried again every tick (ENGAGE_ACCEPT_S).
+BUILD_ID = 0x11           # v4, revision 2.9
+CAL_ID = 0x13B7           # cal_target_r9b as calibration v12, the spec27 serialiser's
+FIRMWARES = {(BUILD_ID, CAL_ID): "cal_target_r9b"}
 LAYOUT_VERSION = 4        # telemetry layout, every 0x6B3 byte 0 [7:4]
 CTR_RESTART = 0           # both counters: the first frame of a run, never inside one
 
@@ -133,10 +77,10 @@ CTR_RESTART = 0           # both counters: the first frame of a run, never insid
 class Page(IntEnum):
   """0x6B3 byte 1 [7:5]: which payload bytes 4-6 carry. A run starts with IDENT."""
   IDENT = 0               # BUILD, CAL_ID
-  LAW = 1                 # AUTH, LAW_LATCHED / LAW_GL (revision 2.7: AUTH the smallest gain, the YIELD field 0), DRIVER
+  LAW = 1                 # AUTH, LAW_LATCHED, SEEDS, DRIVER
   LOOP = 2                # I_TERM, D_PRE
-  MOTOR = 3               # MOTOR (0xFFF850DE), SHAPER_CLAMP (layout 4); revision 2.7: HANDS, DRV_OPPOSE, DRV_SIGN
-  TBAR = 4                # TBAR (-0xFFF8500C), SEEDS (revision 2.5)
+  MOTOR = 3               # MOTOR (0xFFF850DE), SHAPER_CLAMP, HANDS, DRV_OPPOSE, ASSIST
+  TBAR = 4                # not sent by this firmware: a protocol error
   SPEED = 5               # SPEED_BAD, SUBST, SPD_TARGET, SPD_USED (layout 3)
 
 
@@ -170,7 +114,7 @@ class Reason(IntEnum):
   # it clears on a good STANDBY (protocol_m1.md 2.6.4 P2). Nothing reason-specific here: FAULT ends DRIVE (EPS_FAULT)
   SLEW = 14
   # revision 2.8: the EPS's own tracking self-check ended steering. Latched as reasons 3, 4, 5, 9 and 14 (FAULT 1), cleared
-  # only by a STANDBY; on a THIN_FIRMWARES pair it holds DRIVE off and raises steerFaultTemporary (EPS_FAULT_HOLD_S)
+  # only by a STANDBY; it holds DRIVE off and raises steerFaultTemporary (EPS_FAULT_HOLD_S)
   TRACK_FAULT = 15
 
 
@@ -183,31 +127,25 @@ class Cause(IntEnum):
   NONE = 0
   NO_TELEMETRY = 1        # no fresh 0x6B2 (stock mode, a call gap, a new run, lost frames)
   BUILD = 2               # no IDENT page yet, or a build / layout this code does not speak (a build between listed ones)
-  EPS_FAULT = 3           # FAULT, or ARMED 0 / a gross THETA vs 0x082 mismatch (older pairs)
+  EPS_FAULT = 3           # FAULT, or ARMED 0
   ANGLE_INVALID = 4       # REF_LATCHED 0: the EPS has no angle reference yet
   SPEED_INVALID = 5       # reason 11 / SPEED_BAD: the EPS does not trust its speed (not a fault)
   SPEED_UNKNOWN = 6       # no SPEED page this run yet
   SPEED_MISMATCH = 7      # SPD_USED and ENGINE_DATA disagree beyond the spec's speed allowance
-  REF_PENDING = 8         # the reference check's estimate, or the measured angle's slew to it
-  REF_CHECK = 9           # the reference check refused (offset over the gate, or THETA - 0x082 tripped)
   TARGET_CLAMP = 10       # the EPS clamped the target (TGT_CLAMP) on TGT_CLAMP_FRAMES 0x6B3 in a row
   PANDA_REFUSED = 11      # the panda refused a DRIVE frame
   NOT_RUNNING = 12        # the EPS never reported STEERING after DRIVE
   CALL_GAP = 13           # reason 12: the EPS detected a call gap it did not predict and restarted its run (re-arm)
   STATE_FAULT = 14        # reason 13: the EPS found its own state corrupt and re-initialises (logged; STANDBY re-arms)
-  CAL_UNKNOWN = 15        # an IDENT page whose (BUILD, CAL_ID) is not in FIRMWARES: never DRIVE (permanent)
-  TRACKING = 16           # this side's tracking monitor tripped: STANDBY, no DRIVE for TRACK_BLOCK_S (temporary)
-  BUILD_OLD = 17          # an IDENT page with a BUILD older than BUILD_IDS: the EPS needs this side's firmware
-  BUILD_NEW = 18          # an IDENT page with a BUILD newer than BUILD_IDS: this side needs the EPS's software
+  CAL_UNKNOWN = 15        # an IDENT page with the listed BUILD and another CAL_ID: the EPS needs flashing (permanent)
+  BUILD_OLD = 17          # an IDENT page with a BUILD older than BUILD_ID: the EPS needs the current firmware (permanent)
+  BUILD_NEW = 18          # an IDENT page with a BUILD newer than BUILD_ID: openpilot needs updating (permanent)
   CAL_INVALID = 19        # any reason-10 frame (R3): the EPS refuses its own calibration block, never clears (permanent)
   PROTOCOL = 20           # a reason-12 0x6B2 with a counter other than 0 or ARMED 1: not revision 2.5's EPS (permanent)
-  PLAUSIBILITY = 21       # the wheel did not reach the target sent (TargetPlausibility): no DRIVE for PLAUS_BLOCK_S (temporary)
-  YAW_CHECK = 22          # 0x082's curvature and the yaw rate disagree (YawConsistency): no DRIVE until they agree (temporary)
-  SENDER_CHECK = 23       # the frame on the wire is not the target computed, or stuck while the plan moves (older pairs)
 
 # The causes that clear by themselves: the EPS re-arms on its own after a call gap or a state fault, and the next STANDBY
 # takes it back to DRIVE. Every other cause can last indefinitely (no telemetry, an EPS fault, the angle or the speed
-# invalid, unknown or mismatched, the reference check pending or refused, a build or calibration this side refuses), and
+# invalid, unknown or mismatched, a build or calibration this side refuses), and
 # must not be hidden behind a silent banner (rev 2.5 item 6). carstate exposes the class of the fault it raises:
 # CarState.angle_fault_self_clearing, true only while the angle path's steerFaultTemporary rests on one of these alone.
 SELF_CLEARING_CAUSES = frozenset({Cause.CALL_GAP, Cause.STATE_FAULT})
@@ -238,101 +176,38 @@ ANGLE_MODEL_PLATFORM = "MAZDA_CX5_2022"
 # ---- CarParams for the angle EPS (interface.py) ----
 # steerActuatorDelay: openpilot's lagd starts from it plus 0.2 s and measures desired lateral accel (controlsState
 # desiredCurvature x v^2) against the car's (yaw rate x v), so the parameter is the end-to-end delay minus 0.2 s;
-# modeld then looks that far ahead in the plan. End to end for angle mode at 15-45 m/s, 0.5-1 Hz [inferred, from the
-# eps_angle control/rev4 REPORT section 4]: about 24 ms carControl to 0x243 [read, stock], 178-309 ms 0x243 target to
-# column angle [simulated, angsim4 nominal at 22.5 / 37.5 m/s], about 75 ms column angle to curvature [read, stock:
-# desired curvature to curvature 208-248 ms minus desired curvature to angle 134-170 ms]: 0.28-0.41 s, middle 0.35. The
-# torque path's lagd learns 0.32-0.37 s on the owner's car [read].
-# Measured on cal_target_r5 [read, 2026-12-08 drive r157, lagd's own estimator replayed at 22-35 m/s]: 0.53 s in the
-# best-correlated windows (median 0.533, p10-p90 0.525-0.54); the EPS's slow-band stick-slip adds to the 0.2 s it takes at
-# 0.15-2 Hz. Their NCC peaks at 0.94, under lagd's 0.95, so lagd holds this start value rather than learning one.
-# The delay is the firmware's, not the car's: F188 is the same for every build, so CarParams (built before any telemetry)
-# cannot tell r5 from r8n. FIRMWARE_STEER_DELAYS holds each firmware's number by the (BUILD, CAL_ID) its IDENT page
-# reports, AngleFeedback.steer_actuator_delay reads it once an IDENT page with a pair in FIRMWARES has arrived (before
-# DRIVE can start), carStateSP carries it, and lagd starts from it in place of CarParams' (openpilot
-# sunnypilot/livedelay). The CarParams value is the longest of them, so until the firmware is known, and on any openpilot
-# side that does not read the field, the delay is the long one: the plan is taken further ahead than a faster firmware
-# needs, which steers a little early, never later than the plan [inferred: a delay assumed short of the real one is the
-# phase lag that makes the model's closed loop weave].
-# - r5 (BUILD 0x0A): 0.33, measured as above.
-# - r8n (BUILD 0x0C): LOOP_DELAY_R8N, re-measured for r8n in simulation on the refitted plant: 0.20 s, +-0.06
-#   [simulated; not measured on a car], the same as r8k's simulated figure it first carried over (eps_angle
-#   control/receiver_261 delay_r8k.py: target to THETA, lagd's NCC form; that harness put r5 about a third long against
-#   its measured 0.33). lagd measures only above 80 km/h (its MIN_VEGO); below, the fixed number is all there is.
-# - r8q (BUILD 0x0C): LOOP_DELAY_R8Q 0.25 s [simulated: 0.24-0.28 s at 90-130 km/h, eps_angle control/turn1020_2026-12-08
-#   ADDENDUM 10 item 4; measured on the third drive, route 0000016a: target to wheel 0.20-0.32 s at 15-90 km/h].
-#
-# Two numbers per firmware since 2026-12-10, because the third drive showed they are not the same thing:
-# - FIRMWARE_LOOP_DELAYS: the 0x243 target to the wheel, the EPS loop alone. It times TargetPlausibility's window (how far
-#   back a target the wheel may still be answering, angle_legacy) and nothing else.
-# - FIRMWARE_STEER_DELAYS: what openpilot is told (steerActuatorDelay), as on every other car the end-to-end delay less
-#   lagd's 0.2 s. For build 12 it is the loop delay plus PLAN_LEAD_S: on route 0000016a the model was told 0.45 s and the
-#   desired-to-achieved curvature lag measured 0.55-0.61 s at 45-86 km/h (drive3_plans WEAVE_REPORT: the column, tyres and
-#   camera take 0.25-0.33 s on this car, not 0.2), and lagd, which would learn it, never ran (it needs 80 km/h and an NCC
-#   of 0.95). Replayed in closed loop on the low-speed turn set, the target sent 0.15 s earlier cuts the time over 1.5 deg
-#   off from 28-31 % to 19-27 % (drive 3) and 25-29 % to 18-20 % (the r5 drives); 0.25 s starts to overshoot [simulated,
-#   drive3_plans LOWSPEED_REPORT and the 2026-12-10 sweep at 0.05 s steps]. r5's number was measured end to end and stays.
-#   The lead is flat over speed: both reports ask for the same 0.10-0.16 s, at 15-35 and at 45-86 km/h, and lagd carries
-#   one number. Tesla's is a fixed 0.1 s and lagd learns the rest; here lagd cannot, so the table holds the whole of it.
-#   AngleFeedback.plan_lead (False from CP_SP's ANGLE_NO_PLAN_LEAD, param MazdaEpsAnglePlanLead off) reports the loop delay
-#   instead, the value before this change, for an A/B on the car. Only r8q's loop words, the ones driven, have it
-#   (PLAN_LEAD_FIRMWARES: r8q, build 0x0D, build 0x10); r8n keeps its loop delay until it has a drive of its own.
+# modeld then looks that far ahead in the plan. Two numbers, because the third drive showed they are not the same thing:
+# - LOOP_DELAY: the 0x243 target to the wheel, the EPS loop alone (r8q's loop words, the only driven loop: 0.24-0.28 s at
+#   90-130 km/h simulated, 0.20-0.32 s at 15-90 km/h measured on the third drive).
+# - STEER_ACTUATOR_DELAY: what openpilot is told, the loop delay plus PLAN_LEAD_S. The third drive measured 0.55-0.61 s
+#   desired to achieved curvature at 45-86 km/h (the column, tyres and camera take 0.25-0.33 s on this car, not 0.2), and
+#   lagd, which would learn it, cannot here (it needs 80 km/h and an NCC of 0.95). Replayed in closed loop on the low-speed
+#   turn set, the target sent 0.15 s earlier cuts the time over 1.5 deg off from 28-31 % to 19-27 %; 0.25 s starts to
+#   overshoot. Tesla's is a fixed 0.1 s and lagd learns the rest; here lagd cannot, so the constant holds the whole of it.
+# AngleFeedback.steer_actuator_delay reports it once the IDENT page names the listed pair, carStateSP carries it and lagd
+# starts from it (openpilot sunnypilot/livedelay); AngleFeedback.plan_lead False (CP_SP ANGLE_NO_PLAN_LEAD, param
+# MazdaEpsAnglePlanLead off) reports the loop delay alone, for an A/B on the car. (The 0.70 s band above 45 km/h, off by
+# default, is sunnypilot's livedelay/firmware_lag.py PLAN_LEAD_HIGH_*, on PLAN_LEAD_FIRMWARES.)
 PLAN_LEAD_S = 0.15
-LOOP_DELAY_R8N = 0.20   # re-measured in simulation for r8n (+-0.06 s), not measured on a car
-LOOP_DELAY_R8Q = 0.25   # simulated for r8q (0.24-0.28 s at 90-130 km/h); third drive: 0.20-0.32 s target to wheel
-FIRMWARE_LOOP_DELAYS = {
-  (0x0A, CAL_ID_R5): 0.33,
-  **{(BUILD_12, cal_id): LOOP_DELAY_R8N for cal_id in BUILD_12_CALS},
-  (BUILD_12, CAL_ID_R8Q): LOOP_DELAY_R8Q,
-  **{(BUILD_13, cal_id): LOOP_DELAY_R8Q for cal_id in BUILD_13_CALS},   # r8q's tracking words
-  # revision 2.8: r8q's loop words (through r9a and r9b), the only driven loop, so r8q's end-to-end number with its lead:
-  # told 0.60 s with lagd's 0.2. lagd cannot learn the rest here (it learns above 80 km/h only, at NCC 0.95) and drive 3
-  # measured 0.55-0.61 s desired to achieved at 45-86 km/h
-  **{(BUILD_16, cal_id): LOOP_DELAY_R8Q for cal_id in BUILD_16_CALS},
-}
-PLAN_LEAD_FIRMWARES = frozenset({(BUILD_12, CAL_ID_R8Q), *((BUILD_13, cal_id) for cal_id in BUILD_13_CALS),
-                                 *((BUILD_16, cal_id) for cal_id in BUILD_16_CALS)})
-FIRMWARE_STEER_DELAYS = {pair: delay + (PLAN_LEAD_S if pair in PLAN_LEAD_FIRMWARES else 0.) for pair, delay in FIRMWARE_LOOP_DELAYS.items()}
-STEER_ACTUATOR_DELAY = max(FIRMWARE_STEER_DELAYS.values())   # CarParams': the longest, until the firmware is known
-# (The 0.70 s band above 45 km/h, off by default, is sunnypilot's livedelay/firmware_lag.py PLAN_LEAD_HIGH_*, on these pairs.)
-# Which side checks the steering, by firmware (owner, 2026-12-10: "The safety needs to be done in the eps firmware and we
-# should not diverge too far from existing angle implementations like Tesla and ID4").
-# - THIN_FIRMWARES: the pairs whose EPS checks itself (revision 2.8 on: its own tracking self-check, reported as REASON 15
-#   TRACK_FAULT, and the driver override). This side runs the standard angle-car path on them, as Tesla and VW MEB do:
-#   the plan as the target, under the panda row's limits from the last target, starting from the measured angle; the
-#   EPS's fault reasons as steerFaultTemporary; steeringPressed from 0x240. AngleFeedback and AngleSender below.
-# - every other pair in FIRMWARES (0x0A, 0x0C, the 0x0D trial images) has no self-check in the EPS, so this side keeps one:
-#   angle_legacy.py, behaviour frozen as driven, to be deleted with the last of them.
-THIN_FIRMWARES: frozenset[tuple[int, int]] = frozenset((BUILD_16, cal_id) for cal_id in BUILD_16_CALS)
-# The pairs whose EPS owns the driver override and reports it on pages LAW and MOTOR (decode_slow rev27): logged, and on
-# 0x0D read by angle_legacy's EpsHand.
-EPS_OVERRIDE_FIRMWARES: frozenset[tuple[int, int]] = frozenset((BUILD_13, cal_id) for cal_id in BUILD_13_CALS) | THIN_FIRMWARES
-YIELD_DEG = 0.25          # page LAW YIELD, deg per count: reads 0 (no yield is built); decoded for logs
+LOOP_DELAY = 0.25
+STEER_ACTUATOR_DELAY = LOOP_DELAY + PLAN_LEAD_S
+PLAN_LEAD_FIRMWARES: frozenset[tuple[int, int]] = frozenset(FIRMWARES)
 
-# The 0x6B3 page cadence, by firmware: the one table the pages' order and rate come from (the run's counter-0 frames are
-# IDENT, then the cycle from its start; one 0x6B3 every FB_FRAME_S). The older pairs: TBAR (and its SEEDS) once a
-# cycle. THIN_FIRMWARES (revision 2.8's final contract, spec27 PAGE_SEQ): no TBAR page (one is a protocol error),
-# LOOP / MOTOR / LAW twice a cycle, SPEED and IDENT once as before; SEEDS moves to page LAW byte 5 bits 6:0 (decode_slow
-# rev28).
+# The 0x6B3 page cadence (spec27 PAGE_SEQ; the run's counter-0 frames are IDENT, then the cycle from its start; one 0x6B3
+# every FB_FRAME_S): LOOP / MOTOR / LAW twice a cycle, SPEED and IDENT once. No TBAR page: one is a protocol error.
 FB_FRAME_S = 0.012
-PAGE_CYCLE_LAYOUT4 = (Page.LOOP, Page.MOTOR, Page.TBAR, Page.LAW, Page.LOOP, Page.MOTOR, Page.SPEED, Page.IDENT)
-PAGE_CYCLE_REV28 = (Page.LOOP, Page.MOTOR, Page.LAW, Page.LOOP, Page.MOTOR, Page.LAW, Page.SPEED, Page.IDENT)
+PAGE_CYCLE = (Page.LOOP, Page.MOTOR, Page.LAW, Page.LOOP, Page.MOTOR, Page.LAW, Page.SPEED, Page.IDENT)
 
 
-def page_cycle(firmware: tuple[int, int] | None) -> tuple[Page, ...]:
-  return PAGE_CYCLE_REV28 if firmware in THIN_FIRMWARES else PAGE_CYCLE_LAYOUT4
-
-
-def page_period_s(firmware: tuple[int, int] | None, page: Page) -> float:
-  """How often a page comes on this firmware (the SPEED page: 96 ms on both cadences)."""
-  cycle = page_cycle(firmware)
-  return len(cycle) * FB_FRAME_S / cycle.count(page)
-# A latched EPS fault on a pair in THIN_FIRMWARES (any 0x6B2 with FAULT, or REASON 15 TRACK_FAULT: the EPS has ended
+def page_period_s(page: Page) -> float:
+  """How often a page comes (the SPEED page: every 96 ms)."""
+  return len(PAGE_CYCLE) * FB_FRAME_S / PAGE_CYCLE.count(page)
+# A latched EPS fault (any 0x6B2 with FAULT, or REASON 15 TRACK_FAULT: the EPS has ended
 # steering itself and clears it only on a STANDBY): no DRIVE and steerFaultTemporary for this long after the last such
-# frame, then STANDBY re-arms the EPS and DRIVE comes back as after any engage. The older pairs' tracking block's time
-# (angle_legacy TRACK_BLOCK_S), the "existing block time" of the 2.8 contract.
+# frame, then STANDBY re-arms the EPS and DRIVE comes back as after any engage (the "existing block time" of the 2.8
+# contract).
 EPS_FAULT_HOLD_S = 1.0
-# Build 0x10 clears only the first TRACK_FAULT of a power cycle on a STANDBY; from the second, FAULT, ARMED 0 and REASON 15
+# The EPS clears only the first TRACK_FAULT of a power cycle on a STANDBY; from the second, FAULT, ARMED 0 and REASON 15
 # stay until power-off. A REASON 15 that is still on a fresh 0x6B2 this long into the STANDBY that followed it (the stream
 # expected, so the STANDBY frames reach the EPS) survived the STANDBY: steerFaultPermanent for the drive and no DRIVE again,
 # rather than a temporary fault that re-engages into the same refusal. The EPS clears a first trip on the first STANDBY it
@@ -360,7 +235,7 @@ FB_STREAK = 2               # continuous 0x6B2 a fresh one needs after a jump; c
 STANDBY_HOLD_FRAMES = 5     # STANDBY frames with ARMED and NO_REQUEST before any DRIVE: an extra on top of ARMED
 ENGAGE_GRACE_FRAMES = 10    # DRIVE frames the EPS gets to report STEERING (0x6B2 lags by up to 3 EPS ticks)
 ENGAGE_GRACE_S = 0.1        # and at least this much host time, whatever the frame cadence
-# THIN_FIRMWARES: how long DRIVE is held while the EPS refuses to start the run with REASON 6 ANGLE_INVALID (|THETA - 0x082|
+# How long DRIVE is held while the EPS refuses to start the run with REASON 6 ANGLE_INVALID (|THETA - 0x082|
 # over its latch tolerance, a wheel turning fast; not latched, tried every tick). The target meanwhile is the measured angle
 # and nothing is shown. Once per run: the wait is had on the first DRIVE that meets reason 6 after a run starts (or after the
 # EPS last steered); past it, or on reason 6 at any later DRIVE of the run, the standard temporary fault (steerFaultTemporary,
@@ -377,9 +252,8 @@ ENGAGE_ACCEPT_HANDS_S = 3.0
 # The EPS indexes its clamp, jump and rate rows with its own slewed speed (SPD_USED). The rows assume it reads
 # at most CLAMP_SPEED_MARGIN_RAW x 0.5 km/h above the panda's: beyond that its clamp can bind on panda-legal
 # targets (review F2, F3). The value is the spec's (consts.CLAMP_SPEED_MARGIN_RAW, 4 since revision 2.3, erratum
-# E1: the EPS reads the same 0x202 field as the panda). It cannot drift: gen_golden_m1.py writes the spec's value
-# into golden_m1/telemetry_m1.json, its --check fails when that is stale, and test_mazda_angle.py requires this
-# constant to equal the golden's.
+# E1: the EPS reads the same 0x202 field as the panda); test_mazda_angle.py checks it against the spec's consts when the
+# spec is beside this repo.
 # DRIVE is withheld while |SPD_USED - ENGINE_DATA| is above SPEED_MISMATCH_KPH (the allowance itself), judged on
 # each SPEED page (every 8th 0x6B3, 96 ms), and comes back once it is within SPEED_MATCH_KPH. In normal driving
 # the difference is the 0.5 km/h truncation plus host skew times acceleration (rev22_checks/rev23/speed_compare.py
@@ -488,21 +362,14 @@ def decode_fast(dat: bytes | bytearray) -> dict:
           "reason": dat[6] >> 4, "counter": dat[6] & 0xF}
 
 
-def decode_slow(dat: bytes | bytearray, rev27: bool = False, rev28: bool = False) -> dict:
+def decode_slow(dat: bytes | bytearray) -> dict:
   """0x6B3, layout 4 (protocol_m1.md 3.2): the flags and the slot in every frame, then the page payload.
-  Raw units: slot and MOTOR native EPS sign, I_TERM / D_PRE output units, TBAR and DRIVER 0x082 sign.
-  rev27: the frame is from a firmware in EPS_OVERRIDE_FIRMWARES (the same layout number, so the caller says so from the
-  IDENT page; spec27 angle_ref_mazda.frame_slow / wire_hands). Page LAW: AUTH is the smallest of the authority ramp, the
-  post-latch ramp and the opposing-hand gain, and byte 5's low 7 bits are the YIELD field (two's complement, 0.25 deg per
-  count, op sign; no yield is built, it reads 0) in place of LAW_GL. Page MOTOR byte 6 adds HANDS (bits 2:1: 0, 1 or 3),
-  DRV_OPPOSE (bit 3: while steering and not latched, the driver torque above H's threshold against the loop's
-  pre-saturation demand for H's 48 ms, so it stays 1 while the hand holds the output at zero) and DRV_SIGN (bit 4: 1 =
-  the hand pushes op-positive, left). Revision 2.8 adds ASSIST (bit 6: the driver helping in the direction of travel; bit 5
-  is reserved, always 0), and DRV_OPPOSE there means counter-torque against the direction of travel (or any torque on a
-  straight); all of it for logs, nothing acts on it. Other firmwares send 0 in those bits and decode as before.
-  rev28: a pair in THIN_FIRMWARES, revision 2.8's final telemetry: page LAW byte 5 bits 6:0 are SEEDS (bit 7 LAW_LATCHED
-  stays; no YIELD); page MOTOR byte 6: HANDS 3 while latched and 0 otherwise, DRV_OPPOSE, bit 4 (DRV_SIGN before) and bit 5
-  reserved 0, bit 6 ASSIST; no TBAR page (PAGE_CYCLE_REV28). AUTH_CLIP reads 0 on it."""
+  Raw units: slot and MOTOR native EPS sign, I_TERM / D_PRE output units, DRIVER 0x082 sign. Page LAW: AUTH is the smallest
+  of the authority ramp, the post-latch ramp and the opposing-hand gain; byte 5 bit 7 LAW_LATCHED, bits 6:0 SEEDS (the
+  engage-seed routine's write count). Page MOTOR byte 6: HANDS (bits 2:1) 3 while latched and 0 otherwise, DRV_OPPOSE
+  (bit 3: counter-torque against the direction of travel, or any torque on a straight), bits 4-5 reserved 0, ASSIST (bit 6:
+  the driver helping in the direction of travel); all of it for logs, nothing acts on it. AUTH_CLIP reads 0. No TBAR page
+  (PAGE_CYCLE)."""
   page = dat[1] >> 5
   d = {"layout": dat[0] >> 4, "counter": dat[0] & 0xF, "page": page,
        "tgt_clamp": bool(dat[1] & 0x10), "auth_clip": bool(dat[1] & 0x8), "stock_clip": bool(dat[1] & 0x4),
@@ -510,26 +377,13 @@ def decode_slow(dat: bytes | bytearray, rev27: bool = False, rev28: bool = False
   if page == Page.IDENT:
     d.update(build=dat[4], cal_id=int.from_bytes(dat[5:7], "big"))
   elif page == Page.LAW:
-    d.update(authority=dat[4], law_latched=bool(dat[5] & 0x80), driver=int.from_bytes(dat[6:7], "big", signed=True))
-    if rev28:
-      d.update(seeds=dat[5] & 0x7F)
-    elif rev27:
-      y = dat[5] & 0x7F
-      d.update(yield_deg=(y - 0x80 if y & 0x40 else y) * YIELD_DEG)
-    else:
-      d.update(law_gain=dat[5] & 0x7F)
+    d.update(authority=dat[4], law_latched=bool(dat[5] & 0x80), seeds=dat[5] & 0x7F, driver=int.from_bytes(dat[6:7], "big", signed=True))
   elif page == Page.LOOP:
     w = int.from_bytes(dat[4:7], "big")
     d.update(i_term=_s12(w >> 12), d_pre=_s12(w & 0xFFF))
   elif page == Page.MOTOR:
-    d.update(motor=int.from_bytes(dat[4:6], "big", signed=True), shaper_clamp=bool(dat[6] & 0x1))
-    if rev28:
-      d.update(hands=(dat[6] >> 1) & 0x3, drv_oppose=bool(dat[6] & 0x8), assist=bool(dat[6] & 0x40))
-    elif rev27:
-      d.update(hands=(dat[6] >> 1) & 0x3, drv_oppose=bool(dat[6] & 0x8), drv_sign=bool(dat[6] & 0x10), assist=bool(dat[6] & 0x40))
-  elif page == Page.TBAR:
-    # byte 6 SEEDS (revision 2.5): the engage-seed routine's write count since its block was initialised, low byte
-    d.update(tbar=int.from_bytes(dat[4:6], "big", signed=True), seeds=dat[6])
+    d.update(motor=int.from_bytes(dat[4:6], "big", signed=True), shaper_clamp=bool(dat[6] & 0x1), hands=(dat[6] >> 1) & 0x3,
+             drv_oppose=bool(dat[6] & 0x8), assist=bool(dat[6] & 0x40))
   elif page == Page.SPEED:
     w = int.from_bytes(dat[4:7], "big")
     d.update(speed_bad=bool(w >> 23 & 1), speed_subst=bool(w >> 22 & 1), speed_target_kph=(w >> 10 & 0x3FF) * 0.5,
@@ -539,11 +393,11 @@ def decode_slow(dat: bytes | bytearray, rev27: bool = False, rev28: bool = False
 
 def slow_frame_ok(slow: dict) -> bool:
   """A 0x6B3 this code speaks (mazda.h mazda_angle_rx_unchecked): LAYOUT 4 on every frame, a page layout 4
-  has, a BUILD in BUILD_IDS on IDENT pages, and a run (counter 0) that starts on IDENT. Anything else is sticky."""
+  has, BUILD_ID on IDENT pages, and a run (counter 0) that starts on IDENT. Anything else is sticky."""
   if slow["layout"] != LAYOUT_VERSION or slow["page"] > max(Page):
     return False
   if slow["page"] == Page.IDENT:
-    return slow["build"] in BUILD_IDS
+    return slow["build"] == BUILD_ID
   return slow["counter"] != CTR_RESTART
 
 
@@ -564,8 +418,7 @@ class AngleFeedback:
     00000156). Anything else breaks it;
   - a 0x6B2 is fresh only as the FB_STREAK-th frame of an unbroken sequence or later (counter 0 counts
     as the first), and only its own flags count: ARMED, REF_LATCHED, FAULT.
-  The interface also feeds 0x082 in arrival order (the older pairs' reference check, angle_legacy), and the host time of
-  each CAN batch (t_ns): the age of the latest fresh 0x6B2 is judged on that clock (FB_HOST_MAX_AGE_S). Bursts and
+  The interface also feeds the host time of each CAN batch (t_ns): the age of the latest fresh 0x6B2 is judged on that clock (FB_HOST_MAX_AGE_S). Bursts and
   gaps in delivery move both ends of that age together.
   """
 
@@ -598,11 +451,11 @@ class AngleFeedback:
     self.seen = False                 # any good 0x6B2 this ignition
     self.restarts = 0                 # runs started (counter 0), for logs and the sender's quick resume
     self.ref_losses = 0               # 0x6B2 frames with REF_LATCHED 0: the reference the EPS steers in was dropped
-    self.build_ok = False             # an IDENT page with a BUILD in BUILD_IDS
+    self.build_ok = False             # an IDENT page with BUILD_ID
     self.build_bad = False            # a good 0x6B3 this code does not speak: sticky
     self.bad_build: int | None = None # the BUILD of the first IDENT page with another BUILD (same LAYOUT)
-    self.cal_bad = False              # an IDENT page with a listed BUILD and a pair not in FIRMWARES: sticky
-    self.firmware: tuple[int, int] | None = None  # (BUILD, CAL_ID) of the latest IDENT page with a pair in FIRMWARES
+    self.cal_bad = False              # an IDENT page with BUILD_ID and another CAL_ID: sticky
+    self.firmware: tuple[int, int] | None = None  # (BUILD, CAL_ID) once an IDENT page names the listed pair
     self.cal_invalid = False          # any 0x6B2 with reason CAL_INVALID (R3): sticky (the EPS never clears it)
     self.protocol_bad = False         # a reason-12 0x6B2 with counter not 0 or ARMED 1, or a page not in the cadence: sticky
     self.call_gaps = 0                # 0x6B2 with reason CALL_GAP / STATE_FAULT this ignition, for logs
@@ -614,17 +467,15 @@ class AngleFeedback:
     self.speed_new = False            # a SPEED page arrived since the last update
     self.speed_mismatch = False       # |SPD_USED - ENGINE_DATA| beyond SPEED_MISMATCH_KPH, with hysteresis
     self.tgt_clamp_frames = 0         # 0x6B3 in a row with TGT_CLAMP
-    self.seeds: int | None = None     # SEEDS (revision 2.5; page TBAR, page LAW on 2.8): the engage-seed routine's writes, for logs
+    self.seeds: int | None = None     # SEEDS (page LAW): the engage-seed routine's writes, for logs
     self.auth_clip_frames = 0         # 0x6B3 in a row with AUTH_CLIP
-    # openpilot is told the firmware's loop delay plus PLAN_LEAD_S (FIRMWARE_STEER_DELAYS); False: the loop delay alone,
-    # the value before 2026-12-10 (CP_SP ANGLE_NO_PLAN_LEAD, set by carstate), for an A/B on the car
+    # openpilot is told STEER_ACTUATOR_DELAY (the loop delay plus PLAN_LEAD_S); False: LOOP_DELAY alone (CP_SP
+    # ANGLE_NO_PLAN_LEAD, set by carstate), for an A/B on the car
     self.plan_lead = True
 
   def add_frame(self, addr: int, dat: bytes, t_ns: int | None = None) -> None:
     t = self.now_ns if t_ns is None else t_ns
     self.now_ns = max(self.now_ns, t)
-    if addr == SAS_ADDR:
-      return
     if len(dat) != 8 or fb_checksum(addr, dat) != dat[7]:
       self.bad_frames += 1
       return
@@ -682,7 +533,7 @@ class AngleFeedback:
         # no reference (yet, or the EPS dropped it on ANGLE_MISMATCH)
         self.ref_losses += 1
     elif addr == FB_SLOW_ADDR:
-      slow = decode_slow(dat, self.firmware in EPS_OVERRIDE_FIRMWARES, self.firmware in THIN_FIRMWARES)
+      slow = decode_slow(dat)
       self.slow = slow
       self.pages[slow["page"]] = slow
       self.page_ns[slow["page"]] = t
@@ -692,8 +543,8 @@ class AngleFeedback:
         self.build_bad = True
         if slow["page"] == Page.IDENT and slow["layout"] == LAYOUT_VERSION and self.bad_build is None:
           self.bad_build = slow["build"]   # the first one, for the alert: older or newer than this side
-      elif slow["page"] not in page_cycle(self.firmware):
-        # a page this firmware's cadence does not have (TBAR on a pair in THIN_FIRMWARES): a protocol error, sticky
+      elif slow["page"] not in PAGE_CYCLE:
+        # a page this firmware's cadence does not have (TBAR): a protocol error, sticky
         if not self.protocol_bad:
           carlog.error({"event": "mazdaAngleEpsProtocol", "page": slow["page"], "firmware": self.firmware})
         self.protocol_bad = True
@@ -707,23 +558,20 @@ class AngleFeedback:
           delay = self.steer_actuator_delay
           (carlog.info if delay is not None else carlog.warning)(
             {"event": "mazdaAngleEpsFirmware", "build": slow["build"], "cal_id": slow["cal_id"], "cal": FIRMWARES[self.firmware],
-             "steer_actuator_delay": delay, "loop_delay": FIRMWARE_LOOP_DELAYS.get(self.firmware), "plan_lead": self.plan_lead,
+             "steer_actuator_delay": delay, "loop_delay": LOOP_DELAY, "plan_lead": self.plan_lead,
              "car_params_delay": STEER_ACTUATOR_DELAY})
       elif slow["page"] == Page.SPEED:
         self.speed, self.speed_ns, self.speed_new = slow, t, True
       elif "seeds" in slow:
-        # SEEDS: page TBAR, or page LAW on revision 2.8 (decode_slow). Each seed is one engage after a stop that the EPS let
+        # SEEDS (page LAW). Each seed is one engage after a stop that the EPS let
         # through early (N ticks instead of stock's 750): logged
         if self.seeds is not None and slow["seeds"] != self.seeds:
           carlog.info({"event": "mazdaAngleEpsSeed", "seeds": slow["seeds"], "was": self.seeds})
         self.seeds = slow["seeds"]
 
-  def update(self, sas_deg: float, torque: float = 0., now_ns: int | None = None, speed_kph: float | None = None,
-             wheel_speed_kph: float | None = None) -> None:
-    """Once per carState frame, after the frame's 0x6B2 / 0x6B3 / 0x082 were added. sas_deg: 0x082 as parsed,
-    torque: 0x240 counts, now_ns: the newest CAN batch time of this frame, speed_kph: ENGINE_DATA (the panda's
-    speed source) for the comparison with the EPS's own, wheel_speed_kph: the mean of the four wheel speeds (the older
-    pairs' check, angle_legacy; the panda keeps its own)."""
+  def update(self, now_ns: int | None = None, speed_kph: float | None = None) -> None:
+    """Once per carState frame, after the frame's 0x6B2 / 0x6B3 were added. now_ns: the newest CAN batch time of this
+    frame, speed_kph: ENGINE_DATA (the panda's speed source) for the comparison with the EPS's own."""
     if now_ns is not None:
       self.now_ns = max(self.now_ns, now_ns)
     if self.speed_new and self.speed is not None and speed_kph is not None:
@@ -764,22 +612,11 @@ class AngleFeedback:
 
   @property
   def steer_actuator_delay(self) -> float | None:
-    """The steering delay of the firmware the EPS reports (FIRMWARE_STEER_DELAYS by its IDENT page's BUILD and CAL_ID), or
-    None: before an IDENT page with a pair in FIRMWARES, after anything that refuses DRIVE for good, or for a listed pair the
-    table has no number for. None leaves CarParams' STEER_ACTUATOR_DELAY, the longest, in force."""
+    """The steering delay to tell openpilot (STEER_ACTUATOR_DELAY, or LOOP_DELAY without the plan lead), or None: before an
+    IDENT page names the listed pair, or after anything that refuses DRIVE for good. None leaves CarParams' value in force."""
     if self.firmware is None or self.permanent_fault:
       return None
-    return (FIRMWARE_STEER_DELAYS if self.plan_lead else FIRMWARE_LOOP_DELAYS).get(self.firmware)
-
-  @property
-  def eps_owns_override(self) -> bool:
-    """The EPS's own law handles the driver's torque and reports it on pages LAW and MOTOR (EPS_OVERRIDE_FIRMWARES)."""
-    return self.firmware in EPS_OVERRIDE_FIRMWARES
-
-  @property
-  def thin(self) -> bool:
-    """The EPS checks itself (THIN_FIRMWARES): the standard angle-car path. False until an IDENT page names the pair."""
-    return self.firmware in THIN_FIRMWARES
+    return STEER_ACTUATOR_DELAY if self.plan_lead else LOOP_DELAY
 
   @property
   def eps_ready(self) -> bool:
@@ -842,12 +679,6 @@ class AngleFeedback:
     return self.steerable
 
   @property
-  def ready_pending(self) -> bool:
-    """Nothing is wrong, DRIVE only waits on something that takes a while (the older pairs' reference check estimate): the
-    unavailable alert waits longer. Never on this path."""
-    return False
-
-  @property
   def speed_known(self) -> bool:
     """A SPEED page this run, its value standing until SPEED_PAGE_TIMEOUT_S."""
     return self.speed is not None and self.speed_ns is not None and self.now_ns - self.speed_ns <= SPEED_PAGE_TIMEOUT_S * 1e9
@@ -878,9 +709,9 @@ class AngleFeedback:
   @property
   def cause(self) -> Cause:
     """The first reason, in this order, that DRIVE is not available on the feedback's side; NONE if it is."""
-    if self.bad_build is not None and not BUILD_IDS[0] <= self.bad_build <= BUILD_IDS[-1]:
+    if self.bad_build is not None:
       # the EPS's software and this side's are from different revisions: which one to update
-      return Cause.BUILD_OLD if self.bad_build < BUILD_IDS[0] else Cause.BUILD_NEW
+      return Cause.BUILD_OLD if self.bad_build < BUILD_ID else Cause.BUILD_NEW
     if self.protocol_bad:
       return Cause.PROTOCOL
     if self.build_bad or not self.build_ok:
@@ -939,9 +770,9 @@ class AngleFeedback:
 # ---- a hand on the wheel, sustained (HandsOn) ----
 # carState.steeringPressed is the torque path's fast rule (15 counts, 5 frames), right for a lane-change nudge. This slower
 # state (over HANDS_ON for HANDS_ON_S in a row, until under HANDS_OFF for HANDS_OFF_S in a row) is what holds carstate's
-# stock-gate alert timers, on every pair, and what stops the older pairs' monitors counting (angle_legacy): 60 ms blips of
-# 16 counts every 0.95 s (a light hand, the wheel's own inertia in a fault) would otherwise keep restarting them. Hands-off
-# torque runs over 15 counts last 40 ms (values.py), so a fault cannot hold it; a driver steering for half a second does.
+# stock-gate alert timers and lets a refused run start wait (ENGAGE_ACCEPT_HANDS_S): 60 ms blips of 16 counts every 0.95 s
+# (a light hand, the wheel's own inertia in a fault) would otherwise keep restarting them. Hands-off torque runs over 15
+# counts last 40 ms (values.py), so a fault cannot hold it; a driver steering for half a second does.
 HANDS_ON = 15.
 HANDS_OFF = 10.
 HANDS_ON_S = 0.5
@@ -990,6 +821,11 @@ class AngleSender:
     self.clamp_block_ns: int | None = None   # a TGT_CLAMP drop: no DRIVE until TGT_CLAMP_HOLD_S after it
     self.track_standby_ns: int | None = None  # STANDBY with REASON 15 on a fresh 0x6B2 since (TRACK_FAULT_STANDBY_S)
     self.cause = Cause.NONE
+
+  def max_step(self, v_ego_raw: float) -> float:
+    """The most a DRIVE target moves in one frame: the vehicle model's jerk step, at most the rate cap (as
+    apply_steer_angle_limits_vm takes it, and the panda checks)."""
+    return min(get_max_angle_delta_vm(max(v_ego_raw, 1.), self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.MAX_ANGLE_RATE)
 
   def max_angle(self, v_ego_raw: float) -> float:
     return min(get_max_angle_vm(max(v_ego_raw, 1.), self.VM, AngleLimits), AngleLimits.ANGLE_LIMITS.STEER_ANGLE_MAX)
@@ -1055,6 +891,11 @@ class AngleSender:
       clamp = fb.eps_clamp_deg
       if clamp is not None:
         angle = float(np.clip(angle, -clamp, clamp))
+      # the step again, after the lateral-accel ceiling and the EPS's clamp: at a crawl in a tight turn the ceiling moves
+      # with each wobble of vEgoRaw (3.8 deg in one frame at 6 km/h), and the panda checks the step on every frame. Its
+      # own ceiling is taken 1 m/s slower, looser than this one, so a target that comes down to it over a few frames passes
+      step = self.max_step(v_ego_raw)
+      angle = float(np.clip(angle, self.apply_angle_last - step, self.apply_angle_last + step))
       # on the 0.1 deg grid the panda sees, so the next step is measured from what went out (the panda's 2.5 deg
       # cap is exact: a float step of 2.5 must never round to 26 counts)
       target = int(np.clip(round(angle * DEG_TO_CAN), -PANDA_MAX_ANGLE, PANDA_MAX_ANGLE))
@@ -1069,7 +910,7 @@ class AngleSender:
     taking = lat_active and not drive_rejected and fb.ready and fb.reason == Reason.NO_REQUEST and not fb.restarted
     self.standby_frames = min(self.standby_frames + 1, 255) if taking else 0
     # REASON 15 that outlives the STANDBY sent after it: the EPS holds the fault until power-off (TRACK_FAULT_STANDBY_S)
-    if fb.thin and fb.stream_expected and fb.fresh and fb.reason == Reason.TRACK_FAULT:
+    if fb.stream_expected and fb.fresh and fb.reason == Reason.TRACK_FAULT:
       if self.track_standby_ns is None:
         self.track_standby_ns = fb.now_ns
       elif fb.now_ns - self.track_standby_ns >= TRACK_FAULT_STANDBY_S * 1e9 and not fb.track_fault_stuck:
