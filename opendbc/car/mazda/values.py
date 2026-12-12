@@ -182,6 +182,14 @@ class CarControllerParams:
   ACCEL_BRAKE_RELEASE_MAX = 0.45   # m/s2
   ACCEL_BRAKE_RELEASE_RAMP = 1.5   # m/s3
   ACCEL_BRAKE_RELEASE_T = 0.75     # s
+  # Under the race the DSC's report ends the release instead: the PCM keeps the engine at fuel cut until it
+  # falls and gives torque back the frame it does, so the command drops back to the plan then and a longer
+  # attempt costs nothing. The walk stops at the p90 of the command the DSC let go at, by speed (196 openpilot
+  # let-gos with the command above 0, 1,566 segments; the old 0.45 cap was touched 3 times). The bound
+  # outlasts 92 to 97% of those releases. Below 3 m/s the PCM also drops its brake request above +0.3.
+  ACCEL_BRAKE_RELEASE_BP = [7., 10., 15., 20.]       # m/s
+  ACCEL_BRAKE_RELEASE_V = [0.45, 0.35, 0.27, 0.23]  # m/s2
+  ACCEL_BRAKE_RELEASE_T_RACE = 1.5                  # s
   # Limit upward plan-command slew in the brake region without delaying braking response.
   ACCEL_WINDUP_LIMIT = 4.0 * DT_CTRL     # m/s2 per frame
   ACCEL_WINDDOWN_LIMIT = -10.0 * DT_CTRL  # m/s2 per frame, clips only the p99.9+ steps

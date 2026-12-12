@@ -8,12 +8,14 @@ openpilot's accel request to the panda's race slot, driven through the real
 CarController.update_longitudinal: the request's rate and bus, when it is sent at all, the
 takeover from the radar's command, the radar's standstill hold, and the command shaping.
 """
+import numpy as np
 import pytest
 
 from opendbc.car import DT_CTRL
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.tests.conftest import (CRZ_BTNS, CRZ_INFO, LongCtrlState, accel_cmd_raw, addrs, frame, frames,
                                               parse_frame, step, step_long)
+from opendbc.car.mazda.longitudinal import AccelShaper, StandstillHold
 from opendbc.car.mazda.values import CarControllerParams
 
 OFF = LongCtrlState.off
@@ -243,11 +245,15 @@ def test_throttle_lift_follows_stock_but_braking_does_not_wait(cc, cs):
   assert cc.accel_last - prev == pytest.approx(CarControllerParams.ACCEL_WINDDOWN_LIMIT, abs=1e-6)
 
 
+def release_top(v_ego):
+  return float(np.interp(v_ego, CarControllerParams.ACCEL_BRAKE_RELEASE_BP, CarControllerParams.ACCEL_BRAKE_RELEASE_V))
+
+
 def test_brake_release_walks_the_command_up_until_the_dsc_lets_go(cc, cs):
-  """With the DSC braking the PCM holds the engine at fuel cut until the command passes its release
-  threshold: 132 times in 113 engaged minutes the plan sat at zero or above while the car still
-  coasted down, half of them for over 0.37 s and a tenth for over 1.45 s. The command climbs past
-  the plan until the DSC answers, then comes back at the lift rate."""
+  """With the DSC braking the PCM holds the engine at fuel cut until the DSC lets go: 132 times in 113 engaged
+  minutes the plan sat at zero or above while the car still coasted down, half of them for over 0.37 s and a
+  tenth for over 1.45 s. The command climbs past the plan until the DSC answers, then drops back to the plan in
+  one frame, because the PCM gives the engine its torque back the frame the DSC's report falls."""
   ramp = CarControllerParams.ACCEL_BRAKE_RELEASE_RAMP * DT_CTRL
   cc.accel_last = 0.02
   prev = cc.accel_last
@@ -256,17 +262,54 @@ def test_brake_release_walks_the_command_up_until_the_dsc_lets_go(cc, cs):
     assert cc.accel_last - prev == pytest.approx(ramp, abs=1e-6)
     prev = cc.accel_last
   step_long(cc, cs, accel=0.02, cruise_engaged=True, v_ego=15.)
-  assert cc.accel_last - prev == pytest.approx(CarControllerParams.ACCEL_LIFT_LIMIT * DT_CTRL, abs=1e-6)
+  assert cc.accel_last == pytest.approx(0.02, abs=1e-6)
+
+
+@pytest.mark.parametrize("v_ego, top", [(3., 0.45), (7., 0.45), (8.5, 0.40), (10., 0.35), (15., 0.27), (20., 0.23),
+                                        (30., 0.23)])
+def test_brake_release_stops_at_the_dscs_release_point(cc, cs, v_ego, top):
+  """The p90 of the command the DSC let go at, by speed. The command holds there for as long as the DSC still
+  brakes, within the bound."""
+  cc.accel_last = 0.
+  for _ in range(seconds(0.6)):
+    step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=v_ego, friction_braking=True)
+  assert cc.accel_last == pytest.approx(top, abs=1e-6)
+
+
+def test_brake_release_hands_back_to_a_rising_plan_where_it_would_be(cc, cs):
+  """The plan's own shaping runs underneath the release, so the frame the DSC lets go the command is where it
+  would have been without the release, not at the release's level and not back at the start."""
+  # at 20 m/s the plan builds at stock's 0.6 m/s3, slower than the release's 1.5
+  cc.accel_last = 0.
+  n = seconds(0.15)
+  for _ in range(n):
+    step_long(cc, cs, accel=1.0, cruise_engaged=True, v_ego=20., friction_braking=True)
+  assert cc.accel_last == pytest.approx(n * CarControllerParams.ACCEL_BRAKE_RELEASE_RAMP * DT_CTRL, abs=1e-6)
+  step_long(cc, cs, accel=1.0, cruise_engaged=True, v_ego=20.)
+  build = CarControllerParams.ACCEL_BUILD_V[-1] * DT_CTRL
+  assert cc.accel_last == pytest.approx((n + 1) * build, abs=1e-6)
+
+
+def test_brake_release_hands_back_to_braking_at_once(cc, cs):
+  # the plan asking to brake again while the release is up: straight down, not at the winddown limit from +0.25
+  cc.accel_last = 0.
+  for _ in range(seconds(0.3)):
+    step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=15., friction_braking=True)
+  step_long(cc, cs, accel=-0.05, cruise_engaged=True, v_ego=15., friction_braking=True)
+  assert cc.accel_last == pytest.approx(-0.05, abs=1e-6)
 
 
 def test_brake_release_is_bounded_and_gives_up(cc, cs):
   cc.accel_last = 0.
   peak = 0.
-  for _ in range(seconds(CarControllerParams.ACCEL_BRAKE_RELEASE_T)):
+  for _ in range(seconds(CarControllerParams.ACCEL_BRAKE_RELEASE_T_RACE)):
     step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=15., friction_braking=True)
     peak = max(peak, cc.accel_last)
-  assert peak == pytest.approx(CarControllerParams.ACCEL_BRAKE_RELEASE_MAX, abs=1e-6)
-  # a DSC that keeps braking is not leaned on: back to the plan, and no second try in this episode
+    assert cc.accel_last > 0.
+  assert peak == pytest.approx(release_top(15.), abs=1e-6)
+  # a DSC that keeps braking is not leaned on: back to the plan at once, and no second try in this episode
+  step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=15., friction_braking=True)
+  assert cc.accel_last == pytest.approx(0., abs=1e-6)
   for _ in range(seconds(1.0)):
     step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=15., friction_braking=True)
   assert cc.accel_last == pytest.approx(0., abs=1e-6)
@@ -275,6 +318,25 @@ def test_brake_release_is_bounded_and_gives_up(cc, cs):
   cc.accel_last = 0.
   step_long(cc, cs, accel=0., cruise_engaged=True, v_ego=15., friction_braking=True)
   assert cc.accel_last > 0.
+
+
+def test_teardown_keeps_its_brake_release():
+  """The radar teardown keeps the release it drove with: up to +0.45 at any speed, back down at the lift rate."""
+  shaper, sm = AccelShaper(race=False), StandstillHold()
+  accel, peak = 0., 0.
+  for _ in range(seconds(0.5)):
+    accel = shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=True)
+    peak = max(peak, accel)
+  assert peak == pytest.approx(CarControllerParams.ACCEL_BRAKE_RELEASE_MAX, abs=1e-6)
+  after = shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=False)
+  assert after == pytest.approx(accel + CarControllerParams.ACCEL_LIFT_LIMIT * DT_CTRL, abs=1e-6)
+  # and gives up after its own 0.75 s
+  shaper = AccelShaper(race=False)
+  for _ in range(seconds(CarControllerParams.ACCEL_BRAKE_RELEASE_T)):
+    accel = shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=True)
+  assert accel == pytest.approx(CarControllerParams.ACCEL_BRAKE_RELEASE_MAX, abs=1e-6)
+  accel = shaper.update(True, 0., accel, sm, False, False, 15., friction_braking=True)
+  assert accel < CarControllerParams.ACCEL_BRAKE_RELEASE_MAX
 
 
 @pytest.mark.parametrize("kwargs", [

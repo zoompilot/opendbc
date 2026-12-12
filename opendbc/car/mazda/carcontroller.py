@@ -80,7 +80,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.packer = CANPacker(dbc_names[Bus.pt])
     self.cancel_counter = 0
     self.long_counter = 0
-    self.accel_shaper = AccelShaper()
+    self.accel_shaper = AccelShaper(race=radar_race(CP))
     self.standstill_hold = StandstillHold(commit_stop=not radar_teardown(CP))
     self.accel_last = 0.
     self.dash_steer_warning = DashSteerWarning()

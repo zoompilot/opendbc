@@ -43,6 +43,7 @@ BREAKAWAY_FRAMES = int(3.0 / DT_CTRL)
 RELEASE_SHAPE_FRAMES = int(0.2 / DT_CTRL)
 # Frames the brake release may hold the command above the plan.
 BRAKE_RELEASE_FRAMES = int(CarControllerParams.ACCEL_BRAKE_RELEASE_T / DT_CTRL)
+BRAKE_RELEASE_FRAMES_RACE = int(CarControllerParams.ACCEL_BRAKE_RELEASE_T_RACE / DT_CTRL)
 # Radar teardown's dash lead icon: leadVisible toggles 2.3 times a minute while moving, half its runs
 # under 0.6 s, mostly on a marginal lead past 100 m. Showing it after 0.5 s and dropping it after
 # 1.0 s leaves under one change a minute (routes 25e-2c1, 4a3fe2b0e8aec968/0000006e).
@@ -176,15 +177,21 @@ class AccelShaper:
   still stopped. Otherwise the plan is slew-limited, and positive commands are capped by a
   ceiling and build rate keyed on speed and lift at stock's rate. A plan that is done braking
   walks the command up until the DSC lets go, because until then the PCM keeps the engine at fuel
-  cut and the car coasts whatever the command says. The standstill hold's own commands come last.
+  cut and the car coasts whatever the command says. Under the race that walk stops at the DSC's
+  release point for the speed, and the command drops back to the plan the frame the DSC lets go, since
+  the PCM gives the engine its torque back at once. The standstill hold's own commands come last.
   accel_last is the command the PCM had the frame before: ours while racing, the radar's otherwise,
   so a takeover starts from where the radar left the car.
   """
 
-  def __init__(self):
+  def __init__(self, race: bool = False):
+    self.race = race
+    self.brake_release_bound = BRAKE_RELEASE_FRAMES_RACE if race else BRAKE_RELEASE_FRAMES
     self.release_ramp: float | None = None
     self.breakaway_frames = 0
     self.brake_release_frames = 0
+    # Race: the command the brake release lifted last frame, which the plan's own shaping continues from.
+    self.brake_release_base: float | None = None
 
   def update(self, long_active: bool, plan_accel: float, accel_last: float, sm: StandstillHold,
              standstill: bool, body_hold: bool, v_ego: float, friction_braking: bool = False) -> float:
@@ -198,6 +205,10 @@ class AccelShaper:
     elif sm.holding or not long_active:
       # Re-holds and driver overrides terminate the release ramp.
       self.release_ramp = None
+
+    # Shape the plan as if the brake release had never lifted the command, so it ends in one frame.
+    base_last = accel_last if self.brake_release_base is None else min(accel_last, self.brake_release_base)
+    self.brake_release_base = None
 
     accel = 0.
     if long_active:
@@ -226,21 +237,25 @@ class AccelShaper:
       else:
         self.release_ramp = None
         # Track overrides in accel_last so control resumes through the slew limiter.
-        accel = rate_limit(accel, accel_last, CarControllerParams.ACCEL_WINDDOWN_LIMIT,
+        accel = rate_limit(accel, base_last, CarControllerParams.ACCEL_WINDDOWN_LIMIT,
                            CarControllerParams.ACCEL_WINDUP_LIMIT)
         if accel > 0.:
           # Cap positive commands by speed: ceiling and build rate.
           ceiling = float(np.interp(v_ego, CarControllerParams.ACCEL_CEILING_BP, CarControllerParams.ACCEL_CEILING_V))
           build = float(np.interp(v_ego, CarControllerParams.ACCEL_BUILD_BP, CarControllerParams.ACCEL_BUILD_V)) * DT_CTRL
-          accel = min(accel, ceiling, max(accel_last, 0.) + build)
-        if accel_last > 0. and plan_accel >= 0.:
+          accel = min(accel, ceiling, max(base_last, 0.) + build)
+        if base_last > 0. and plan_accel >= 0.:
           # Lift the throttle at stock's rate; a brake request bypasses this above.
-          accel = max(accel, accel_last + CarControllerParams.ACCEL_LIFT_LIMIT * DT_CTRL)
-        if friction_braking and plan_accel >= 0. and not standstill and self.brake_release_frames < BRAKE_RELEASE_FRAMES:
+          accel = max(accel, base_last + CarControllerParams.ACCEL_LIFT_LIMIT * DT_CTRL)
+        if friction_braking and plan_accel >= 0. and not standstill and self.brake_release_frames < self.brake_release_bound:
           # The plan is done braking but the DSC is not: cross the PCM's release threshold.
           self.brake_release_frames += 1
-          accel = max(accel, min(accel_last + CarControllerParams.ACCEL_BRAKE_RELEASE_RAMP * DT_CTRL,
-                                 CarControllerParams.ACCEL_BRAKE_RELEASE_MAX))
+          top = float(np.interp(v_ego, CarControllerParams.ACCEL_BRAKE_RELEASE_BP, CarControllerParams.ACCEL_BRAKE_RELEASE_V)) \
+                if self.race else CarControllerParams.ACCEL_BRAKE_RELEASE_MAX
+          lifted = min(accel_last + CarControllerParams.ACCEL_BRAKE_RELEASE_RAMP * DT_CTRL, top)
+          if self.race and lifted > accel:
+            self.brake_release_base = accel
+          accel = max(accel, lifted)
       if sm.car_has_hold:
         # Stop requesting brake hold after the body ECU takes ownership.
         accel = CarControllerParams.ACCEL_HOLD_LATCHED
