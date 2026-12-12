@@ -161,7 +161,13 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     # Under the radar teardown, do not cancel a stock MRCC engagement while the stock radar still owns the bus.
     stock_mrcc_owns_cruise = self.radar_teardown and not CS.radar_was_silenced
-    if CC.cruiseControl.cancel and not stock_mrcc_owns_cruise:
+    # Under the race, a disengage of openpilot's own (a fault, a lockout) never cancels cruise while the
+    # cruise brake is on: the radar's command takes the PCM back (the panda hands back the harder of ours
+    # and the radar's first), so the car keeps braking as stock MRCC would until the brake is done, where
+    # a cancel left it coasting mid-stop. The driver's own cancels (brake, the wheel button) end cruise
+    # in the car without this.
+    braking_through = self.CP.openpilotLongitudinalControl and not self.radar_teardown and CS.friction_braking
+    if CC.cruiseControl.cancel and not stock_mrcc_owns_cruise and not braking_through:
       # A CANCEL landing with cruise already off is the stock main-off. The car answers its own
       # cancels (brake, the wheel button) 60 to 90 ms after openpilot disengages on them, and the
       # request falls with cruise; upstream waited 70 ms for the brake only. Wait it out for all.

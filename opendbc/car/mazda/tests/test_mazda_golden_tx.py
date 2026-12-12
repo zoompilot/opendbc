@@ -314,8 +314,11 @@ class SimCar:
       "SEATBELT": {"DRIVER_SEATBELT": 1},
       "CRZ_BTNS": {"CTR": self.btn_counter, **IDLE_BUTTONS, **BUTTONS[s["button"]]},
       "CRZ_CTRL": {"CRZ_AVAILABLE": s["armed"] or s["active"], "CRZ_ACTIVE": s["active"]},
+      # the CX-5 radar's idle fields (byte 0 0x01, the second accel field at 0.0): a frame without them is an
+      # emergency to the panda's race (mazda.h, mazda_radar_frame_acc_only)
       "CRZ_INFO": {"COUNTER": f // 2 % 16, "ACC_ACTIVE": s["active"], "ACCEL_CMD": -1.0 if hold else s["radar_accel"],
-                   "STOPPING": hold, "STOPPING_2": hold, "RESUME_UNLATCHING": s["active"] and s["radar_resume"]},
+                   "STOPPING": hold, "STOPPING_2": hold, "RESUME_UNLATCHING": s["active"] and s["radar_resume"],
+                   "ERROR_STATUS": 1, "STATIC_1": 0x7FF},
       "CAM_LKAS": {"CTR": f // 2 % 16, "BIT_1": 1},
       "CAM_EMPTY": {"STATUS": 0x7f}, "CAM_PEDESTRIAN": {},
       "CAM_SETTINGS": {"LKAS_INERVENTION_ON1": s["lane_keep"]},

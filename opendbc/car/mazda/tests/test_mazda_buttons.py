@@ -57,6 +57,21 @@ class TestCancel:
   def test_cancel_sent_under_stock_longitudinal(self, stock_cc, stock_cs):
     assert CRZ_BTNS in cancel_frames(stock_cc, stock_cs)
 
+  def test_no_cancel_while_the_cruise_brake_is_on(self, cc, cs):
+    # a fault or lockout mid-stop: the radar's command keeps the car braking until the brake is done,
+    # then the cancel goes (route 000001a8 t=416.4: the radar's own command was still +0.5 there)
+    assert CRZ_BTNS not in cancel_frames(cc, cs, friction_braking=True)
+    assert CRZ_BTNS in cancel_frames(cc, cs, friction_braking=False)
+
+  def test_stock_longitudinal_cancels_through_the_brake(self, stock_cc, stock_cs):
+    # stock MRCC is the car's own longitudinal: openpilot cancels it as before
+    assert CRZ_BTNS in cancel_frames(stock_cc, stock_cs, friction_braking=True)
+
+  def test_radar_teardown_cancels_through_the_brake(self, teardown_cc, teardown_cs):
+    # no live radar to take the car back: the teardown's cancel is unchanged
+    teardown_cs.radar_was_silenced = True
+    assert CRZ_BTNS in cancel_frames(teardown_cc, teardown_cs, friction_braking=True)
+
 
 class TestCancelSettle:
   """The car answers its own cancels 60 to 90 ms after openpilot disengages on them (brake, the
