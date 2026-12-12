@@ -143,7 +143,13 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     if self.angle_sender is not None:
       apply_torque = 0
 
-    if CC.cruiseControl.cancel:
+    # A disengage of openpilot's own (a fault, a lockout) never cancels cruise while the cruise brake is
+    # on: the radar's command takes the PCM back (the panda hands back the harder of ours and the
+    # radar's first), so the car keeps braking as stock MRCC would until the brake is done, where a
+    # cancel left it coasting mid-stop. The driver's own cancels (brake, the wheel button) end cruise
+    # in the car without this.
+    braking_through = self.CP.openpilotLongitudinalControl and CS.friction_braking
+    if CC.cruiseControl.cancel and not braking_through:
       # A CANCEL landing with cruise already off is the stock main-off. The car answers its own
       # cancels (brake, the wheel button) 60 to 90 ms after openpilot disengages on them, and the
       # request falls with cruise; upstream waited 70 ms for the brake only. Wait it out for all.

@@ -316,10 +316,41 @@ def race_accel_msg(packer, accel: float, active: bool = True, stopping: bool = F
 
 
 def race_radar_msg(packer, accel=-0.5, active=True, ctr=0, stopping=False, stopping_2=False, resume=False):
-  """The radar's own CRZ_INFO; the packer computes its checksum (mazdacan.mazda_checksum)."""
+  """The radar's own CRZ_INFO, as the CX-5's sends it in cruise (byte 0 0x01, the second accel field
+  idle at 0.0: mazda_radar_frame_acc_only); the packer computes its checksum (mazdacan.mazda_checksum)."""
   values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active, "COUNTER": ctr, "STOPPING": stopping, "STOPPING_2": stopping_2,
-            "RESUME_UNLATCHING": resume, "ACC_SET_ALLOWED": 1}
+            "RESUME_UNLATCHING": resume, "ACC_SET_ALLOWED": 1, "ERROR_STATUS": 1, "STATIC_1": 0x7FF}
   return packer.make_can_msg_safety("CRZ_INFO", 0, values)
+
+
+# The Mazda 6 radar's emergency-brake fields in CRZ_INFO (GHP9-67Y10, read by the ADVICS brake ECU):
+# (byte, mask) for the deceleration level 7|6 (60: -6.5 m/s2), the stage flags 20|3 and 46|3, the active
+# flag 53; and the other bits a cruise frame never has, with the second accel field (1|13) off 0.0.
+RADAR_EMERGENCY_BITS = {
+  "level": ((0, 60 << 2),), "stage_20": ((2, 0x04),), "stage_46": ((5, 0x40),), "active_53": ((6, 0x20),),
+  "full_aeb": ((0, 60 << 2), (6, 0x20), (2, 0x04), (5, 0x40)),
+  "bit_32": ((4, 0x01),), "bit_35": ((4, 0x08),), "bit_36": ((4, 0x10),), "bit_41": ((5, 0x02),), "bit_43": ((5, 0x08),),
+  "bit_55": ((6, 0x80),), "accel_2": ((1, 0x10),),
+}
+
+
+def full_sum_checksum(dat) -> int:
+  """The Mazda 6 brake ECU's CRZ_INFO checksum: every bit of bytes 0..6."""
+  return 0xFF - (sum(dat[:7]) & 0xFF)
+
+
+def radar_emergency_msg(packer, bits, checksum=crz_info_checksum, **kwargs):
+  """A radar CRZ_INFO with emergency bits set and its checksum taken by the given rule: the radar's sum
+  over bits nobody has seen set is unknown, so the race must carry whatever it is."""
+  msg = race_radar_msg(packer, **kwargs)  # held: the packet's memory goes with it
+  dat = bytearray(bytes(msg[0].data[0:8]))
+  for byte, mask in bits:
+    if byte == 0:
+      dat[0] = (dat[0] & 0x03) | mask
+    else:
+      dat[byte] ^= mask  # flipped: the second accel field idles all ones
+  dat[7] = checksum(dat)
+  return libsafety_py.make_CANPacket(0x21b, 0, bytes(dat))
 
 
 def race_build(safety, stock, op, age_us=0):
@@ -419,6 +450,112 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
           self.assertEqual(round(expected * 1024), self._accel_raw(out))
           self.assertEqual(10, out[6] & 0xF)
           self.assertEqual(crz_info_checksum(out), out[7])
+
+  # The CX-5 radar's cruise frames, one of each pattern its ACC-active frames took in drives 000001a5-a9
+  # (36,000 frames): cruising, holding a stop, and the release pulse.
+  CX5_CRUISE_FRAMES = ("01ffe230a68006c1", "01ffe200868418ff", "01ffe1ffe68043b6")
+
+  def test_the_cx5_radars_cruise_frames_are_not_emergencies(self):
+    self._engage()
+    self._speed(0)
+    for hexdat in self.CX5_CRUISE_FRAMES:
+      with self.subTest(frame=hexdat):
+        stock = libsafety_py.make_CANPacket(0x21b, 0, bytes.fromhex(hexdat))
+        self.assertEqual(crz_info_checksum(bytes.fromhex(hexdat)), stock[0].data[7])
+        built, out = self._build(stock, self._accel_msg(-1.0, stopping=True))
+        self.assertTrue(built)
+        if stock[0].data[5] & 0x04:
+          # the radar's own hold stays the radar's, accel and all: an emergency would splice ours in
+          self.assertEqual(bytes(stock[0].data[0:6]), out[0:6])
+        else:
+          # openpilot's accel and stop bits go in, which an emergency never takes
+          self.assertEqual(-1024, self._accel_raw(out))
+          self.assertEqual((True, True, False), self._stop_bits(out))
+
+  def _emergency(self, bits, **kwargs):
+    return radar_emergency_msg(self.packer, RADAR_EMERGENCY_BITS[bits], **kwargs)
+
+  def test_an_emergency_takes_the_harder_accel(self):
+    # route 000001a8 t=416.4: the radar warned while its own cruise command still asked for +0.5 and
+    # openpilot braked at -2.4. Whatever the radar's frame carries, the car never gets less braking
+    # than either asks for
+    self._engage()
+    self._moving(True)
+    for bits in RADAR_EMERGENCY_BITS:
+      for op_accel, radar_accel, expected in ((-2.4, 0.5, -2.4), (-1.0, -2.0, -2.0), (1.0, -0.5, -0.5), (0.5, 1.0, 0.5)):
+        for age_us in (0, 60000):
+          with self.subTest(bits=bits, op=op_accel, radar=radar_accel, age=age_us):
+            built, out = self._build(self._emergency(bits, accel=radar_accel, ctr=4), self._accel_msg(op_accel), age_us=age_us)
+            self.assertTrue(built)
+            self.assertEqual(round(expected * 1024), self._accel_raw(out))
+            self.assertEqual(5, out[6] & 0xF)
+
+  def test_an_emergency_frame_is_the_radars_but_for_accel_and_counter(self):
+    self._engage()
+    for kph in (0, 2, 60):
+      self._speed(kph)
+      for bits in RADAR_EMERGENCY_BITS:
+        for radar_kw, op in ((dict(), self._accel_msg(-1.0, stopping=True)), (dict(resume=True), self._accel_msg(0.5)),
+                             (dict(stopping=True, stopping_2=True), self._accel_msg(0.3, resume=True))):
+          with self.subTest(kph=kph, bits=bits, radar=radar_kw):
+            stock = self._emergency(bits, accel=-0.5, ctr=11, **radar_kw)
+            sent = bytes(stock[0].data[0:8])
+            built, out = self._build(stock, op)
+            self.assertTrue(built)
+            # no stop or release bit of ours, the radar's own kept: every byte outside the accel field
+            # (bits 17..29), the counter and the checksum is the radar's
+            self.assertEqual(sent[0:2], out[0:2])
+            self.assertEqual(sent[2] & 0xFC, out[2] & 0xFC)
+            self.assertEqual(sent[4] & 0x1F, out[4] & 0x1F)
+            self.assertEqual(sent[5], out[5])
+            self.assertEqual(sent[6] & 0xF0, out[6] & 0xF0)
+            self.assertEqual(12, out[6] & 0xF)
+
+  def test_an_emergency_frame_keeps_the_radars_checksum_rule(self):
+    # the radar's sum over bits it has never been seen to set is unknown: ours (which leaves bits 40-43
+    # and 54-55 out) or the Mazda 6 brake ECU's (all of bytes 0..6). The race frame passes whichever
+    # the radar's did, so the brake ECU takes it as it would the radar's
+    self._engage()
+    self._moving(True)
+    for rule in (crz_info_checksum, full_sum_checksum):
+      for bits in RADAR_EMERGENCY_BITS:
+        with self.subTest(rule=rule.__name__, bits=bits):
+          stock = self._emergency(bits, checksum=rule, accel=0.5, ctr=15)
+          built, out = self._build(stock, self._accel_msg(-2.4))
+          self.assertTrue(built)
+          self.assertEqual(rule(out), out[7])
+          self.assertEqual(0, out[6] & 0xF)
+
+  def test_the_hand_back_lasts_through_an_emergency(self):
+    # openpilot stopped sending (a fault mid-stop): the harder of its last request and the radar's
+    # holds past the second for as long as the radar's frame shows the emergency
+    self._engage()
+    self._moving(True)
+    built, out = self._build(self._emergency("full_aeb", accel=0.5), self._accel_msg(-2.4), age_us=5000000)
+    self.assertTrue(built)
+    self.assertEqual(round(-2.4 * 1024), self._accel_raw(out))
+    self.assertFalse(self._build(self._radar(accel=0.5), self._accel_msg(-2.4), age_us=5000000)[0])
+
+  def test_an_emergency_under_the_gas_is_the_radars_braking(self):
+    # the driver's pedal: never more braking than the radar's, which in an emergency is all of it
+    self._engage()
+    self._speed(60)
+    self._press_gas()
+    for op_accel, radar_accel, expected in ((0.5, -2.0, -2.0), (-1.0, 0.5, 0.0), (-3.0, -1.0, -1.0)):
+      with self.subTest(op=op_accel, radar=radar_accel):
+        built, out = self._build(self._emergency("full_aeb", accel=radar_accel), self._accel_msg(op_accel))
+        self.assertTrue(built)
+        self.assertEqual(round(expected * 1024), self._accel_raw(out))
+
+  def test_an_emergency_never_races_disengaged_or_in_the_probe(self):
+    self._moving(True)
+    self.safety.set_controls_allowed(False)
+    self.assertFalse(self._build(self._emergency("full_aeb"), self._accel_msg(-1.0))[0])
+    self.safety.set_safety_hooks(CarParams.SafetyModel.mazda, RACE | MazdaSafetyFlags.RACE_PROBE)
+    self.safety.init_tests()
+    self._moving(False)
+    self.assertTrue(self._build(self._radar(active=False), self._accel_msg(-1.0))[0])
+    self.assertFalse(self._build(self._emergency("full_aeb", active=False), self._accel_msg(-1.0))[0])
 
   def test_the_hand_back_lasts_a_second_moving_and_through_a_standstill(self):
     self._engage()
