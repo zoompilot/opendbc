@@ -6,8 +6,10 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, Cause, HandsOn
 from opendbc.car.mazda.angle_legacy import LegacyAngleFeedback
+from opendbc.car.mazda.coast import CoastModel
 from opendbc.car.mazda.radar_session import RadarSessionManager
-from opendbc.car.mazda.values import DBC, GAS_PRESSED_HOLD, GAS_PRESSED_ON, LKAS_LIMITS, CarControllerParams, MazdaFlags, radar_teardown
+from opendbc.car.mazda.values import DBC, GAS_PRESSED_HOLD, GAS_PRESSED_ON, LKAS_LIMITS, CarControllerParams, MazdaFlags, radar_race, \
+  radar_teardown
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.mazda.mads import MadsCarState
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
@@ -163,6 +165,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.body_hold = False
     # The DSC is braking for the cruise request, which holds the engine at fuel cut.
     self.friction_braking = False
+    # The PCM's coast line and brake start under the race, logged only (coast.py, CarStateZP.coastModel).
+    self.coast_model = CoastModel() if radar_race(CP) else None
+    self.coast = None
 
     # The angle EPS (angle.py): its 0x6B2 / 0x6B3 telemetry (layout 4), fed raw by the interface and
     # decoded there, every 0x6B3 page included (angle_fb.pages, angle_fb.cal_id), the DRIVE frames the
@@ -381,6 +386,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     if self.CP.openpilotLongitudinalControl:
       # The PCM hands the DSC the braking (CRZ_EVENTS, 0x21F) and the DSC answers while it applies it (0x21E).
       self.friction_braking = bool(cp.vl["CRZ_EVENTS"]["BRAKE_REQUEST"]) and bool(cp.vl["NEW_MSG_33"]["BRAKE_ACTIVE"])
+    if self.coast_model is not None:
+      self.coast = self.coast_model.update(ret.vEgoRaw, int(cp.vl["GEAR"]["GEAR_BOX"]), cp.vl["ENGINE_DATA"]["RPM"],
+                                           cp.vl["BRAKE"]["VEHICLE_ACC_X"], ret.aEgo, self.friction_braking)
     self.hud_fitted = cp.vl["CLUSTER_DISPLAY"]["HUD_TYPE"] != 0
 
     ret.genericToggle = bool(cp.vl["BLINK_INFO"]["HIGH_BEAMS"])
@@ -671,6 +679,9 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     if CP.openpilotLongitudinalControl:
       # The DSC's cruise-brake status only shapes the brake release, so it never gates canValid.
       pt_messages.append(("NEW_MSG_33", float("nan")))
+    if radar_race(CP):
+      # The accelerometer feeds only the logged coast line's grade, so it never gates canValid.
+      pt_messages.append(("BRAKE", float("nan")))
     cam_messages = [
       # Read these optional camera messages without making them part of canValid.
       ("CAM_LANEINFO", float("nan")),
