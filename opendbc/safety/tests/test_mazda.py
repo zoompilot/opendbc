@@ -171,6 +171,23 @@ class TestMazdaSafety(common.CarSafetyTest, common.DriverTorqueSteeringSafetyTes
           self.assertEqual(not stock_active, self._tx(msg), f"openpilot tx {mads=} {controls_allowed=} {controls_allowed_lateral=} {addr=:#x}")
     self.safety.set_mads_params(False, False, False)
 
+  def test_the_cars_safety_frames_always_pass(self):
+    # The car's own safety systems are never cut off, engaged or not: every camera frame but the two lane-keep
+    # ones reaches the car (its brake request and collision warning in 0x25D, its display in 0x21D), and every
+    # car frame reaches the camera (the radar's, which its emergency braking fuses). See mazda-longitudinal.md,
+    # The car's emergency braking under the race.
+    for mads in (False, True):
+      self.safety.set_mads_params(mads, False, False)
+      for controls_allowed, controls_allowed_lateral in [(False, False), (True, False), (False, True), (True, True)]:
+        self.safety.set_controls_allowed(controls_allowed)
+        self.safety.set_controls_allowed_lateral(controls_allowed_lateral)
+        for addr in self.SCANNED_ADDRS:
+          state = f"{mads=} {controls_allowed=} {controls_allowed_lateral=} {addr=:#x}"
+          self.assertEqual(2, self.safety.safety_fwd_hook(0, addr), state)
+          if addr not in (0x243, 0x440):
+            self.assertEqual(0, self.safety.safety_fwd_hook(2, addr), state)
+    self.safety.set_mads_params(False, False, False)
+
   def _cam_tja_press(self, ctr=5, **overrides):
     # the wheel's idle pattern with the TJA bit: 00 09 ff Cx 00 00 00 00
     values = {"TJA_BUTTON": 1, "DISTANCE_LESS_INV": 1, "BIT1": 1, "BIT2": 1, "BIT3": 1, "CAN_OFF_INV": 1, "RES_INV": 1,
