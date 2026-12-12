@@ -255,6 +255,15 @@ class CAR(Platforms):
     MazdaCarSpecs(wheelbase=2.7, steerRatio=14.0),
     wmis={WMI.JAPAN_PASSENGER, WMI.MEXICO_PASSENGER}, chassis_codes={'BN'}, years={'H', 'J'},  # 2017-18
   )
+  # The pre-2017 GJ body: validated on a 2016 Japan-market Atenza (2.2 SKYACTIV-D) with a retrofitted
+  # 2018-type GSH7 camera and K131 radar. The radar publishes the 0x361-0x366 tracks like the MAZDA_6's,
+  # and the G46D EPS is legacy firmware, so lateral keeps the 45 kph floor. Japan-market cars report no
+  # VIN and match on the engine and transmission alone (RETROFIT_PLATFORMS).
+  MAZDA_6_GJ = MazdaPlatformConfig(
+    [MazdaCarDocs("Mazda 6 2016")],
+    MazdaCarSpecs(wheelbase=2.83, steerRatio=15.5),  # the MAZDA_6's: same wheelbase and rack generation
+    wmis={WMI.JAPAN_PASSENGER}, chassis_codes={'GJ'}, years={'G'},  # 2016
+  )
   MAZDA_6 = MazdaPlatformConfig(
     [MazdaCarDocs("Mazda 6 2017-20")],
     MazdaCarSpecs(wheelbase=2.83, steerRatio=15.5),
@@ -307,7 +316,7 @@ STEER_TO_ZERO_PLATFORMS = frozenset({CAR.MAZDA_CX5_2022, CAR.MAZDA_CX8_2023})
 # ABS may have come with the retrofit, donor parts vary car to car, and listing them would fail the
 # exact match of every other combination. What a fitted part changes comes from its own firmware
 # (STEER_TO_ZERO_EPS_FW, G46L_RADAR_FW), whatever the platform.
-RETROFIT_PLATFORMS = frozenset({CAR.MAZDA_CX5_KE})
+RETROFIT_PLATFORMS = frozenset({CAR.MAZDA_CX5_KE, CAR.MAZDA_6_GJ})
 RETROFIT_BODY_ECUS = frozenset({Ecu.engine, Ecu.transmission})
 
 # The 2016.5-era radar an EPS-swapped older body can keep: no tracks on bus 0, one static frame

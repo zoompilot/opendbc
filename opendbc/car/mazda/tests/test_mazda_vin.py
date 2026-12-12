@@ -29,8 +29,7 @@ def swap_fw(eps=DONOR_EPS_FW, engine=UNKNOWN_ENGINE_FW, trans=UNKNOWN_TRANS_FW) 
   return [car_fw(Ecu.eps, 0x730, eps), car_fw(Ecu.engine, 0x7e0, engine),
           car_fw(Ecu.abs, 0x760, UNKNOWN_ABS_FW), car_fw(Ecu.transmission, 0x7e1, trans)]
 
-
-# Logged firmware responses of retrofit cars. Only the engine and transmission are known to
+# Logged firmware responses of the two retrofit cars. Only the engine and transmission are known to
 # have come with the body (RETROFIT_PLATFORMS); every other ECU may be a donor part.
 FW_ADDRS = {Ecu.eps: 0x730, Ecu.engine: 0x7e0, Ecu.fwdRadar: 0x764, Ecu.abs: 0x760, Ecu.fwdCamera: 0x706,
             Ecu.transmission: 0x7e1}
@@ -42,6 +41,15 @@ KE_REPORT = {
   Ecu.abs: b'KA0G-437AS-0-03' + b'\x00' * 9,
   Ecu.fwdCamera: b'GMG6-67XK2-G' + b'\x00' * 12,
   Ecu.transmission: b'PYAS-21PS1-D' + b'\x00' * 12,
+}
+# the 2016 Japan-market Atenza: 2.2 diesel, G46D EPS, a 2018-type GSH7 camera and K131 radar
+ATENZA_REPORT = {
+  Ecu.eps: b'G46D-3210X-B-00' + b'\x00' * 9,
+  Ecu.engine: b'SHBT-188K2-F' + b'\x00' * 12,
+  Ecu.fwdRadar: b'K131-67XK2-A' + b'\x00' * 12,
+  Ecu.abs: b'GBVH-437K2-B' + b'\x00' * 12,
+  Ecu.fwdCamera: b'GSH7-67XK2-S' + b'\x00' * 12,
+  Ecu.transmission: b'SHBW-21PS1-B' + b'\x00' * 12,
 }
 # firmware no platform lists, in place of a different donor part
 OTHER_PART_FW = {
@@ -236,6 +244,19 @@ class TestMatchFwToCarVinFallback:
     exact_match, matches = match_fw_to_car(report_fw(KE_REPORT, changed), make_vin('JM3', 'KE', 'G'))
     assert exact_match
     assert matches == {str(CAR.MAZDA_CX5_KE)}
+
+  @pytest.mark.parametrize("vin", [VIN_UNKNOWN, '00000000000000000'])
+  def test_reported_atenza_exact_matches_without_a_vin(self, vin):
+    # a JDM car reports a chassis number, not a VIN: the diesel engine and transmission name the GJ,
+    # and the retrofitted parts the report also carries are ignored
+    exact_match, matches = match_fw_to_car(report_fw(ATENZA_REPORT), vin)
+    assert exact_match
+    assert matches == {str(CAR.MAZDA_6_GJ)}
+
+  def test_gj_model_year_names_the_gj_platform(self):
+    # the 2016 GJ by VIN; the 2017 GL stays the MAZDA_6
+    assert match_fw_to_car_fuzzy({}, make_vin('JM1', 'GJ', 'G'), FW_VERSIONS) == {str(CAR.MAZDA_6_GJ)}
+    assert match_fw_to_car_fuzzy({}, make_vin('JM1', 'GL', 'H'), FW_VERSIONS) == {str(CAR.MAZDA_6)}
 
   def test_ke_names_by_vin_through_a_donor_eps(self):
     # a KE with dealer-updated body ECUs still names by VIN through the swap; the

@@ -56,3 +56,7 @@ requires_steer_to_zero = true
 [MAZDA_6]
 substitute = "MAZDA_CX5_2022"
 requires_steer_to_zero = true
+
+[MAZDA_6_GJ]
+substitute = "MAZDA_CX5_2022"
+requires_steer_to_zero = true
