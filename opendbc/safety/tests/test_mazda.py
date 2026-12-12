@@ -3,7 +3,7 @@ import os
 import re
 import unittest
 
-from opendbc.car.mazda.mazdacan import crz_info_accel, crz_info_checksum
+from opendbc.car.mazda.mazdacan import CRZ_INFO_IDLE, crz_info_accel, crz_info_checksum
 from opendbc.car.mazda.values import GAS_PRESSED_HOLD, GAS_PRESSED_ON, CarControllerParams, MazdaSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.sunnypilot.car.mazda.values import MazdaSafetyFlagsSP
@@ -317,22 +317,22 @@ def race_accel_msg(packer, accel: float, active: bool = True, stopping: bool = F
 
 
 def race_radar_msg(packer, accel=-0.5, active=True, ctr=0, stopping=False, stopping_2=False, resume=False):
-  """The radar's own CRZ_INFO, as the CX-5's sends it in cruise (byte 0 0x01, the second accel field
-  idle at 0.0: mazda_radar_frame_acc_only); the packer computes its checksum (mazdacan.mazda_checksum)."""
-  values = {"ACCEL_CMD": accel, "ACC_ACTIVE": active, "COUNTER": ctr, "STOPPING": stopping, "STOPPING_2": stopping_2,
-            "RESUME_UNLATCHING": resume, "ACC_SET_ALLOWED": 1, "ERROR_STATUS": 1, "STATIC_1": 0x7FF}
+  """The radar's own CRZ_INFO, a plain cruise frame; the packer computes its checksum (mazdacan.mazda_checksum)."""
+  values = {**CRZ_INFO_IDLE, "ACCEL_CMD": accel, "ACC_ACTIVE": active, "COUNTER": ctr, "STOPPING": stopping,
+            "STOPPING_2": stopping_2, "RESUME_UNLATCHING": resume, "ACC_SET_ALLOWED": 1}
   return packer.make_can_msg_safety("CRZ_INFO", 0, values)
 
 
-# The Mazda 6 radar's emergency-brake fields in CRZ_INFO (GHP9-67Y10, read by the ADVICS brake ECU):
-# (byte, mask) for the deceleration level 7|6 (60: -6.5 m/s2), the stage flags 20|3 and 46|3, the active
-# flag 53; and the other bits a cruise frame never has, with the second accel field (1|13) off 0.0.
+# (byte, mask) flipped from a plain cruise frame: the Mazda 6 radar's emergency-brake fields in CRZ_INFO
+# (GHP9-67Y10, read by the ADVICS brake ECU), the deceleration level 7|6 (60: -6.5 m/s2), the stage flags
+# 20|3 and 46|3 and the active flag 53; and the other bits a cruise frame never has, with the second accel
+# field (1|13) off 0.0.
 RADAR_EMERGENCY_BITS = {
   "level": ((0, 60 << 2),), "stage_20": ((2, 0x04),), "stage_46": ((5, 0x40),), "active_53": ((6, 0x20),),
-  "full_aeb": ((0, 60 << 2), (6, 0x20), (2, 0x04), (5, 0x40)),
   "bit_32": ((4, 0x01),), "bit_35": ((4, 0x08),), "bit_36": ((4, 0x10),), "bit_41": ((5, 0x02),), "bit_43": ((5, 0x08),),
   "bit_55": ((6, 0x80),), "accel_2": ((1, 0x10),),
 }
+RADAR_EMERGENCY_BITS["full_aeb"] = sum((RADAR_EMERGENCY_BITS[k] for k in ("level", "stage_20", "stage_46", "active_53")), ())
 
 
 def full_sum_checksum(dat) -> int:
@@ -346,12 +346,9 @@ def radar_emergency_msg(packer, bits, checksum=crz_info_checksum, **kwargs):
   msg = race_radar_msg(packer, **kwargs)  # held: the packet's memory goes with it
   dat = bytearray(bytes(msg[0].data[0:8]))
   for byte, mask in bits:
-    if byte == 0:
-      dat[0] = (dat[0] & 0x03) | mask
-    else:
-      dat[byte] ^= mask  # flipped: the second accel field idles all ones
+    dat[byte] ^= mask
   dat[7] = checksum(dat)
-  return libsafety_py.make_CANPacket(0x21b, 0, bytes(dat))
+  return make_msg(0, 0x21b, 8, bytes(dat))
 
 
 def race_build(safety, stock, op, age_us=0):
@@ -453,21 +450,21 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
           self.assertEqual(crz_info_checksum(out), out[7])
 
   # The CX-5 radar's cruise frames, one of each pattern its ACC-active frames took in drives 000001a5-a9
-  # (36,000 frames): cruising, holding a stop, and the release pulse.
-  CX5_CRUISE_FRAMES = ("01ffe230a68006c1", "01ffe200868418ff", "01ffe1ffe68043b6")
+  # (36,000 frames): cruising, holding a stop, and the release pulse; and whether the radar holds.
+  CX5_CRUISE_FRAMES = (("01ffe230a68006c1", False), ("01ffe200868418ff", True), ("01ffe1ffe68043b6", False))
 
   def test_the_cx5_radars_cruise_frames_are_not_emergencies(self):
     self._engage()
     self._speed(0)
-    for hexdat in self.CX5_CRUISE_FRAMES:
+    for hexdat, radar_holds in self.CX5_CRUISE_FRAMES:
       with self.subTest(frame=hexdat):
-        stock = libsafety_py.make_CANPacket(0x21b, 0, bytes.fromhex(hexdat))
-        self.assertEqual(crz_info_checksum(bytes.fromhex(hexdat)), stock[0].data[7])
-        built, out = self._build(stock, self._accel_msg(-1.0, stopping=True))
+        dat = bytes.fromhex(hexdat)
+        self.assertEqual(crz_info_checksum(dat), dat[7])
+        built, out = self._build(make_msg(0, 0x21b, 8, dat), self._accel_msg(-1.0, stopping=True))
         self.assertTrue(built)
-        if stock[0].data[5] & 0x04:
+        if radar_holds:
           # the radar's own hold stays the radar's, accel and all: an emergency would splice ours in
-          self.assertEqual(bytes(stock[0].data[0:6]), out[0:6])
+          self.assertEqual(dat[0:6], out[0:6])
         else:
           # openpilot's accel and stop bits go in, which an emergency never takes
           self.assertEqual(-1024, self._accel_raw(out))
@@ -482,35 +479,36 @@ class TestMazdaRadarRaceSafety(TestMazdaEpsSafety, common.LongitudinalAccelSafet
     # than either asks for
     self._engage()
     self._moving(True)
-    for bits in RADAR_EMERGENCY_BITS:
-      for op_accel, radar_accel, expected in ((-2.4, 0.5, -2.4), (-1.0, -2.0, -2.0), (1.0, -0.5, -0.5), (0.5, 1.0, 0.5)):
-        for age_us in (0, 60000):
-          with self.subTest(bits=bits, op=op_accel, radar=radar_accel, age=age_us):
-            built, out = self._build(self._emergency(bits, accel=radar_accel, ctr=4), self._accel_msg(op_accel), age_us=age_us)
-            self.assertTrue(built)
-            self.assertEqual(round(expected * 1024), self._accel_raw(out))
-            self.assertEqual(5, out[6] & 0xF)
+    cases = [("full_aeb", *case) for case in ((-2.4, 0.5, -2.4), (-1.0, -2.0, -2.0), (1.0, -0.5, -0.5), (0.5, 1.0, 0.5))]
+    # each pattern is an emergency: a plain frame would race openpilot's +1.0
+    cases += [(bits, 1.0, -0.5, -0.5) for bits in RADAR_EMERGENCY_BITS]
+    for bits, op_accel, radar_accel, expected in cases:
+      for age_us in (0, 60000):
+        with self.subTest(bits=bits, op=op_accel, radar=radar_accel, age=age_us):
+          built, out = self._build(self._emergency(bits, accel=radar_accel, ctr=4), self._accel_msg(op_accel), age_us=age_us)
+          self.assertTrue(built)
+          self.assertEqual(round(expected * 1024), self._accel_raw(out))
+          self.assertEqual(5, out[6] & 0xF)
 
   def test_an_emergency_frame_is_the_radars_but_for_accel_and_counter(self):
     self._engage()
-    for kph in (0, 2, 60):
-      self._speed(kph)
-      for bits in RADAR_EMERGENCY_BITS:
-        for radar_kw, op in ((dict(), self._accel_msg(-1.0, stopping=True)), (dict(resume=True), self._accel_msg(0.5)),
-                             (dict(stopping=True, stopping_2=True), self._accel_msg(0.3, resume=True))):
-          with self.subTest(kph=kph, bits=bits, radar=radar_kw):
-            stock = self._emergency(bits, accel=-0.5, ctr=11, **radar_kw)
-            sent = bytes(stock[0].data[0:8])
-            built, out = self._build(stock, op)
-            self.assertTrue(built)
-            # no stop or release bit of ours, the radar's own kept: every byte outside the accel field
-            # (bits 17..29), the counter and the checksum is the radar's
-            self.assertEqual(sent[0:2], out[0:2])
-            self.assertEqual(sent[2] & 0xFC, out[2] & 0xFC)
-            self.assertEqual(sent[4] & 0x1F, out[4] & 0x1F)
-            self.assertEqual(sent[5], out[5])
-            self.assertEqual(sent[6] & 0xF0, out[6] & 0xF0)
-            self.assertEqual(12, out[6] & 0xF)
+    radar_states = ((dict(), self._accel_msg(-1.0, stopping=True)), (dict(resume=True), self._accel_msg(0.5)),
+                    (dict(stopping=True, stopping_2=True), self._accel_msg(0.3, resume=True)))
+    # every radar state at every speed on the full AEB, and each pattern where a plain frame takes our stop bits
+    cases = [(kph, "full_aeb", radar_kw, op) for kph in (0, 2, 60) for radar_kw, op in radar_states]
+    cases += [(0, bits, *radar_states[0]) for bits in RADAR_EMERGENCY_BITS]
+    for kph, bits, radar_kw, op in cases:
+      with self.subTest(kph=kph, bits=bits, radar=radar_kw):
+        self._speed(kph)
+        stock = self._emergency(bits, accel=-0.5, ctr=11, **radar_kw)
+        sent = bytes(stock[0].data[0:8])
+        built, out = self._build(stock, op)
+        self.assertTrue(built)
+        # no stop or release bit of ours, the radar's own kept: every bit outside the accel field
+        # (bits 17..29), the counter and the checksum is the radar's
+        keep = (0xFF, 0xFF, 0xFC, 0x00, 0x1F, 0xFF, 0xF0)
+        self.assertEqual([a & m for a, m in zip(sent[:7], keep, strict=True)], [b & m for b, m in zip(out[:7], keep, strict=True)])
+        self.assertEqual(12, out[6] & 0xF)
 
   def test_an_emergency_frame_keeps_the_radars_checksum_rule(self):
     # the radar's sum over bits it has never been seen to set is unknown: ours (which leaves bits 40-43

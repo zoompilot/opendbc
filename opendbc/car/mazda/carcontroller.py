@@ -11,7 +11,7 @@ from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.mazda import angle_legacy, eps_model, mazdacan
 from opendbc.car.mazda.longitudinal import AccelShaper, LeadIcon, StandstillHold
 from opendbc.car.mazda.radar_session import RadarSessionManager, RadarSessionState
-from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags, radar_teardown
+from opendbc.car.mazda.values import CarControllerParams, Buttons, MazdaFlags, radar_race, radar_teardown
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
 from opendbc.sunnypilot.car.mazda.icbm import IntelligentCruiseButtonManagementInterface
@@ -86,6 +86,7 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     self.dash_steer_warning = DashSteerWarning()
     # Radar teardown (MazdaFlags.RADAR_TEARDOWN): the radar's UDS session and the frames that stand in for it.
     self.radar_teardown = radar_teardown(CP)
+    self.radar_race = radar_race(CP)
     self.g46l = bool(CP.flags & MazdaFlags.G46L_RADAR)
     self.radar_counter = 0
     self.radar_session = RadarSessionManager()
@@ -161,12 +162,9 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
 
     # Under the radar teardown, do not cancel a stock MRCC engagement while the stock radar still owns the bus.
     stock_mrcc_owns_cruise = self.radar_teardown and not CS.radar_was_silenced
-    # Under the race, a disengage of openpilot's own (a fault, a lockout) never cancels cruise while the
-    # cruise brake is on: the radar's command takes the PCM back (the panda hands back the harder of ours
-    # and the radar's first), so the car keeps braking as stock MRCC would until the brake is done, where
-    # a cancel left it coasting mid-stop. The driver's own cancels (brake, the wheel button) end cruise
-    # in the car without this.
-    braking_through = self.CP.openpilotLongitudinalControl and not self.radar_teardown and CS.friction_braking
+    # Under the race a disengage of openpilot's own (a fault, a lockout) does not cancel while the cruise
+    # brake is on: the radar takes the PCM back and finishes the stop, where a cancel left the car coasting.
+    braking_through = self.radar_race and CS.friction_braking
     if CC.cruiseControl.cancel and not stock_mrcc_owns_cruise and not braking_through:
       # A CANCEL landing with cruise already off is the stock main-off. The car answers its own
       # cancels (brake, the wheel button) 60 to 90 ms after openpilot disengages on them, and the
