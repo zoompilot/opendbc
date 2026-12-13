@@ -415,6 +415,7 @@ class TestLongModeToggle:
     assert CP.flags & MazdaFlags.RADAR_TEARDOWN
 
   @pytest.mark.parametrize("pcm, hold", [
+    (b'PW67-188K2-E\x00\x00', True),
     (b'PW8G-188K2-A\x00\x00', False),
     (b'PX2G-188K2-H\x00\x00', True),
     (b'PXFG-188K2-C\x00\x00', True),
@@ -433,6 +434,7 @@ class TestLongModeToggle:
     assert not CP.radarUnavailable
 
   @pytest.mark.parametrize("fw, offered", [
+    ([b'PW67-188K2-E\x00\x00'], True),
     ([b'PW8G-188K2-A\x00\x00'], True),  # Denso
     ([b'PX2G-188K2-H\x00\x00'], True),
     ([b'PX2D-188K2-H\x00\x00'], True),
@@ -447,6 +449,8 @@ class TestLongModeToggle:
   def test_race_offered_from_the_engine_part_alone(self):
     # a CarParams cached by any earlier build: the settings show the radar method before the car starts
     CP = structs.CarParams(brand="mazda", alphaLongitudinalAvailable=True, carFw=[pcm_fw()])
+    assert race_offered(CP)
+    CP.carFw = [pcm_fw(b'PW67-188K2-E\x00\x00')]
     assert race_offered(CP)
     CP.carFw = [pcm_fw(b'PXFG-188K2-C\x00\x00')]
     assert race_offered(CP)
