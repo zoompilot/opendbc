@@ -202,10 +202,11 @@ class TestForeignRadar:
     # every frame: an unknown or unread PCM must not race without the hold
     def engine_fw(part):
       return [car_fw(Ecu.engine, 0x7e0, part + b'\x00' * 16)]
-    for part, hold in ((b'PW8G-188K2-A', False), (b'PX2G-188K2-H', True), (b'PX2H-188K2-H', True), (None, True)):
+    for part, hold in ((b'PW67-188K2-E', True), (b'PW8G-188K2-A', False), (b'PX2G-188K2-H', True), (b'PX2H-188K2-H', True), (b'PXFG-188K2-C', True), (None, True)):
       fw = eps_fw(SWAPPED_EPS_FW) + (engine_fw(part) if part else [])
       CP = car_params(CAR.MAZDA_CX5_2022, car_fw=fw, alpha_long=True)
       assert CP.openpilotLongitudinalControl
+      assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE.value), part
       assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.PCM_HOLD.value) == hold, part
     # without alpha long nothing races, so nothing holds
     stock = car_params(CAR.MAZDA_CX5_2022, car_fw=eps_fw(SWAPPED_EPS_FW) + engine_fw(b'PX2G-188K2-H'))

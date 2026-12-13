@@ -419,13 +419,13 @@ GAS_PRESSED_HOLD = 16
 # PX2D-188K2-H (78 min, route 1542a9aa677a0bcb/000001b6) and PXFG-188K2-C (route
 # 7c735af5fce56485/0000025d) with it. PX2G-188K2-F froze without the hold and is undriven with it.
 DENSO_PCM_PREFIXES = (b'PW8G-',)
-# The two PCM classes the race is offered on: Denso PW8G and the PX2 series (PX2G, PX2D, ...). Any other or unread
+# The PCM classes the race is offered on: PW67, Denso PW8G, the PX2 series (PX2G, PX2D, ...), and PXFG. Any other or unread
 # PCM runs alpha long by the radar teardown.
-RACE_PCM_PREFIXES = (b'PW8G-', b'PX2')
+RACE_PCM_PREFIXES = (b'PW67-', b'PW8G-', b'PX2', b'PXFG-')
 
 
 def race_pcm(engine_fw: list[bytes]) -> bool:
-  """Every engine part reads as PW8G-* or PX2*-*."""
+  """Every engine part reads as PW67-*, PW8G-*, PX2*-*, or PXFG-*."""
   return bool(engine_fw) and all(fw.startswith(RACE_PCM_PREFIXES) and fw[4:5] == b'-' for fw in engine_fw)
 
 

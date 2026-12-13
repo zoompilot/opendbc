@@ -414,9 +414,15 @@ class TestLongModeToggle:
     apply_long_mode(CP, {})
     assert CP.flags & MazdaFlags.RADAR_TEARDOWN
 
-  @pytest.mark.parametrize("pcm, hold", [(b'PW8G-188K2-A\x00\x00', False), (b'PX2G-188K2-H\x00\x00', True)])
+  @pytest.mark.parametrize("pcm, hold", [
+    (b'PW67-188K2-E\x00\x00', True),
+    (b'PW8G-188K2-A\x00\x00', False),
+    (b'PX2G-188K2-H\x00\x00', True),
+    (b'PXFG-188K2-C\x00\x00', True),
+  ])
   def test_race_holds_the_bus_unless_denso(self, pcm, hold):
     CP = car_params(alpha_long=True, car_fw=[pcm_fw(pcm)])
+    assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE
     assert bool(CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.PCM_HOLD) == hold
 
   def test_race_when_chosen(self):
@@ -428,20 +434,25 @@ class TestLongModeToggle:
     assert not CP.radarUnavailable
 
   @pytest.mark.parametrize("fw, offered", [
+    ([b'PW67-188K2-E\x00\x00'], True),
     ([b'PW8G-188K2-A\x00\x00'], True),  # Denso
     ([b'PX2G-188K2-H\x00\x00'], True),
     ([b'PX2D-188K2-H\x00\x00'], True),
-    ([b'PXFG-188K2-C\x00\x00'], False),
+    ([b'PXFG-188K2-C\x00\x00'], True),
     ([b'PX2-188K2\x00'], False),
     ([b'PW8G-188K2-A', b'PYFB-188K2-A'], False),  # every engine part must be one of the classes
     ([], False),  # unread
   ])
-  def test_race_offered_only_on_the_two_pcm_classes(self, fw, offered):
+  def test_race_offered_only_on_the_allowed_pcm_classes(self, fw, offered):
     assert race_pcm(fw) == offered
 
   def test_race_offered_from_the_engine_part_alone(self):
     # a CarParams cached by any earlier build: the settings show the radar method before the car starts
     CP = structs.CarParams(brand="mazda", alphaLongitudinalAvailable=True, carFw=[pcm_fw()])
+    assert race_offered(CP)
+    CP.carFw = [pcm_fw(b'PW67-188K2-E\x00\x00')]
+    assert race_offered(CP)
+    CP.carFw = [pcm_fw(b'PXFG-188K2-C\x00\x00')]
     assert race_offered(CP)
     CP.carFw = [pcm_fw(b'PYFB-188K2-A\x00\x00')]
     assert not race_offered(CP)
