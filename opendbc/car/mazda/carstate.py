@@ -45,6 +45,8 @@ MAIN_CAN_WITNESSES = {"PEDALS": ("ACC_ACTIVE", round(0.2 / DT_CTRL)), "ENGINE_DA
 
 # EPB.HOLD_STATE once the body ECU has taken the standstill hold
 HOLD_STATE_HOLDING = 3
+# MSG_05 (0x9E) IGNITION_STATE while the car is on. panda reads the same bits as ignitionCan.
+IGNITION_STATE_RUN = 6
 
 
 def body_holds(pt) -> bool:
@@ -99,6 +101,12 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # as CarStateZP.lkasArming, which keeps lateral reading disabled to the driver meanwhile.
     self.lkas_arming = False
     self.lkas_arming_frames = 0
+    # The car has reported key-off: 0x9E left the run state after this drive saw it. It changes
+    # 20-80 ms before ignitionCan drops and 115-185 ms before the powertrain messages time out, and
+    # 0x9E keeps sending afterwards, so it holds until the device goes offroad. The interface keeps
+    # canValid and canTimeout clear on it, so the shutdown raises no CAN fault.
+    self.key_off = False
+    self.ignition_run_seen = False
 
     self.distance_button = 0
     # The wheel's second distance button (farther). Upstream has one gapAdjustCruise type that
@@ -325,6 +333,13 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     frozen = self.race_stale_frames >= RACE_FREEZE_FRAMES
     self.race_lost_cause = "inhibit" if inhibit else "radarTaken" if taken else "frozen" if frozen else "none"
     return inhibit or taken or frozen
+
+  def update_key_off(self, cp) -> None:
+    # Before the first 0x9E frame the parser reads 0, which is not run: only trust a change of state.
+    ignition_state = cp.vl["MSG_05"]["IGNITION_STATE"]
+    if ignition_state == IGNITION_STATE_RUN:
+      self.ignition_run_seen = True
+    self.key_off = self.ignition_run_seen and ignition_state != IGNITION_STATE_RUN
 
   def update_lkas_arming(self, lkas_setting_invalid: bool) -> None:
     # Armed on the setting's return (self.lkas_setting_invalid is still last frame's) until the EPS
@@ -651,6 +666,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       *self.main_on_lkas_events(ret, btns),
     ]
 
+    self.update_key_off(cp)
     CarStateExt.update_ext(self, ret, ret_sp, can_parsers)
 
     return ret, ret_sp
@@ -664,6 +680,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       ("CLUSTER_DISPLAY", float("nan")),
       # A body without the standstill hold never sends it a hold state, so it never gates canValid.
       ("EPB", float("nan")),
+      # Read for key-off only; a body that does not send it just never reports one.
+      ("MSG_05", float("nan")),
     ]
     if radar_teardown(CP):
       # Do not require liveness for frames intentionally absent after radar teardown.

@@ -958,3 +958,49 @@ class TestGasPressed:
     CI = car_interface(alpha_long=True, teardown=True)
     assert self.run(CI, [[g] for g in [0, 4, 0, GAS_PRESSED_HOLD, GAS_PRESSED_ON + 1, 1, 0]]) == \
       [False, True, False, True, True, True, False]
+
+
+class TestKeyOff:
+  """key_off follows 0x9E leaving the run state, the car's own key-off (route 0000007d, D at standstill)."""
+
+  RUN = bytes.fromhex("d000a37000476f84")       # IGNITION_STATE 6
+  KEY_OFF = bytes.fromhex("5000007000000084")   # IGNITION_STATE 2, 80 ms before ignitionCan drops
+
+  def setup_method(self):
+    self.CI = car_interface(alpha_long=False)
+    self.frame = 0
+
+  def step(self, dat=None):
+    self.frame += 1
+    ret, _ = feed(self.CI, self.frame, *([(0x9E, dat, 0)] if dat is not None else []))
+    return ret
+
+  def test_run_then_key_off(self):
+    self.step(self.RUN)
+    assert not self.CI.CS.key_off
+    self.step(self.KEY_OFF)
+    assert self.CI.CS.key_off
+    # 0x9E keeps sending state 2 while everything else goes quiet, and holds it with nothing new
+    self.step(self.KEY_OFF)
+    self.step()
+    assert self.CI.CS.key_off
+
+  def test_back_to_run_clears_it(self):
+    self.step(self.RUN)
+    self.step(self.KEY_OFF)
+    self.step(self.RUN)
+    assert not self.CI.CS.key_off
+
+  def test_nothing_before_the_run_state_is_seen(self):
+    # the parser reads 0 before the first frame, and a drive that starts mid shutdown is not a key-off
+    self.step()
+    assert not self.CI.CS.key_off
+    self.step(self.KEY_OFF)
+    assert not self.CI.CS.key_off
+
+  def test_the_shutdown_raises_no_can_fault(self):
+    # only 0x9E is sent, so the parsers read invalid until the car reports key-off
+    assert not self.step(self.RUN).canValid
+    for _ in range(300):  # past the bus timeout
+      ret = self.step(self.KEY_OFF)
+      assert ret.canValid and not ret.canTimeout

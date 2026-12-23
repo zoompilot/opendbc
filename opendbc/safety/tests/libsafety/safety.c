@@ -130,6 +130,10 @@ bool get_ignition_can(void){
   return ignition_can;
 }
 
+bool get_ignition_can_off(void){
+  return ignition_can_off;
+}
+
 bool get_relay_malfunction(void){
   return safety.relay_malfunction;
 }
