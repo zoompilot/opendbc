@@ -34,10 +34,11 @@ class StockEcuState(StrEnum):
   RESTORING = "restoring"            # the default session is requested, stock traffic not back
   RESTORED = "restored"              # sustained stock traffic after the ordered hand-back
   FAILED = "failed"                  # a bounded attempt ended without the ECU answering
+  HANDED_BACK = "handedBack"         # longitudinal is the stock cruise's for the rest of the drive
 
 
 # States in which a SET/RES press engages as on a stock car: nothing to explain to the driver.
-ENGAGES_NORMALLY = frozenset({StockEcuState.NOT_NEEDED, StockEcuState.READY, StockEcuState.RESTORED})
+ENGAGES_NORMALLY = frozenset({StockEcuState.NOT_NEEDED, StockEcuState.READY, StockEcuState.RESTORED, StockEcuState.HANDED_BACK})
 
 # States in which nothing stock stands between openpilot longitudinal and the car. In any other
 # the car is a lateral-only one to the driver: no following distance to show or change.

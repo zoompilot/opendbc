@@ -850,10 +850,26 @@ BO_ 1715 EPS_ANGLE_STATUS: 8 XXX
  SG_ SHAPER_CLAMP m3 : 48|1@0+ (1,0) [0|1] "" XXX
  SG_ TRIM m4 : 39|16@0- (0.000244140625,0) [-8|7.999755859375] "deg" XXX
  SG_ TRIM_LEARN m4 : 48|1@0+ (1,0) [0|1] "" XXX
+ SG_ SET m4 : 52|4@0+ (1,0) [0|15] "" XXX
+ SG_ AUTH_LOST m4 : 53|1@0+ (1,0) [0|1] "" XXX
+ SG_ MOTOR_MODE m4 : 54|1@0+ (1,0) [0|1] "" XXX
+ SG_ SERVICE m4 : 55|1@0+ (1,0) [0|1] "" XXX
+ SG_ MEAS_HI m4 : 39|8@0- (1,0) [-128|127] "" XXX
+ SG_ MEAS_LO m4 : 47|8@0+ (1,0) [0|255] "" XXX
  SG_ SPD_BAD m5 : 39|1@0+ (1,0) [0|1] "" XXX
  SG_ SPD_SUBST m5 : 38|1@0+ (1,0) [0|1] "" XXX
  SG_ SPD_TARGET m5 : 35|10@0+ (0.5,0) [0|300] "kph" XXX
  SG_ SPD_USED m5 : 41|10@0+ (0.5,0) [0|300] "kph" XXX
+ SG_ AUTH_HELD m5 : 36|1@0+ (1,0) [0|1] "" XXX
+ SG_ LAW_SUSPECT m5 : 37|1@0+ (1,0) [0|1] "" XXX
+ SG_ SET_ID m6 : 39|8@0+ (1,0) [0|255] "" XXX
+ SG_ ENV_K m6 : 47|8@0+ (4,0) [0|1020] "" XXX
+ SG_ RAISED m6 : 48|1@0+ (1,0) [0|1] "" XXX
+ SG_ C6_OK m6 : 49|1@0+ (1,0) [0|1] "" XXX
+ SG_ ZONE m6 : 50|1@0+ (1,0) [0|1] "" XXX
+ SG_ TWIN m6 : 51|1@0+ (1,0) [0|1] "" XXX
+ SG_ REL_X m6 : 53|2@0+ (1,0) [0|3] "" XXX
+ SG_ RATE m6 : 54|1@0+ (1,0) [0|1] "" XXX
  SG_ CHECKSUM : 63|8@0+ (1,0) [0|255] "" XXX
 
 
@@ -884,7 +900,7 @@ CM_ BO_ 537 "EPS angle mode M1 feedback from EPS build 0x14 (revision 3.2, V5.2)
 CM_ BO_ 1715 "EPS angle mode M1 status, layout 4, on the same EPS tick as 1714, paged on PAGE: LOOP, MOTOR, LAW, LOOP, MOTOR, LAW, SPEED, IDENT (build 0x13); LOOP, MOTOR, LAW, TRIM, MOTOR, LAW, SPEED, IDENT (build 0x14); a run starts with one or more IDENT. CHECKSUM = ~(bytes 0-6 + 0x06 + 0xB3)";
 CM_ SG_ 1715 LAYOUT "telemetry layout, 4";
 CM_ SG_ 1715 COUNTER "same value as the 1714 of the same EPS tick";
-CM_ SG_ 1715 PAGE "0 IDENT, 1 LAW, 2 LOOP, 3 MOTOR, 4 TRIM (build 0x14 only; TBAR in layout 4 and before), 5 SPEED";
+CM_ SG_ 1715 PAGE "0 IDENT, 1 LAW, 2 LOOP, 3 MOTOR, 4 TRIM (build 0x14 on; TBAR in layout 4 and before), 5 SPEED, 6 LIMIT (build 0x16 only, in the TRIM slot on its sub-pages 3 and 5)";
 CM_ SG_ 1715 SLOT "torque slot written this tick, native EPS sign (opposite of 0x082), for logging only";
 CM_ SG_ 1715 BUILD "EPS angle firmware build, 0x0C = revision 2.6.x, 0x0B = revision 2.5.4, 0x0A = revision 2.5.3, 0x09 = revision 2.5.2, 0x08 = revision 2.5.1, 0x07 = revision 2.5 (0x06 = revision 2.4, 0x05 = revision 2.3, 0x04 = revision 2.2, 0x03 = revision 2.1, 0x02 = revision 2)";
 CM_ SG_ 1715 AT_LIMIT "layout 5: the EPS is at its torque limit (demand saturated outward, or the stall term filling the gap to the limit); layout 4 had AUTH_CLIP here, 0 since revision 2.8";
@@ -896,6 +912,21 @@ CM_ SG_ 1715 MOTOR "0xFFF850DE at cave entry, native EPS sign, output units";
 CM_ SG_ 1715 SHAPER_CLAMP "layout 4: the shaper is braking into, or sits on, the clamp edge (diagnostic only)";
 CM_ SG_ 1715 TRIM "build 0x14: the learned THETA trim, 0x082 minus the EPS raw angle, sign of 0x082, at most 1 deg either way";
 CM_ SG_ 1715 TRIM_LEARN "build 0x14: the tick that built this frame was a quiet learning tick (>= 55 km/h)";
+CM_ SG_ 1715 SET "build 0x15: the stock assist set 1..10 (0: its decode inconsistent); SET 11-15 makes bytes 4-5 a measurement page (MEAS_HI, MEAS_LO; 11 LAG_A, 12 OFF, 13 CONF, 14 LAG_F, 15 PASS) and TRIM is not sent on it";
+CM_ SG_ 1715 AUTH_LOST "build 0x15: the EPS's assist authority fell (ALLOWED under 2048 or limp), latched until full authority again";
+CM_ SG_ 1715 MOTOR_MODE "build 0x15: the motor control left its normal mode, latched to power-off";
+CM_ SG_ 1715 SERVICE "build 0x15: a diagnostic session, a service routine or a CCP connection this tick";
+CM_ SG_ 1715 MEAS_HI "build 0x15, SET 11-15: high byte of the measurement (LAG_A / LAG_F: the lag sample, 1/16 deg, -128 SAS invalid; OFF, CONF and PASS: high byte of the 16-bit value, PASS unsigned: TCNT_1 counts of 0.8 us since the main tick's start)";
+CM_ SG_ 1715 MEAS_LO "build 0x15, SET 11-15: low byte of the measurement (LAG_A: 0xFFF8431B, LAG_F: FINE_BAD 0xFFF8432E; OFF, CONF and PASS: low byte of the 16-bit value)";
+CM_ SG_ 1715 AUTH_HELD "build 0x15: AUTH_LOST was raised on a call that found the EPS armed or steering (a loss while moving)";
+CM_ SG_ 1715 SET_ID "build 0x16: the stock assist set the EPS decoded (0: its decode invalid)";
+CM_ SG_ 1715 ENV_K "build 0x16: the envelope's taper gain env_k, sent as env_k >> 2 (0: envelope off; 273 reads as 272)";
+CM_ SG_ 1715 RAISED "build 0x16: the raised ceiling and slew rows apply (qualified set, cal6 valid, set in its raise_mask)";
+CM_ SG_ 1715 C6_OK "build 0x16: the cal6 block passed its last scrub";
+CM_ SG_ 1715 ZONE "build 0x16: the envelope tapered outward output since the last LIMIT page";
+CM_ SG_ 1715 TWIN "build 0x16: the slew monitor's envelope twin refused a slot since the last LIMIT page (never in a correct build)";
+CM_ SG_ 1715 REL_X "build 0x16: the release tier, the release step is 8 + REL_X units a tick";
+CM_ SG_ 1715 RATE "build 0x16: |motor_w| above 1.5 x rate_row + 5 deg/s on this frame's tick";
 CM_ SG_ 1715 SPD_BAD "the EPS does not trust its speed this tick (0xFFF8A168): it gates to zero, reason 11";
 CM_ SG_ 1715 SPD_SUBST "SPD_BAD with the 100 km/h substitute in SPD_TARGET";
 CM_ SG_ 1715 SPD_TARGET "the EPS speed before its slew (0xFFF8A13A)";

@@ -8,13 +8,16 @@ import pytest
 
 from opendbc.car import structs
 from opendbc.car.car_helpers import get_car
+from opendbc.car.mazda.angle import Cause
 from opendbc.car.mazda.interface import CarInterface
 from opendbc.car.mazda.values import CAR, MazdaFlags, MazdaSafetyFlags
 from opendbc.sunnypilot.car.interfaces import car_fw_for_params
 from opendbc.sunnypilot.car.mazda.angle_mode import ANGLE_MODE_PARAM
+from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP
 
 ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
 STOCK_FW = b'KSD5-3210X-C-00' + b'\x00' * 9
+V6_FW = b'KSD5+3210X+D+00' + b'\x00' * 9
 FINGERPRINT = {0: {0x477: 8}, 1: {}, 2: {}}
 
 
@@ -91,3 +94,32 @@ def test_angle_car_params_delay():
                  str(CAR.MAZDA_CX5_2022), [{ANGLE_MODE_PARAM: "1"}])
   assert CI.CP.flags & MazdaFlags.ANGLE_EPS
   assert CI.CP.steerActuatorDelay == pytest.approx(angle.STEER_ACTUATOR_DELAY) == pytest.approx(0.18)
+
+
+# ---- V6 never steers by torque: a part number of its own, and with the switch off no steering at all ----
+
+def _car(eps, mode, platform=CAR.MAZDA_CX5_2022):
+  cached = structs.CarParams(carVin="JM3KF0000N0000000", carFw=_car_fw(eps))
+  return get_car(lambda wait_for_one=False: [[]], lambda msgs: None, lambda obd: None, False, False, cached, str(platform), [{ANGLE_MODE_PARAM: mode}])
+
+
+@pytest.mark.parametrize("platform", [CAR.MAZDA_CX5, CAR.MAZDA_CX5_2022])
+@pytest.mark.parametrize("mode,off", [("1", False), (True, False), ("0", True), (False, True), ("False", True)])
+def test_v6_is_the_angle_eps_whatever_the_switch_says(platform, mode, off):
+  CI = _car(V6_FW, mode, platform)
+  CP = CI.CP
+  assert CP.flags & MazdaFlags.ANGLE_EPS and CP.flags & MazdaFlags.ANGLE_EPS_V6 and not CP.dashcamOnly
+  assert CP.steerControlType == structs.CarParams.SteerControlType.angle
+  assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.ANGLE            # where the panda lets no torque request through
+  assert bool(CI.CP_SP.flags & MazdaFlagsSP.V6_ANGLE_MODE_OFF) is off
+  assert CI.CS.angle_fb.angle_mode_off is off and CI.CS.angle_fb.permanent_fault is off and CI.CS.angle_fb.v6_part is True
+  assert (CI.CS.angle_fb.cause == Cause.ANGLE_MODE_OFF) is off
+
+
+@pytest.mark.parametrize("mode", ["0", "1"])
+@pytest.mark.parametrize("eps", [ANGLE_FW, STOCK_FW])
+def test_the_other_epss_are_as_before(eps, mode):
+  CI = _car(eps, mode)
+  assert not CI.CP.flags & MazdaFlags.ANGLE_EPS_V6 and not CI.CP_SP.flags & MazdaFlagsSP.V6_ANGLE_MODE_OFF
+  assert bool(CI.CP.flags & MazdaFlags.ANGLE_EPS) is (eps == ANGLE_FW and mode == "1")
+  assert not CI.CS.angle_fb.angle_mode_off

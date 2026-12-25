@@ -31,7 +31,8 @@ LEGACY_FW_EPS = b'K319-3210X-B-00' + b'\x00' * 9
 UNLISTED_EPS_FW = b'KSD5-3210X-D-00' + b'\x00' * 9
 # KSD5-3210X-C with the in-EPS angle loop, and a modified image the port does not know
 ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
-UNKNOWN_MODIFIED_EPS_FW = b'KSD5+3210X+D+00' + b'\x00' * 9
+V6_FW = b'KSD5+3210X+D+00' + b'\x00' * 9
+UNKNOWN_MODIFIED_EPS_FW = b'KSD5+3210X+E+00' + b'\x00' * 9
 
 MIN_STEER_SPEED_STOCK_EPS = LKAS_LIMITS.DISABLE_SPEED * CV.KPH_TO_MS
 
@@ -143,7 +144,7 @@ class TestMazdaEps:
       assert CP.openpilotLongitudinalControl == alpha_long
 
   def test_the_angle_eps_in_torque_mode_is_the_stock_unit_it_was_built_from(self):
-    assert ANGLE_EPS_FW == {ANGLE_FW} and ANGLE_EPS_FW < STEER_TO_ZERO_EPS_FW
+    assert ANGLE_EPS_FW == {ANGLE_FW, V6_FW} and ANGLE_EPS_FW < STEER_TO_ZERO_EPS_FW
     assert FW_QUERY_CONFIG.fw_version_regex is not None and re.fullmatch(FW_QUERY_CONFIG.fw_version_regex, ANGLE_FW)
     for alpha_long in (False, True):
       fw = car_fw_for_params(eps_fw(ANGLE_FW), {ANGLE_MODE_PARAM: "0"})

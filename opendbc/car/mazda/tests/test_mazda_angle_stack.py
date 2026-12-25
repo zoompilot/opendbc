@@ -37,6 +37,7 @@ from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.sunnypilot.car.lateral_tune import get_steer_rail_schedule
 
 ANGLE_FW = b'KSD5+3210X+C+00' + b'\x00' * 9
+V6_FW = b'KSD5+3210X+D+00' + b'\x00' * 9
 
 
 def steer_frame(angle_01deg, ctr):
@@ -151,7 +152,7 @@ class AngleEpsCar(SimCar):
       self.ctr, page, self.page_ix = angle.CTR_RESTART, angle.Page.IDENT, 0
     else:
       self.ctr = angle.next_counter(self.ctr)
-      page = angle.PAGE_CYCLES.get(self.build, PAGE_SEQ)[self.page_ix % len(PAGE_SEQ)]
+      page = self.slot_page(angle.PAGE_CYCLES.get(self.build, PAGE_SEQ)[self.page_ix % len(PAGE_SEQ)])
       self.page_ix = (self.page_ix + 1) % len(PAGE_SEQ)
     armed = self.armed and not self.fault
     theta = int(round((self.theta_sign * self.wheel + self.theta_offset) * 16)) & 0xFFFF
@@ -187,6 +188,10 @@ class AngleEpsCar(SimCar):
   def page_payload(self, page):
     """Bytes 4-6 of the pages this stand-in does not model (LOOP, MOTOR)."""
     return [0, 0, 0]
+
+  def slot_page(self, page):
+    """The page sent in a cadence slot (V6's stand-in sends LIMIT on some TRIM slots)."""
+    return page
 
   def _eps_tick(self, msgs, tick):
     if self.stock_gate:
@@ -313,15 +318,16 @@ def car_control(lat_active, angle_deg):
   return cc.as_reader()
 
 
-def run(phases, v=20., sim=None, controlsd=False, pause=None):
+def run(phases, v=20., sim=None, controlsd=False, pause=None, fw=None):
   """phases: (name, frames, lat_active, desired(i) -> deg, sim setup(sim, i) or None). lat_active may be a
   function of the records so far (selfdrived's view: it sees the previous carState).
   controlsd: lat_active is what openpilot wants (cruise or MADS lateral engaged, which the panda follows), and
   CC.latActive is gated on it the way controlsd gates it: off on the previous carState's steerFaultTemporary or
   steerFaultPermanent, and at |vEgo| <= max(minSteerSpeed, 0.3) or standstill (steerAtStandstill False)."""
-  ci = stack_interface(CAR.MAZDA_CX5_2022, car_fw=eps_fw(ANGLE_FW))
-  assert ci.CP.flags & MazdaFlags.ANGLE_EPS
   sim = AngleEpsCar() if sim is None else sim
+  # the part number that goes with the build the EPS names, unless a test gives another
+  ci = stack_interface(CAR.MAZDA_CX5_2022, car_fw=eps_fw(fw or (V6_FW if sim.build == angle.V6_BUILD else ANGLE_FW)))
+  assert ci.CP.flags & MazdaFlags.ANGLE_EPS
   sim.state.update(v=v, gear=D, brake=False, armed=True)
   safety = libsafety_py.libsafety
   safety.set_current_safety_param_sp(0)
@@ -550,12 +556,12 @@ class TestAngleStack:
     effective = 4 * round(share * ceiling / 4)   # LKAS_EFFECTIVE's resolution
 
     def eps(sim, i):
-      sim.eps_effective = effective
+      sim.eps_effective = effective if sim.drive else 0.   # torque before anyone asks is a fault (unasked_torque.py)
     recs = run([("idle", 100, False, lambda i: 0., eps), ("engaged", 300, True, lambda i: 0., eps)], v=v)
     rail = float(np.interp(v, *get_steer_rail_schedule(stack_interface(CAR.MAZDA_CX5_2022, car_fw=eps_fw(ANGLE_FW)).CP)))
     drive = [r for r in recs if r["mode"] == angle.MODE_DRIVE]
     assert len(drive) > 100
-    assert all(r["torque"] / rail == pytest.approx(effective / ceiling, abs=0.01) for r in drive)
+    assert all(r["torque"] / rail == pytest.approx(effective / ceiling, abs=0.01) for r in drive[3:])      # the EPS answers the first of them
     assert all(r["torque"] == 0. for r in recs if r["mode"] == angle.MODE_STANDBY)
 
 
@@ -904,7 +910,13 @@ class TestStopAndGo:
         s.state["v"] = min(s.state["v"], 5.)
     sim, recs = stop_and_go(seeded(seed_n), pull_setup=hold)
     pull = phase(recs, "pull")
-    assert any(r["v_ego"] >= 12. * 0.44704 and not r["eps_drive"] for r in pull)
+    if seed_n != 25:
+      assert any(r["v_ego"] >= 12. * 0.44704 and not r["eps_drive"] for r in pull)
+    else:
+      # revision 3.3 H1 (hold 2): with the 0.1 s seed the EPS steers again before the car reaches the alert speed (it did
+      # 3 frames after it with hold 5), so the road-speed part of the scenario no longer happens; old assertion above
+      first = next(r for r in pull[800:] if r["mode"] == angle.MODE_DRIVE)
+      assert first["v_ego"] < 12. * 0.44704 and not any(r["v_ego"] >= 12. * 0.44704 and not r["eps_drive"] for r in pull)
     assert not any(r["fault_temp"] or r["fault_perm"] for r in recs)
     assert any(r["mode"] == angle.MODE_DRIVE for r in pull[800:])
 
@@ -1100,9 +1112,12 @@ class TestHandsOnWiring:
 class TestListedPairs:
   @pytest.mark.parametrize("build,cal_id", [(0x0A, 0xF272), (0x0C, 0x7D80), (0x0C, 0xDAA2), (0x0D, 0x1598), (0x0D, 0x4DA6),
                                             (0x0E, angle.CAL_ID), (0x0F, angle.CAL_ID), (0x10, angle.CAL_ID), (0x11, angle.CAL_ID), (0x12, angle.CAL_ID),
-                                            (0x10, 0x13B7), (0x11, 0x13B7), (0x12, 0x13B7), (0x15, angle.CAL_ID), (0x15, 0x1598),
+                                            (0x10, 0x13B7), (0x11, 0x13B7), (0x12, 0x13B7), (0x17, angle.CAL_ID), (0x17, 0x1598),
                                             (angle.BUILD_ID, 0x6073), (angle.BUILD_ID, 0x1598), (angle.BUILD_ID, angle.CAL_ID ^ 1),
-                                            (0x13, 0x13B7), (0x13, angle.CAL_ID ^ 1)])
+                                            (angle.BUILD_ID, angle.CAL_ID_R9C), (angle.BUILD_ID, angle.CAL_ID_R9G), (0x15, angle.CAL_ID),
+                                            (0x14, angle.CAL_ID), (0x13, angle.CAL_ID), (angle.BUILD_ID, 0x16A2),
+                                            (angle.BUILD_ID, 0x00C9),
+                                            (0x13, 0x13B7), (0x13, angle.CAL_ID_R9C ^ 1)])
   def test_wrong_or_unknown_pair_never_drives(self, build, cal_id):
     # every older firmware (no longer driven: eps_flash updates it), a newer build, a listed build with any other
     # calibration: STANDBY only, a permanent fault the driver sees (the alert names which side to update), for good
@@ -1144,6 +1159,11 @@ class ThinEpsCar(AngleEpsCar):
     self.dropping = False
     self.closings_lost = 0
 
+  def as_v53(self):
+    """V5.3's build: there a TRACK_FAULT comes back by itself. On V6 it does not (angle.V6_TRACK_FAULT_IS_SUSPECT)."""
+    self.build, self.cal_id = angle.V53_BUILD, angle.CAL_ID_R9G
+    return self
+
   def react(self, sends, allowed):
     gated = self.armed and not self.drive and not self.fault and abs(self.start_gap) > self.START_TOL
     super().react(sends, allowed)
@@ -1181,7 +1201,12 @@ class ThinEpsCar(AngleEpsCar):
   def _send(self, msgs, tick, closing):
     if not self.in_run:
       self.dropping = False
+    # the wire THETA carries the gap the run-start gate judges (|THETA - 0x082|; 0x082 is the wheel here), so the host's
+    # agreement check on it (revision 3.3 H2, the accept fault clearing itself) sees what the gate sees
+    offset = self.theta_offset
+    self.theta_offset = offset + self.start_gap
     super()._send(msgs, tick, closing)
+    self.theta_offset = offset
     if self.lose_closing and (closing or self.dropping):
       # the run's closing frame pair is lost on the bus, and the rest of the run with it (stock's fade frames): the last
       # 0x6B2 seen says ARMED, then silence
@@ -1222,8 +1247,8 @@ class TestThinPath:
     assert k <= 30, k
     assert not any(r["fault_temp"] for r in recs)
 
-  def _steer_then(self, setup, n=600, controlsd=True, plan=3.):
-    sim = ThinEpsCar()
+  def _steer_then(self, setup, n=600, controlsd=True, plan=3., sim=None):
+    sim = sim or ThinEpsCar()
     recs = run([("steer", 200, True, lambda i: plan, None), ("event", n, True, lambda i: plan, setup)], v=self.V, sim=sim,
                controlsd=controlsd)
     assert all(r["mode"] == angle.MODE_DRIVE for r in phase(recs, "steer")[100:])
@@ -1235,7 +1260,7 @@ class TestThinPath:
     def setup(s, i):
       if i == 10:
         s.fault_reason, s.inject_fault = Reason.TRACK_FAULT, True
-    recs, sim = self._steer_then(setup)
+    recs, sim = self._steer_then(setup, sim=ThinEpsCar().as_v53())
     trip = next(r["i"] for r in recs if r["fault_temp"])
     assert trip <= 13 and recs[trip]["fault_cause"] == angle.Cause.EPS_FAULT
     assert recs[trip + 1]["mode"] == angle.MODE_STANDBY
@@ -1403,7 +1428,7 @@ class TestThinPath:
     # the wheel never follows: the EPS's self-check trips (1.0 s), STANDBY clears the first trip, DRIVE again after
     # EPS_FAULT_HOLD_S, the second trip; that one the EPS holds through STANDBY until power-off. Exactly 2 trips, then
     # steerFaultPermanent within TRACK_FAULT_STANDBY_S, and no DRIVE asked again: no cycling
-    sim = ThinEpsCar()
+    sim = ThinEpsCar().as_v53()
 
     def setup(s, i):
       s.stuck = i >= 10
@@ -1438,7 +1463,7 @@ class TestThinPath:
     # |target - wheel| over the band, then the EPS ends steering with TRACK_FAULT (not injected by the test); this side
     # shows steerFaultTemporary at once, STANDBY clears the latch, DRIVE again after EPS_FAULT_HOLD_S (1.0 s) once the
     # wheel follows again
-    sim = ThinEpsCar()
+    sim = ThinEpsCar().as_v53()
 
     def setup(s, i):
       s.stuck = 10 <= i < 300

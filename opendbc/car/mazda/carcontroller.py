@@ -355,16 +355,22 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
     t+320.9). So through an override the request is the plan's, as the radar's is, but braking no
     harder than the radar's and not at all while it does not brake, as the panda enforces
     (mazda_race.h, mazda_race_build): stock's envelope on any PCM.
+
+    The dash keeps the radar's own lead. openpilot's went out as a copy behind each radar CRZ_CTRL until
+    2026-12-22 and blinked: the frame has no counter to race, and the cluster takes whichever came last.
     """
     # The panda times its bus hold to where this PCM reads the radar's frame, and measures that at the start of
     # every drive: stopped with the cruise off, a few seconds (card sets both flags off the panda's own report).
     # A car with no read from an earlier drive to race on meanwhile leaves longitudinal to the radar until then:
     # a race timed to the wrong read is lost, and a lost race is a cruise fault.
+    # A car whose race failed its trial keeps the radar's cruise for the rest of the drive (CarControlSP.raceOff,
+    # which card sets with the read requests cleared): to the driver and the UI, longitudinal handed back.
     read_needed = CC_SP.raceReadNeeded
-    self.race_ecu_state = StockEcuState.NOT_NEEDED if not read_needed else \
+    self.race_ecu_state = StockEcuState.HANDED_BACK if CC_SP.raceOff else \
+                          StockEcuState.NOT_NEEDED if not read_needed else \
                           StockEcuState.STOCK_CRUISE_ON if CS.radar_acc_active else \
                           StockEcuState.STARTING if CS.out.standstill else StockEcuState.PARK_TO_TAKE_OVER
-    long_active = CC.enabled and CS.radar_acc_active and not read_needed  # engaged, through a gas override too
+    long_active = CC.enabled and CS.radar_acc_active and not read_needed and not CC_SP.raceOff  # engaged, through a gas override too
     accel_req = CC.actuators.accel
     if CC.cruiseControl.override:
       accel_req = max(CC_SP.zoompilot.planAccel, min(CS.radar_accel, 0.))
@@ -393,9 +399,6 @@ class CarController(CarControllerBase, IntelligentCruiseButtonManagementInterfac
       self.accel_last = accel
 
     can_sends = []
-    lead_shown = self.lead_icon.update(CC.hudControl.leadVisible)
-    if self.radar_race and self.frame % CarControllerParams.LEAD_STEP == 0:
-      can_sends.append(mazdacan.create_lead_request(self.packer, lead_shown))
     if long_active and self.frame % CarControllerParams.LONG_STEP == 0:
       # Under the radar's hold the panda takes our accel only with our stop bits beside it (mazda_race_build).
       can_sends.append(mazdacan.create_accel_request(self.packer, self.long_counter, accel,

@@ -3,10 +3,13 @@ from collections import deque
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, DT_CTRL, create_button_events, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.carlog import carlog
 from opendbc.car.interfaces import CarStateBase
-from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, AngleFeedback, Cause, HandsOn
+from opendbc.car.mazda.angle import MARKER, MODE_DRIVE, SELF_CLEARING_CAUSES, V6_BUILD, AngleFeedback, Cause, HandsOn
+from opendbc.car.mazda.angle_v6 import LawWarning, LawWatch, LimitWatch
 from opendbc.car.mazda.coast import CoastModel
 from opendbc.car.mazda.radar_session import RadarSessionManager
+from opendbc.car.mazda.unasked_torque import LKAS_EFFECTIVE_MAX, LKAS_EFFECTIVE_MAX_V6, UnaskedTorque
 from opendbc.car.mazda.values import DBC, GAS_PRESSED_HOLD, GAS_PRESSED_ON, LKAS_LIMITS, CarControllerParams, MazdaFlags, radar_race, \
   radar_teardown
 from opendbc.sunnypilot.car.mazda.carstate_ext import CarStateExt
@@ -20,6 +23,7 @@ LKAS_REARM_FRAMES = round(CarControllerParams.LKAS_REARM_T / DT_CTRL)
 LKAS_REARM_FAULT_FRAMES = round(CarControllerParams.LKAS_REARM_FAULT_T / DT_CTRL)
 # The angle EPS could not be put in DRIVE for this long while lateral is active: steerFaultTemporary
 ANGLE_UNAVAILABLE_ALERT_FRAMES = round(CarControllerParams.ANGLE_UNAVAILABLE_ALERT_T / DT_CTRL)
+ANGLE_FIRST_LATCH_ALERT_FRAMES = round(CarControllerParams.ANGLE_FIRST_LATCH_ALERT_T / DT_CTRL)
 ANGLE_SELF_CLEARING_FRAMES = round(CarControllerParams.ANGLE_SELF_CLEARING_T / DT_CTRL)
 ANGLE_STOCK_GATE_FRAMES = round(CarControllerParams.ANGLE_STOCK_GATE_T / DT_CTRL)
 ANGLE_STOCK_OVERRIDE_FRAMES = round(CarControllerParams.ANGLE_STOCK_OVERRIDE_T / DT_CTRL)
@@ -174,6 +178,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     # panda refused, and how long the controller has wanted DRIVE and could not send it.
     self.angle_eps = bool(CP.flags & MazdaFlags.ANGLE_EPS)
     self.angle_fb = AngleFeedback()
+    if self.angle_eps:
+      self.angle_fb.v6_part = bool(CP.flags & MazdaFlags.ANGLE_EPS_V6)
+      self.angle_fb.angle_mode_off = bool(CP_SP.flags & MazdaFlagsSP.V6_ANGLE_MODE_OFF)
+    self.angle_watch = LimitWatch()   # V6's log-only checks (angle_v6.py): nothing here reads it
+    self.angle_law = LawWatch()       # V6: how the driver is told of a suspect steering law
+    self.angle_law_warning = LawWarning.OFF
+    self.unasked_torque = UnaskedTorque()   # the EPS steering on its own, openpilot engaged or not
+    self.angle_asked = False                # a 0x243 that asks for torque reached the EPS in the latest CAN batch (interface)
     self.angle_hands_on = HandsOn()
     self.angle_drive_rejected = 0
     self.angle_unavailable_frames = 0
@@ -444,7 +456,17 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.sas_deg = ret.steeringAngleDeg
       self.angle_fb.update(speed_kph=self.eps_speed * CV.MS_TO_KPH)
       self.angle_at_limit = self.angle_fb.at_limit
+      self.unasked_torque.most = LKAS_EFFECTIVE_MAX_V6 if (self.angle_fb.build or 0) >= V6_BUILD else LKAS_EFFECTIVE_MAX
+      self.unasked_torque.update(self.angle_fb.now_ns, self.angle_asked, cp.vl_all["STEER_RATE"]["LKAS_EFFECTIVE"])
+      if self.unasked_torque.seen and not self.angle_fb.unasked_torque:
+        carlog.error({"event": "mazdaAngleEpsUnaskedTorque", "counts": self.lkas_effective, "v_ego": ret.vEgoRaw})
+      self.angle_fb.unasked_torque = self.unasked_torque.seen
+      # not once the EPS has ended steering itself (law_fault): there is nothing left to press CANCEL for
+      suspect = self.angle_fb.law_suspect and not self.angle_fb.law_fault
+      self.angle_law_warning = self.angle_law.update(suspect, ret.steeringTorque, ret.steeringAngleDeg)
       self.angle_fb.offset_check(self.sas_deg)
+      self.angle_watch.update(self.angle_fb, ret.vEgoRaw, ret.steeringAngleDeg, ret.steeringPressed or hands_on,
+                              self.lkas_effective)
 
     if not self.CP.flags & MazdaFlags.STEER_TO_ZERO_EPS:
       # LKAS is enabled at 52kph going up and disabled at 45kph going down
@@ -582,11 +604,21 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       # and the driver's sustained hand, which lets a run-start refusal wait (angle.ENGAGE_ACCEPT_S)
       self.angle_fb.hands_on = hands_on
       self.angle_fb.set_stream_expected(owned and stock_gate_open)
+      # item I's lost-authority wait (angle.AUTH_WAIT_S) counts only while the stream is expected
+      self.angle_fb.auth_tick(owned and stock_gate_open)
       # A latched EPS fault (FAULT, or REASON 15 TRACK_FAULT: the EPS ended steering itself), a refused run start or a
       # telemetry timeout. At once and at any speed; it clears when the check does.
       monitor = self.angle_fb.monitor_blocked
-      angle_fault = ((self.angle_unavailable_frames >= ANGLE_UNAVAILABLE_ALERT_FRAMES and
-                      ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED) or monitor)
+      # the first reference of the host process gets ANGLE_FIRST_LATCH_ALERT_T, once: a wait that runs out into the alert
+      # spends it (first_latch_spent) and later ones get ANGLE_UNAVAILABLE_ALERT_T; a wait that changes cause keeps its frames
+      # and falls back to ANGLE_UNAVAILABLE_ALERT_T
+      first_latch = self.angle_fb.first_latch_wait
+      alert = ANGLE_FIRST_LATCH_ALERT_FRAMES if first_latch else ANGLE_UNAVAILABLE_ALERT_FRAMES
+      unavailable = (self.angle_unavailable_frames >= alert and
+                     ret.vEgoRaw >= CarControllerParams.ANGLE_UNAVAILABLE_ALERT_MIN_SPEED)
+      if unavailable and first_latch:
+        self.angle_fb.first_latch_spent = True
+      angle_fault = unavailable or monitor
       ret.steerFaultTemporary |= angle_fault
       self.angle_fault_cause = self.angle_fb.cause if angle_fault else Cause.NONE
       self.angle_fault_self_clearing = (angle_fault and not other_fault and not monitor and

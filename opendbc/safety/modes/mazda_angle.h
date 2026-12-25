@@ -11,9 +11,10 @@
 #define MAZDA_WHEEL_SPEEDS  0x215U  // the angle configs' second speed source
 // The angle EPS's fast feedback, by build (the IDENT page's BUILD): revision 3.2 (MAZDA_ANGLE_BUILD) sends it on 0x219, a
 // standard ID below the radar race's holds (base 0x21A) and their backlog, which kept 0x6B2 off the bus for 40-50 ms;
-// 3.1 (MAZDA_ANGLE_BUILD_PREV) on 0x6B2. Same layout and checksum rule (the checksum covers the ID). A frame on the other
-// build's ID counts for nothing once an IDENT page names the build.
-#define MAZDA_ANGLE_FB      0x219U  // the angle EPS's feedback, build MAZDA_ANGLE_BUILD
+// 3.1 (MAZDA_ANGLE_BUILD_PREV) on 0x6B2, 3.3 (MAZDA_ANGLE_BUILD) and V6 (MAZDA_ANGLE_BUILD_V6) on 0x219 as 3.2. Same
+// layout and checksum rule (the checksum covers the ID). A frame on the other build's ID counts for nothing once an IDENT
+// page names the build.
+#define MAZDA_ANGLE_FB      0x219U  // the angle EPS's feedback, builds MAZDA_ANGLE_BUILD_V6, _BUILD and _BUILD_V52
 #define MAZDA_ANGLE_FB_PREV 0x6B2U  // the angle EPS's feedback, build MAZDA_ANGLE_BUILD_PREV
 #define MAZDA_ANGLE_STATUS  0x6B3U  // the angle EPS's layout, build and loop status, paged
 
@@ -42,7 +43,11 @@
 // Telemetry layout 5: 0x6B3 LAYOUT on every frame, BUILD and CAL_ID on page IDENT (mazda_angle_firmware_known)
 #define MAZDA_ANGLE_LAYOUT       0x5U
 #define MAZDA_ANGLE_PAGE_IDENT   0U
-#define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 6-7 do not exist in layout 5
+#define MAZDA_ANGLE_PAGE_LAST    5U      // SPEED; 7 does not exist in layout 5
+// V6's LIMIT page (MAZDA_ANGLE_BUILD_V6, on two of the TRIM slot's eight sub-pages): a status frame from a V6 run, or from a
+// run no IDENT page has named yet (one joined late; its IDENT decides), as the controller's cadence check (angle.py
+// BUILD_PAGES, PAGES_ANY_BUILD). From a build before V6 it is a firmware this mode does not speak. Nothing here reads it.
+#define MAZDA_ANGLE_PAGE_LIMIT   6U
 #define MAZDA_ANGLE_RATE_MAX     25      // 0.1 deg per frame: 250 deg/s at 100 Hz, on top of the vehicle model
 // Both counters: 0 on the first frame of a run, then 1..15 with next(c) = c % 15 + 1. A 0x6B2 counts
 // as fresh only as the second frame of an unbroken sequence or later; counter 0 counts as the first.
@@ -59,15 +64,26 @@
 // frame already ends DRIVE; the latch keeps it out even if a later frame says otherwise.
 #define MAZDA_ANGLE_REASON_CAL_INVALID 10U
 
-// The EPS firmware DRIVE is allowed with, as the (BUILD, CAL_ID) pair from the IDENT page (car/mazda/angle.py BUILD_ID /
-// BUILDS / CAL_ID, checked by test). CAL_ID is the calibration block's CRC, so the pair pins the code and the tune; any
-// other build or block is refused. Every car runs the current firmware (owner, 2026-12-11), 0x14 (revision 3.2) with
-// cal_target_r9c; 0x13 (revision 3.1) with the same block is listed too while cars move to it (3.2 moves the fast
-// feedback frame's ID and adds the THETA trim page; same layout and calibration, and nothing here reads THETA). Every
-// earlier build (0x10 to 0x12) is refused; the v4 bridge (0x11) was removed on 2026-12-16.
-#define MAZDA_ANGLE_BUILD       0x14U
+// The EPS firmware DRIVE is allowed with, as the (BUILD, CAL_ID) pairs from the IDENT page (car/mazda/angle.py
+// FIRMWARES, checked by test). CAL_ID is the calibration block's CRC: the pair pins the tune, and the code only as far as
+// each image that is built has a CAL_ID of its own (the builder's register sees to it); any other
+// build, block or pairing is refused. 0x15 (revision 3.3) with cal_target_r9g; 0x14 (revision 3.2) and 0x13 (revision 3.1)
+// with cal_target_r9c while cars move to it (3.2 moves the fast feedback frame's ID and adds the THETA trim page; 3.3 adds
+// stand-downs it reports as a stock inhibit with ARMED 0, and its calibration gains a second block that its CAL_ID covers;
+// no limit here changes, and nothing here reads THETA). Every earlier build (0x10 to 0x12) is refused; the v4 bridge
+// (0x11) was removed on 2026-12-16.
+#define MAZDA_ANGLE_BUILD       0x15U
+#define MAZDA_ANGLE_BUILD_V52   0x14U
 #define MAZDA_ANGLE_BUILD_PREV  0x13U
-#define MAZDA_ANGLE_CAL_ID      0xFA90U  // cal_target_r9c, calibration v12
+// cal_target_r9g's CAL_ID (calibration v12 and the 3.3 block, set_mask 0x7FE), with MAZDA_ANGLE_BUILD: the V5.3 freeze's
+// value, angle.py CAL_ID_R9G
+#define MAZDA_ANGLE_CAL_ID      0x6ADBU
+#define MAZDA_ANGLE_CAL_ID_R9C  0xFA90U  // cal_target_r9c, calibration v12, with MAZDA_ANGLE_BUILD_V52 and _PREV
+// V6 keeps 3.3's wire, IDs, page cadence and stand-downs; only the EPS's torque envelope changes, so no limit here does.
+// Each of its images has its own CAL_ID; only the one for a car is listed here, with MAZDA_ANGLE_BUILD_V6
+// (angle.py CAL_IDS_V6): the first raised one. Its stock-authority images are proof fixtures and are refused.
+#define MAZDA_ANGLE_BUILD_V6    0x16U
+#define MAZDA_ANGLE_CAL_IDS_V6  {0x1A15U}
 
 // 0x082 checksum (byte 4) over the 15-bit angle and the counter, matched on every frame of a drive
 static bool mazda_steer_checksum_valid(const CANPacket_t *msg) {
@@ -104,9 +120,23 @@ static void mazda_angle_fb_restart(uint32_t addr) {
   safety.mazda_angle_fb_counter_seen = false;
 }
 
+// one of V6's images (MAZDA_ANGLE_CAL_IDS_V6)
+static bool mazda_angle_cal_v6_known(uint16_t cal_id) {
+  static const uint16_t cal_ids[] = MAZDA_ANGLE_CAL_IDS_V6;
+  bool known = false;
+  for (int i = 0; i < SAFETY_ARRAY_LEN(cal_ids); i++) {
+    if (cal_ids[i] == cal_id) {
+      known = true;
+    }
+  }
+  return known;
+}
+
 static bool mazda_angle_firmware_known(uint8_t layout, uint8_t build, uint16_t cal_id) {
-  return (layout == MAZDA_ANGLE_LAYOUT) && ((build == MAZDA_ANGLE_BUILD) || (build == MAZDA_ANGLE_BUILD_PREV)) &&
-         (cal_id == MAZDA_ANGLE_CAL_ID);
+  const bool v6 = (build == MAZDA_ANGLE_BUILD_V6) && mazda_angle_cal_v6_known(cal_id);
+  const bool r9g = (build == MAZDA_ANGLE_BUILD) && (cal_id == MAZDA_ANGLE_CAL_ID);
+  const bool r9c = ((build == MAZDA_ANGLE_BUILD_V52) || (build == MAZDA_ANGLE_BUILD_PREV)) && (cal_id == MAZDA_ANGLE_CAL_ID_R9C);
+  return (layout == MAZDA_ANGLE_LAYOUT) && (v6 || r9g || r9c);
 }
 
 // The angle EPS's telemetry. Not an rx check: it exists only while the EPS is in angle mode on the
@@ -184,6 +214,8 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
       // LAYOUT on every frame, a page layout 5 has, the known (build, calibration) pair on IDENT, and a run that
       // starts on IDENT
       bool status_ok = (layout == MAZDA_ANGLE_LAYOUT) && (page <= MAZDA_ANGLE_PAGE_LAST);
+      const bool v6_run = (safety.mazda_angle_build == 0U) || (safety.mazda_angle_build == MAZDA_ANGLE_BUILD_V6);
+      status_ok = status_ok || ((layout == MAZDA_ANGLE_LAYOUT) && (page == MAZDA_ANGLE_PAGE_LIMIT) && v6_run);
       if (ident) {
         const uint16_t cal_id = (uint16_t)GET_BYTES_BE(msg, 5, 2);
         status_ok = status_ok && mazda_angle_firmware_known(layout, msg->data[4], cal_id);
@@ -194,6 +226,7 @@ static void mazda_angle_rx_unchecked(const CANPacket_t *msg) {
         safety.mazda_angle_build_bad = true;
       } else if (ident) {
         safety.mazda_angle_build_ok = true;
+        safety.mazda_angle_build = msg->data[4];
         safety.mazda_angle_fb_want = mazda_angle_fb_addr_of(msg->data[4]);
         if (safety.mazda_angle_fb_addr != safety.mazda_angle_fb_want) {
           mazda_angle_fb_restart(0U);

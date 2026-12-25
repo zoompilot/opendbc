@@ -108,10 +108,11 @@ An answer moves the hold when nothing was known, when it is the read in use, whe
 it is one of the four reads a Mitsubishi PCM can have. Any other answer is reported and waits for a second stop to agree.
 A read the radar's own frame covers cannot be placed by a late frame, on either side of it. When the echo followed ours
 everywhere else and exactly one of the four reads is in that stretch, that read is the answer; with none, the stretch is
-held for as it is. A PCM whose answers move with the radar's frame checks every frame and is not held for, and stays so.
+held for as it is. Such an answer is a guess: it does not move the hold off a read that a stop of the same drive bounded,
+and the first bounded answer replaces it when nothing else agreed with it. A PCM whose answers move with the radar's frame checks every frame and is not held for, and stays so.
 These are panda rules (`race_cal.h`), tested in panda's `tests/test_race_cal.py`
 (`test_ours_is_never_pending_as_the_radars_next_frame_starts`, `test_a_read_at_the_radars_frame_is_the_slots_read_there`,
-`test_one_answer_off_the_slots_reads_moves_no_hold`). They decide when a measuring frame is sent and where the hold is;
+`test_one_answer_off_the_slots_reads_moves_no_hold`, `test_a_guess_never_moves_the_hold_off_a_read_that_was_bounded`). They decide when a measuring frame is sent and where the hold is;
 what a race frame holds is safety's, as above.
 
 Until the read is measured, or handed over from an earlier drive (request 0xad, which only places the hold), openpilot

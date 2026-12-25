@@ -34,7 +34,7 @@
 // ignored.
 // Parked calibration of the race (openpilot's raceprobed, the Radar race test in Developer settings): the
 // race runs only while the radar's ACC is off and the car is stopped, where the PCM ignores the accel, and
-// the panda takes probe overrides. No car interface sets it.
+// never holds the bus. No car interface sets it.
 #define MAZDA_PARAM_RACE_PROBE 32U
 // The angle EPS (mazda_angle.h, MazdaSafetyFlags.ANGLE): 0x243 carries M1 angle frames only.
 #define MAZDA_PARAM_ANGLE 64U

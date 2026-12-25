@@ -22,4 +22,6 @@ class MazdaFlagsSP(IntFlag):
   # samples, zero residual, zoompilot/opendbc#7); NA and non-Oceania export clusters show the
   # CAN value exactly. Keyed on the Oceania WMI, so cruiseState.speedCluster is the dash number.
   OCEANIA_CLUSTER = 2
+  # The angle EPS V6 with angle mode switched off: set up as in angle mode, and carstate withholds steering (angle_mode.py).
+  V6_ANGLE_MODE_OFF = 32
   # (4 was the angle EPS's plan-lead switch, 8 and 16 the older firmwares' low-speed hold and roll boost switches.)

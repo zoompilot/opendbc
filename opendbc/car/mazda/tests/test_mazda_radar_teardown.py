@@ -12,14 +12,15 @@ controller puts on both sides of the harness.
 import pytest
 
 from opendbc.can import CANParser
-from opendbc.car import Bus, DT_CTRL, structs
+from opendbc.car import Bus, DT_CTRL
 from opendbc.car.mazda import mazdacan
 from opendbc.car.mazda.carstate import CarState
-from opendbc.car.mazda.tests.conftest import (CRZ_CTRL, CRZ_INFO, DBC_NAME, RADAR_STATIC, car_interface, car_params, frames, packer, pcm_fw,
+from opendbc.car.mazda.tests.conftest import (CRZ_CTRL, CRZ_INFO, DBC_NAME, RADAR_STATIC, car_interface, car_params, eps_fw, frames, packer, pcm_fw,
+                                              set_up_car,
                                               parse_frame, step, step_teardown)
-from opendbc.car.mazda.values import CarControllerParams, MazdaFlags, MazdaSafetyFlags, race_pcm
-from opendbc.sunnypilot.car.mazda.long_mode import RADAR_MODE_PARAM, RADAR_MODE_RACE, apply_long_mode, race_chosen, race_offered, \
-  race_verified
+from opendbc.car.mazda.values import CAR, DBC, RACE_PLATFORMS, STEER_TO_ZERO_EPS_FW, CarControllerParams, MazdaFlags, MazdaSafetyFlags
+from opendbc.sunnypilot.car.mazda.long_mode import HOLD_KEPT, HOLD_PARAM, HOLD_RACE_FAILED, RADAR_MODE_PARAM, RADAR_MODE_RACE, STOCK_CRUISE_PARAM, \
+  LongOffer, apply_long_mode, car_long_offer
 from opendbc.sunnypilot.car.stock_ecu import StockEcuState
 
 MAIN_OFF_DEBOUNCE_SAMPLES = CarControllerParams.MAIN_OFF_DEBOUNCE_SAMPLES
@@ -402,72 +403,56 @@ class TestMainOffDebounce:
     assert samples == MAIN_OFF_DEBOUNCE_SAMPLES
 
 
+def offer(CP, alpha_long=True, **settings) -> LongOffer:
+  return car_long_offer(CP, settings.get, alpha_long)
+
+
 class TestLongModeToggle:
-  """The driver's choice, read at car start: the teardown is the default and stock longitudinal never changes."""
+  """Under alpha long the driver's choice, read at car start: the teardown is the default and stock longitudinal
+  never changes."""
 
   @pytest.mark.parametrize("value, race", [(None, False), (0, False), (1, True), ("1", True), ("0", False), (2, False), ("x", False)])
   def test_param_values(self, value, race):
-    assert race_chosen({} if value is None else {RADAR_MODE_PARAM: value}) == race
+    CP = car_params(alpha_long=True)
+    assert offer(CP, **{HOLD_PARAM: HOLD_KEPT} | ({} if value is None else {RADAR_MODE_PARAM: value})).race == race
 
   def test_teardown_by_default(self):
     # the interface builds the teardown; only a chosen race changes it
     CP = car_params(alpha_long=True, teardown=True)
-    apply_long_mode(CP, {})
+    apply_long_mode(CP, {HOLD_PARAM: HOLD_KEPT})
     assert CP.flags & MazdaFlags.RADAR_TEARDOWN
 
   def test_race_when_chosen(self):
     CP = car_params(alpha_long=True)
-    apply_long_mode(CP, {RADAR_MODE_PARAM: RADAR_MODE_RACE})
+    apply_long_mode(CP, {HOLD_PARAM: HOLD_KEPT, RADAR_MODE_PARAM: RADAR_MODE_RACE})
     param = CP.safetyConfigs[0].safetyParam
     assert param & MazdaSafetyFlags.RADAR_RACE and not param & MazdaSafetyFlags.LONG
     assert not CP.flags & MazdaFlags.RADAR_TEARDOWN
     assert not CP.radarUnavailable
 
-  @pytest.mark.parametrize("fw, verified", [
-    ([b'PW8G-188K2-A\x00\x00'], True),  # Denso
-    ([b'PX2G-188K2-H\x00\x00'], True),
-    ([b'PX2D-188K2-H\x00\x00'], True),
-    ([b'PXFG-188K2-C\x00\x00'], True),
-    ([b'PW67-188K2-E\x00\x00'], True),
-    ([b'PYKB-188K2-B\x00\x00'], True),  # Mazda3
-    ([b'PX2-188K2\x00'], False),
-    ([b'PX23-188K2-B\x00\x00'], False),  # the CX-9's, not the PX2 letter series
-    ([b'PW8G-188K2-A', b'PYFB-188K2-A'], False),  # every engine part must be one of the classes
-    ([], False),  # unread
-  ])
-  def test_race_verified_only_on_the_driven_pcm_classes(self, fw, verified):
-    assert race_pcm(fw) == verified
-
-  def test_race_offered_from_the_engine_part_alone(self):
-    # a CarParams cached by any earlier build: the settings show the radar method before the car starts
-    CP = structs.CarParams(brand="mazda", alphaLongitudinalAvailable=True, carFw=[pcm_fw()])
-    assert race_offered(CP) and race_verified(CP)
-    CP.carFw = [pcm_fw(b'PYFB-188K2-A\x00\x00')]
-    assert race_offered(CP) and not race_verified(CP)
-    CP.carFw = []  # unread: nothing to tell the part by
-    assert not race_offered(CP)
-    CP = structs.CarParams(brand="mazda", alphaLongitudinalAvailable=False, carFw=[pcm_fw()])
-    assert not race_offered(CP)
-
-  def test_an_unverified_pcm_races(self):
-    CP = car_params(alpha_long=True, car_fw=[pcm_fw(b'PYFB-188K2-A\x00\x00')])
+  def test_the_race_is_untested_off_its_platforms(self):
+    CP = car_params(CAR.MAZDA_CX5, alpha_long=True, car_fw=eps_fw(sorted(STEER_TO_ZERO_EPS_FW)[0]))
+    assert offer(CP).radar_method and offer(CP).untested
+    # and still races where the driver picks it
     param = CP.safetyConfigs[0].safetyParam
     assert param & MazdaSafetyFlags.RADAR_RACE and not param & MazdaSafetyFlags.LONG
     assert not CP.flags & MazdaFlags.RADAR_TEARDOWN
 
   def test_a_denied_pcm_runs_the_teardown_whatever_the_param(self, monkeypatch):
-    monkeypatch.setattr("opendbc.car.mazda.values.RACE_DENIED_PCM_PREFIXES", (b'PYFB-',))
-    CP = car_params(alpha_long=True, teardown=True, car_fw=[pcm_fw(b'PYFB-188K2-A\x00\x00')])
-    assert not race_offered(CP)
+    monkeypatch.setattr("opendbc.car.mazda.values.RACE_DENIED_PCM_PREFIXES", (b'DENY-',))
+    CP = car_params(alpha_long=True, teardown=True, car_fw=[pcm_fw(b'DENY-188K2-A\x00\x00')])
+    assert not offer(CP).radar_method
     apply_long_mode(CP, {RADAR_MODE_PARAM: RADAR_MODE_RACE})
     assert CP.flags & MazdaFlags.RADAR_TEARDOWN
     assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.LONG
-    # any other part still races
-    assert race_offered(car_params(alpha_long=True, car_fw=[pcm_fw(b'PYFC-188K2-A\x00\x00')]))
 
-  def test_no_pcm_is_denied_yet(self):
-    from opendbc.car.mazda.values import RACE_DENIED_PCM_PREFIXES
-    assert RACE_DENIED_PCM_PREFIXES == ()
+  @pytest.mark.parametrize(("platform", "part"), [
+    (CAR.MAZDA_CX8_2023, b'SH32-188K2-B\x00\x00'), (CAR.MAZDA_6, b'SHBT-188K2-F\x00\x00'),
+    (CAR.MAZDA_6, b'SH07-188K2-W\x00\x00'), (CAR.MAZDA_6, b'SH08-188K2-W\x00\x00'),
+  ])
+  def test_the_diesels_race(self, platform, part):
+    eps = eps_fw(sorted(STEER_TO_ZERO_EPS_FW)[0])
+    assert offer(car_params(platform, alpha_long=True, car_fw=eps + [pcm_fw(part)])).stock_switch
 
   def test_teardown_replaces_the_race(self):
     CP = car_params(alpha_long=True, teardown=True)
@@ -511,6 +496,87 @@ def owned_step(cc, cs, **kwargs):
   return step_teardown(cc, cs, stock_radar_alive=False, **kwargs)
 
 
+class TestLongOffer:
+  """How longitudinal is offered and set up, from the platform, the firmware and the car's settings
+  (long_mode.long_offer), on the car as get_car hands it to card."""
+  STZ = eps_fw(sorted(STEER_TO_ZERO_EPS_FW)[0])
+
+  def test_the_race_platforms_have_a_radar(self):
+    assert RACE_PLATFORMS and all(Bus.radar in DBC[platform] for platform in RACE_PLATFORMS)
+
+  @pytest.mark.parametrize("alpha_long", [False, True])
+  def test_default_is_the_race_with_no_alpha_switch(self, alpha_long):
+    CP = set_up_car(alpha_long=alpha_long, car_fw=[pcm_fw()])
+    assert offer(CP, alpha_long) == LongOffer(stock_switch=True, on=True, race=True)
+    assert CP.openpilotLongitudinalControl
+    param = CP.safetyConfigs[0].safetyParam
+    assert param & MazdaSafetyFlags.RADAR_RACE and not param & MazdaSafetyFlags.LONG
+    assert not CP.flags & MazdaFlags.RADAR_TEARDOWN
+    # the radar is live: its tracks, and the long tune the teardown gets
+    assert not CP.radarUnavailable and CP.pcmCruise and CP.stopAccel == -1.0
+
+  @pytest.mark.parametrize("candidate", sorted(RACE_PLATFORMS))
+  def test_default_on_every_race_platform_with_a_steer_to_zero_eps(self, candidate):
+    CP = set_up_car(candidate, car_fw=self.STZ + [pcm_fw(b'PYKB-188K2-B\x00\x00')])
+    assert offer(CP).stock_switch and CP.openpilotLongitudinalControl
+    assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE
+
+  @pytest.mark.parametrize("alpha_long", [False, True])
+  def test_stock_cruise_is_the_car_untouched(self, alpha_long):
+    params = {STOCK_CRUISE_PARAM: True}
+    CP = set_up_car(alpha_long=alpha_long, car_fw=[pcm_fw()], params=params)
+    assert offer(CP, alpha_long, **params) == LongOffer(stock_switch=True)
+    assert not CP.openpilotLongitudinalControl
+    assert not CP.flags & MazdaFlags.RADAR_TEARDOWN
+    assert not CP.safetyConfigs[0].safetyParam & (MazdaSafetyFlags.LONG | MazdaSafetyFlags.RADAR_RACE)
+
+  @pytest.mark.parametrize("hold", [HOLD_KEPT, HOLD_RACE_FAILED])
+  def test_a_car_held_on_the_alpha_interface(self, hold):
+    # set up that way before the default existed, or taken off the race by its first drives
+    params = {HOLD_PARAM: hold, STOCK_CRUISE_PARAM: True}  # the stock cruise switch means nothing here
+    held = LongOffer(alpha_switch=True, radar_method=True, failed=hold == HOLD_RACE_FAILED)
+    CP = set_up_car(alpha_long=False, car_fw=[pcm_fw()], params=params)
+    assert offer(CP, False, **params) == held and not CP.openpilotLongitudinalControl
+    CP = set_up_car(alpha_long=True, car_fw=[pcm_fw()], params=params)
+    assert offer(CP, **params) == held._replace(on=True)
+    assert CP.flags & MazdaFlags.RADAR_TEARDOWN and CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.LONG and CP.radarUnavailable
+    params[RADAR_MODE_PARAM] = RADAR_MODE_RACE
+    CP = set_up_car(alpha_long=True, car_fw=[pcm_fw()], params=params)
+    assert offer(CP, **params) == held._replace(on=True, race=True)
+    assert CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE
+
+  @pytest.mark.parametrize("fw", [
+    [pcm_fw(b'DENY-188K2-A\x00\x00')],  # a part the race fails on
+    [],                                   # unread: nothing to hold against the deny list
+  ])
+  def test_no_race_without_a_part_it_can_be_trusted_on(self, fw, monkeypatch):
+    monkeypatch.setattr("opendbc.car.mazda.values.RACE_DENIED_PCM_PREFIXES", (b'DENY-',))
+    params = {RADAR_MODE_PARAM: RADAR_MODE_RACE}
+    for alpha_long in (False, True):
+      CP = set_up_car(CAR.MAZDA_6, alpha_long=alpha_long, car_fw=self.STZ + fw, params=params)
+      assert offer(CP, alpha_long, **params) == LongOffer(alpha_switch=True, on=alpha_long)
+      assert CP.openpilotLongitudinalControl == alpha_long
+      assert bool(CP.flags & MazdaFlags.RADAR_TEARDOWN) == alpha_long
+      assert not CP.safetyConfigs[0].safetyParam & MazdaSafetyFlags.RADAR_RACE
+
+  def test_the_older_bodies_stay_under_alpha(self):
+    CP = set_up_car(CAR.MAZDA_CX5, alpha_long=False, car_fw=self.STZ + [pcm_fw(b'PX2H-188K2-E\x00\x00')])
+    assert offer(CP, False) == LongOffer(alpha_switch=True, radar_method=True, untested=True)
+    assert not CP.openpilotLongitudinalControl
+
+  def test_no_longitudinal_on_a_stock_older_eps(self):
+    CP = set_up_car(CAR.MAZDA_3, alpha_long=True, car_fw=eps_fw(b'KJ01-3210X-G-00\x00\x00\x00\x00\x00\x00\x00\x00\x00') + [pcm_fw()])
+    assert offer(CP) == LongOffer()
+    assert not CP.openpilotLongitudinalControl and not CP.alphaLongitudinalAvailable
+
+  def test_the_offer_reads_from_a_car_set_up_any_way(self):
+    # the settings pages hold the last start's CarParams, and a setting may have changed since
+    for built_on in ({}, {STOCK_CRUISE_PARAM: True}, {HOLD_PARAM: HOLD_KEPT}):
+      CP = set_up_car(alpha_long=True, car_fw=[pcm_fw()], params=built_on)
+      assert offer(CP).stock_switch and offer(CP).on
+      assert offer(CP, **{STOCK_CRUISE_PARAM: True}) == LongOffer(stock_switch=True)
+      assert offer(CP, **{HOLD_PARAM: HOLD_KEPT}).alpha_switch
+
 class TestTeardownFrames:
   def test_takeover_sends_the_radar_replacement_on_both_buses(self, teardown_cc, teardown_cs):
     cc, cs = teardown_cc, teardown_cs
@@ -553,6 +619,20 @@ class TestTeardownFrames:
       _, s = step(teardown_cc, teardown_cs, resume=True, cruise_engaged=True)
       sends += s
     assert not frames(sends, 0x9d, 0)
+
+  def test_the_dash_lead_holds_through_a_flicker(self, teardown_cc, teardown_cs):
+    # LeadIcon: leadVisible shows after 0.5 s and hides after 1 s
+    def lead(t, lead_visible):
+      sends = []
+      for _ in range(int(t / DT_CTRL)):
+        sends += step_teardown(teardown_cc, teardown_cs, lead_visible=lead_visible, v_ego=10., standstill=False)
+      ctrl = parse_frame(CRZ_CTRL, frames(sends, CRZ_CTRL, 0)[-1])
+      return ctrl["RADAR_HAS_LEAD"], ctrl["RADAR_LEAD_RELATIVE_DISTANCE"]
+
+    assert lead(0.4, True) == (0, 0)
+    assert lead(0.2, True) == (1, 2)
+    assert lead(0.9, False) == (1, 2)
+    assert lead(0.2, False) == (0, 0)
 
   def test_nothing_on_the_wire_before_the_takeover(self, teardown_cc, teardown_cs):
     # radar alive and not yet silenced: no stand-in frames, no openpilot accel

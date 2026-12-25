@@ -78,8 +78,6 @@ class CarControllerParams:
   LONG_STEP = 2
   # Radar teardown (MazdaFlags.RADAR_TEARDOWN): the stand-in radar static and track frames at 10 Hz.
   RADAR_STEP = 10
-  # Radar race: openpilot's dash lead for the panda's shadow slot at 10 Hz (mazda_race.h keeps it 250 ms).
-  LEAD_STEP = 10
   FSC_SETTLE_T = 1.0           # two CAM_LANEINFO frames past the camera's boot marker before the teardown may start
   STOCK_RADAR_ALIVE_T = 0.05   # a normal CRZ_INFO gap; it does not establish ownership
   STOCK_RADAR_GUARD_T = 1.27   # silence before ownership is trusted, ~12x the longest stock gap
@@ -122,6 +120,10 @@ class CarControllerParams:
 
   # The angle EPS not ready this long while openpilot's frames reach it, at road speed, is steerFaultTemporary.
   ANGLE_UNAVAILABLE_ALERT_T = 1.0
+  # Until the first reference of the host process (AngleFeedback.first_latch_wait: no REF_LATCHED yet, nothing else wrong), the
+  # same count waits this long instead, once per host process (first_latch_spent): the longest logged first latch took 2.71 s
+  # (revision 3.3 H3)
+  ANGLE_FIRST_LATCH_ALERT_T = 3.0
   # a self-clearing cause (angle.SELF_CLEARING_CAUSES) may be shown silently for at most this long
   ANGLE_SELF_CLEARING_T = 5.0
   ANGLE_UNAVAILABLE_ALERT_MIN_SPEED = 12. * CV.MPH_TO_MS  # the torque path's refusal alert speed (STEER_REFUSED_ALERT_MIN_SPEED)
@@ -275,6 +277,9 @@ class MazdaFlags(IntFlag):
   # Alpha long by radar teardown, the default: the radar is put in its programming session over UDS and
   # openpilot stands in for it (radar_session.py). Cleared where the driver picks the race (long_mode.py).
   RADAR_TEARDOWN = 256
+
+  # With ANGLE_EPS: the EPS answers V6's part number (V6_EPS_FW), so its build has to be V6's, and any other angle EPS's must not.
+  ANGLE_EPS_V6 = 1024
   # 512 was RACE_PCM until 2026-12: race_offered reads the engine part from carFw instead, since a cached
   # CarParams from before the flag hid the radar method until the next car start. Do not reuse it.
 
@@ -383,16 +388,21 @@ STEER_TO_ZERO_EPS_FW = {
   b'K0A1-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # CX-8 2023 (Japan)
   b'KBST-3210X-A-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
   b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # the angle EPS: KSD5-3210X-C plus the angle loop
+  b'KSD5+3210X+D+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',  # the same, V6 (build 0x16)
   b'KSD5-3210X-C-00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
 }
 
 # The in-EPS angle loop on KSD5-3210X-C, wire protocol M1 (angle.py). One byte of the image turns every
-# F188 separator into '+'. F188 does not tell the builds apart: the run-time check is the (BUILD, CAL_ID)
+# F188 separator into '+'. F188 does not tell the builds up to 0x15 apart: the run-time check is the (BUILD, CAL_ID)
 # pair on the 0x6B3 IDENT page and LAYOUT 4 on every 0x6B3. Angle mode runs for an EPS on this list on any
 # Mazda (angle.ANGLE_MODEL_BODIES); with angle mode off it steers by torque as the stock KSD5-C. Any other
 # '+' EPS is dashcam only.
+# V6 raises the stock limit table, which torque steering would use past all of V6's own checks, and the EPS names its build only in angle
+# mode. So V6 has a number of its own: it never steers by torque (sunnypilot/car/mazda/angle_mode.py), and no openpilot from before it knows it.
+V6_EPS_FW = b'KSD5+3210X+D+00\x00\x00\x00\x00\x00\x00\x00\x00\x00'
 ANGLE_EPS_FW = {
   b'KSD5+3210X+C+00\x00\x00\x00\x00\x00\x00\x00\x00\x00',
+  V6_EPS_FW,
 }
 
 # Platforms that ship the steer-to-zero EPS from the factory: what an unread EPS falls back to.
@@ -413,37 +423,51 @@ GAS_PRESSED_HOLD = 16
 # (docs/zoompilot/mazda-longitudinal.md). Stored unpadded and matched with nulls stripped.
 
 # The race holds the bus on every PCM, Denso or Mitsubishi (why: mazda_race.h, mazda_race_slot).
-# PCMs the race has been driven on, each with 99.8 % or more of the PCM's echoes ours (outside gas
-# overrides, where we send none) and no freeze: PW8G-188K2- (before the hold was on every PCM), PX2G-188K2-H,
-# PX2D-188K2-H (78 min, route 1542a9aa677a0bcb/000001b6) and PXFG-188K2-C (route
-# 7c735af5fce56485/0000025d) and PX2H-188K2-H (route 4eaa96ecd3da95e2/000002f3, segment 16: 100 %) with it;
-# PW67-188K2-E with it by a user's report, no route yet. PX2G-188K2-F froze without the hold; with it, route
-# 21d103861daeed11/0000017f (45 s of race, 98.7 % ours) held a stale echo for 0.26 s braking at 4 m/s, which
-# tripped the race monitor, so it is not verified.
-# PYKB-188K2-B (Mazda3): zoomlink fleet telemetry 2026-12-18, ~320 km raced with openpilot long, 1 race fault on
-# develop 71d7436709 (route 746d68cd4d5bdae0/00000150, a 5-frame echo of the radar's command), none since the
-# hold/read fixes; race test page 99.8 % ours, 0 radar frames lost in 40,735 cycles.
-# The PCM classes the race is verified on: PW8G, PW67, PXFG, PYKB and the PX2 letter series (PX2G, PX2D, PX2H, ...; not the
-# CX-9's PX23 / PX24). The race is offered on any read engine part (long_mode.race_offered), unverified outside these.
-RACE_PCM_PREFIXES = (b'PW8G-', b'PW67-', b'PXFG-', b'PYKB-')
-# Engine parts the race is known not to work on (the PCM takes the radar's command or freezes): not offered there.
+# The platforms where the race is openpilot longitudinal's default, with no alpha switch (long_mode.py): the ones
+# it has been driven on. Fleet (zoomlink, 2026-12-20): about 1,800 km on 17 cars and 13 engine parts since the hold
+# fix of 2026-12-17 with no race lost: CX-5 2022-25 (15 cars: PW8G, PW67, PXFG and the PX2 letter series), Mazda 3
+# (PYKB-188K2-B, 708 km), CX-9 2021 (PXM7-188K2-E), CX-8 (SH32-188K2-B). No petrol Mazda 6 has raced yet: a car
+# the race does not work on is found by its first drives (the race trial, sunnypilot selfdrive/car/race_trial.py)
+# and goes back to the radar teardown under alpha long. The older bodies stay under alpha long, the race a choice
+# there, untested. Any of them needs a steer-to-zero EPS first (long_capable).
+RACE_PLATFORMS = frozenset({CAR.MAZDA_CX5_2022, CAR.MAZDA_CX8_2023, CAR.MAZDA_CX9_2021, CAR.MAZDA_3, CAR.MAZDA_6})
+# Engine parts the race is known not to work on (the PCM takes the radar's command or freezes): not offered there,
+# on any platform. None now. SHBT-188K2-F (Mazda 6 diesel, the SH07-188K2-W code, which SH08-188K2-W shares) was, with
+# 18 races lost in 159 km (zoomlink e35248afdcdb8f0f): the hold was timed to a guessed read, let go ahead of a read that
+# came late, or was paused by two stray bus errors, and the panda does none of those since 2026-12-21.
 RACE_DENIED_PCM_PREFIXES: tuple[bytes, ...] = ()
-
-
-def race_pcm(engine_fw: list[bytes]) -> bool:
-  """Every engine part reads as PW8G-*, PW67-*, PXFG-*, PYKB-* or PX2<letter>-*: the race is verified on it."""
-  def verified(fw: bytes) -> bool:
-    return fw[4:5] == b'-' and (fw.startswith(RACE_PCM_PREFIXES) or (fw.startswith(b'PX2') and fw[3:4].isalpha()))
-  return bool(engine_fw) and all(verified(fw) for fw in engine_fw)
 
 
 def race_denied(engine_fw: list[bytes]) -> bool:
   """Any engine part is one the race is known not to work on (RACE_DENIED_PCM_PREFIXES)."""
-  return any(fw.startswith(RACE_DENIED_PCM_PREFIXES) for fw in engine_fw) if RACE_DENIED_PCM_PREFIXES else False
+  return any(fw.startswith(RACE_DENIED_PCM_PREFIXES) for fw in engine_fw)
+
+
+def g46l_radar(car_fw) -> bool:
+  """The G46L is the one radar known never to publish 0x361-0x366 on bus 0: parsing its claimed bus would starve
+  radarTracks behind a parser that never goes valid, so it runs vision-only. Any other radar keeps the platform's
+  word: an unlisted newer revision of a working radar must not silently lose its tracks."""
+  return any(fw.ecu == 'fwdRadar' and fw.fwVersion.rstrip(b'\x00') in G46L_RADAR_FW for fw in car_fw)
+
+
+def steer_to_zero_eps(candidate, car_fw) -> bool:
+  """Every gen1 Mazda EPS is the same hardware; only the firmware differs. Steer-to-zero follows the EPS firmware,
+  so a donor-EPS swap carries it and older firmware in a 2022 body loses it. Only an unread EPS (docs, a failed
+  query) falls back to the platform: a forced CX-5 2022 or CX-8 fingerprint on an unlisted older EPS then gets the
+  floor and its banner, not a silent latch."""
+  eps_fw = {fw.fwVersion for fw in car_fw if fw.ecu == 'eps'}
+  return not eps_fw.isdisjoint(STEER_TO_ZERO_EPS_FW) or (not eps_fw and candidate in STEER_TO_ZERO_PLATFORMS)
+
+
+def long_capable(candidate, car_fw) -> bool:
+  """openpilot longitudinal can run on this car: a steer-to-zero EPS (a stock older EPS cuts lateral below 45 kph,
+  so stop-and-go would run unsteered) and an MRCC radar. From the platform and the firmware alone, so it is known
+  before CarParams is built; CarParams carries it as alphaLongitudinalAvailable."""
+  return steer_to_zero_eps(candidate, car_fw) and (Bus.radar in DBC[candidate] or g46l_radar(car_fw))
 
 
 def radar_teardown(CP) -> bool:
-  """Alpha long by radar teardown: set only together with openpilot longitudinal."""
+  """Longitudinal by radar teardown: set only together with openpilot longitudinal."""
   return bool(CP.flags & MazdaFlags.RADAR_TEARDOWN)
 
 G46L_RADAR_FW = {

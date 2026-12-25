@@ -155,6 +155,9 @@ class CarControlSP:
   # longitudinal stays with the radar until it has measured (raceReadNeeded, never set without the first).
   raceReadMeasure: bool = auto_field()
   raceReadNeeded: bool = auto_field()
+  # The race is off for the rest of the drive and longitudinal stays with the radar's own cruise: the car's race
+  # failed its trial (sunnypilot selfdrive/car/race_trial.py), and the next start sets it up without the race.
+  raceOff: bool = auto_field()
   zoompilot: 'CarControlZP' = field(default_factory=lambda: CarControlZP())
 
   @auto_dataclass

@@ -291,7 +291,7 @@ static const RaceSlot *mazda_race_slot(void) {
   // nose to tail into the PCM's burst, and ours then ends after the read: seen with the radar's frame starting up to
   // 2.5 ms before 0xFD (a 2.6 s freeze, cruise fault). 2900 is what the panda's longest hold (4 ms) allows.
   // Past MAZDA_RACE_FRESH_US openpilot's request only hands back (mazda_race_build).
-  // The probe's slot (MAZDA_PARAM_RACE_PROBE) differs only in letting the panda's calibration overrides through.
+  // The probe's slot (MAZDA_PARAM_RACE_PROBE) differs only in never holding the bus.
   static const RaceSlot MAZDA_RACE_SLOTS[2] = {
     MAZDA_RACE_SLOT_CFG(false),
     MAZDA_RACE_SLOT_CFG(true),

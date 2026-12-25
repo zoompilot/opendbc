@@ -24,8 +24,10 @@ from opendbc.car.volkswagen.values import VolkswagenFlags
 from opendbc.sunnypilot.car.hyundai.enable_radar_tracks import enable_radar_tracks as hyundai_enable_radar_tracks
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import LongitudinalTuningType
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
-from opendbc.sunnypilot.car.mazda.angle_mode import car_fw_for_params as mazda_car_fw_for_params
-from opendbc.sunnypilot.car.mazda.long_mode import apply_long_mode as mazda_apply_long_mode
+from opendbc.sunnypilot.car.mazda.angle_mode import car_fw_for_params as mazda_car_fw_for_params, v6_angle_mode_off as mazda_v6_angle_mode_off
+from opendbc.car.mazda.values import DBC as MAZDA_DBC
+from opendbc.sunnypilot.car.mazda.long_mode import LongOffer, apply_long_mode as mazda_apply_long_mode, car_long_offer as mazda_long_offer, \
+  long_on as mazda_long_on
 from opendbc.sunnypilot.car.mazda.values import MazdaFlagsSP, MazdaSafetyFlagsSP
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.subaru.values_ext import SubaruFlagsSP, SubaruSafetyFlagsSP
@@ -124,6 +126,24 @@ def car_fw_for_params(car_fw: list[structs.CarParams.CarFw], params_list: list[d
   unit up as another (the Mazda angle EPS in torque mode)."""
   params_dict = {k: v for param in params_list or [] for k, v in param.items()}
   return mazda_car_fw_for_params(car_fw, params_dict)
+
+
+def long_for_car(candidate, car_fw: list[structs.CarParams.CarFw], alpha_long: bool, params_list: list[dict[str, str]] | None) -> bool:
+  """What CarParams is built on in place of the alpha switch: the switch itself, unless the brand has cars where
+  longitudinal is on without one (Mazda's radar race platforms) or off whatever it says."""
+  if candidate not in MAZDA_DBC:
+    return alpha_long
+  return mazda_long_on(candidate, car_fw, {k: v for param in params_list or [] for k, v in param.items()}.get, alpha_long)
+
+
+def long_offer(CP: structs.CarParams, get: Callable[[str], object]) -> LongOffer:
+  """How this car is offered openpilot longitudinal and whether its settings have it on, for the settings screens
+  and sunnylink: from a CarParams of any earlier start and the settings as they stand now, so a change shows before
+  the next drive. `get` reads a setting."""
+  alpha_long = CP.alphaLongitudinalAvailable and bool(get("AlphaLongitudinalEnabled"))
+  if CP.brand == "mazda":
+    return mazda_long_offer(CP, get, alpha_long)
+  return LongOffer(alpha_switch=CP.alphaLongitudinalAvailable, on=alpha_long if CP.alphaLongitudinalAvailable else CP.openpilotLongitudinalControl)
 
 
 def setup_interfaces(CI, CP: structs.CarParams, CP_SP: structs.CarParamsSP,
@@ -235,5 +255,7 @@ def _initialize_mazda(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params_
     if int(params_dict.get("MazdaTjaButton", 0)) == 1:
       CP_SP.flags |= MazdaFlagsSP.TJA_BUTTON.value
       CP_SP.safetyParam |= MazdaSafetyFlagsSP.TJA_BUTTON
-    # alpha long by radar teardown (the default) or the radar race, as the driver chose
+    if mazda_v6_angle_mode_off(CP, params_dict):
+      CP_SP.flags |= MazdaFlagsSP.V6_ANGLE_MODE_OFF.value
+    # longitudinal by the radar race where it is the default or the driver chose it, off the alpha switch where it has none
     mazda_apply_long_mode(CP, params_dict)

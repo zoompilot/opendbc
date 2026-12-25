@@ -155,6 +155,9 @@ def pytest_configure(config):
   libsafety_py.ffi.addressof = lambda obj, *a: addressof(obj._lib if isinstance(obj, Proxy) else obj, *a)
   libsafety_py.libsafety = proxy
   config._behaviour_lock_proxy = proxy
+  # one test walks the test files as the disk lists them, another order on every file system: the trace takes them by name
+  listdir = os.listdir
+  os.listdir = lambda *a: sorted(listdir(*a))
 
 
 @pytest.hookimpl(tryfirst=True)
