@@ -28,13 +28,13 @@ See the LICENSE.md file in the root directory for more details.
 # it would flip it and chase itself. The torque learner's friction absorbs it.
 
 import math
-from bisect import bisect_right
 from functools import cache, lru_cache
 from typing import NamedTuple
 
 import numpy as np
 
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.common.interp import interp_scalar
 
 EPS_TICK = 0.004  # s
 
@@ -76,16 +76,6 @@ def _clip(x: float, lim: float) -> float:
   return min(lim, max(-lim, x))
 
 
-def _interp(x: float, xp, fp) -> float:
-  """np.interp for one scalar on a short table, without numpy's per-call overhead."""
-  if x <= xp[0]:
-    return fp[0]
-  if x >= xp[-1]:
-    return fp[-1]
-  i = bisect_right(xp, x) - 1
-  return fp[i] + (fp[i + 1] - fp[i]) * (x - xp[i]) / (xp[i + 1] - xp[i])
-
-
 _MAP_X = tuple(float(x) for x in MAP_X)
 _REQ_TO_X = REQ_GAIN * MAP_GAIN  # request counts -> map axis
 
@@ -101,12 +91,12 @@ class _AtSpeed(NamedTuple):
 @lru_cache(maxsize=8)
 def _at(speed_kph: float) -> _AtSpeed:
   """Everything that depends on speed alone, once per speed: a frame's calls share one."""
-  f = float(_interp(speed_kph, MAP_SPEED, _ROW_INDEX))
+  f = float(interp_scalar(speed_kph, MAP_SPEED, _ROW_INDEX))
   i = min(int(f), len(MAP_SPEED) - 2)
   w = f - i
   row = tuple(float(v) for v in MAP_ROWS[i] * (1. - w) + MAP_ROWS[i + 1] * w)
   curve = tuple(v * OUT_SCALE * UNITS_TO_COUNTS for v in row)
-  limit = float(_interp(speed_kph, LIMIT_SPEED, LIMIT_UNITS)) * UNITS_TO_COUNTS
+  limit = float(interp_scalar(speed_kph, LIMIT_SPEED, LIMIT_UNITS)) * UNITS_TO_COUNTS
   top = min(curve[-1], limit)
   first_top = next(k for k, v in enumerate(curve) if v >= top - 1e-9)
   return _AtSpeed(row, curve, limit, top, first_top)
@@ -114,7 +104,7 @@ def _at(speed_kph: float) -> _AtSpeed:
 
 def _map_value(x: float, row) -> float:
   """The odd-symmetric map at one speed's row."""
-  return math.copysign(_interp(abs(x), _MAP_X, row), x)
+  return math.copysign(interp_scalar(abs(x), _MAP_X, row), x)
 
 
 def limit_units(speed_kph: float) -> float:
@@ -150,7 +140,7 @@ def request_for(delivered: float, speed_kph: float) -> float:
   request that first reaches it, never more."""
   at = _at(speed_kph)
   n = at.first_top + 1
-  x = _interp(min(abs(delivered), at.ceiling), at.curve[:n], _MAP_X[:n])
+  x = interp_scalar(min(abs(delivered), at.ceiling), at.curve[:n], _MAP_X[:n])
   return math.copysign(x / _REQ_TO_X, delivered)
 
 

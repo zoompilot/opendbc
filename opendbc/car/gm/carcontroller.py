@@ -2,7 +2,7 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, structs
 from opendbc.car.lateral import apply_driver_steer_torque_limits
-from opendbc.car.gm import gmcan
+from opendbc.car.gm import eps_model, gmcan
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.gm.values import DBC, CanBus, CarControllerParams, CruiseButtons
 from opendbc.car.interfaces import CarControllerBase
@@ -22,6 +22,7 @@ class CarController(CarControllerBase):
     super().__init__(dbc_names, CP, CP_SP)
     self.start_time = 0.
     self.apply_torque_last = 0
+    self.hand_torque = 0.  # Nm, as of the last steering frame
     self.apply_gas = 0
     self.apply_brake = 0
     self.last_steer_frame = 0
@@ -71,7 +72,13 @@ class CarController(CarControllerBase):
         self.lka_steering_cmd_counter = CS.pt_lka_steering_cmd_counter + 1
 
       if CC.latActive:
-        new_torque = int(round(actuators.torque * self.params.STEER_MAX))
+        if self.params.EPS_MODEL:
+          # the command is steering output: ask for the torque the EPS turns into it
+          self.hand_torque = CS.out.steeringTorque
+          request = eps_model.request_for(actuators.torque, CS.out.vEgoRaw * CV.MS_TO_KPH, self.hand_torque)
+          new_torque = int(round(request / eps_model.REQUEST_MAX * self.params.STEER_MAX))
+        else:
+          new_torque = int(round(actuators.torque * self.params.STEER_MAX))
         apply_torque = apply_driver_steer_torque_limits(new_torque, self.apply_torque_last, CS.out.steeringTorque, self.params)
       else:
         apply_torque = 0
@@ -155,6 +162,8 @@ class CarController(CarControllerBase):
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = self.apply_torque_last / self.params.STEER_MAX
+    if self.params.EPS_MODEL:
+      new_actuators.torque = eps_model.command_for(new_actuators.torque * eps_model.REQUEST_MAX, CS.out.vEgoRaw * CV.MS_TO_KPH, self.hand_torque)
     new_actuators.torqueOutputCan = self.apply_torque_last
     new_actuators.gas = self.apply_gas
     new_actuators.brake = self.apply_brake

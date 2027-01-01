@@ -51,8 +51,15 @@ def get_tune_scale(CP) -> float:
   """How far the carcontroller's STEER_MAX sits from the one upstream-fitted torque values
   (params.toml, NNLC models, the manual override) are expressed on: a latAccelFactor is
   multiplied by it and a friction or an NNLC torque divided by it to put the same torque on the
-  car. The brand's CarControllerParams.TUNE_SCALE, 1.0 when it declares none."""
-  return float(getattr(_controller_params_class(CP), 'TUNE_SCALE', 1.0))
+  car. CarControllerParams.TUNE_SCALE, the brand's or this car's own, 1.0 when there is none."""
+  ccp = _controller_params(CP) or _controller_params_class(CP)
+  return float(getattr(ccp, 'TUNE_SCALE', 1.0))
+
+
+def nnlc_model_valid(CP) -> bool:
+  """Whether the car's NNLC model still fits what its torque command means, TUNE_SCALE applied.
+  CarControllerParams.NNLC_MODEL_VALID, True when it declares none."""
+  return bool(getattr(_controller_params(CP), 'NNLC_MODEL_VALID', True))
 
 
 def get_low_speed_kp_scale(CP):

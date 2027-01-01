@@ -2,8 +2,10 @@ from dataclasses import dataclass, field
 from enum import Enum, IntFlag
 
 from opendbc.car import Bus, PlatformConfig, DbcDict, Platforms, CarSpecs
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.structs import CarParams
 from opendbc.car.docs_definitions import CarDocs, CarFootnote, CarHarness, CarParts, Column, SupportType
+from opendbc.car.gm.eps_model import LAT_ACCEL_AT_MAX, LAT_ACCEL_FACTOR, LAT_ACCEL_SPEED
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries
 
 from opendbc.sunnypilot.car.gm.values_ext import GMFlagsSP
@@ -35,6 +37,14 @@ class CarControllerParams:
   ACCEL_MIN = -4.  # m/s^2
 
   def __init__(self, CP):
+    # The torque command is steering output and the carcontroller inverts the EPS's curve (eps_model.py)
+    self.EPS_MODEL = CP.carFingerprint in EPS_MODEL_CAR
+    if self.EPS_MODEL:
+      self.EPS_CEILING_LOOKUP = ([v * CV.KPH_TO_MS for v in LAT_ACCEL_SPEED],
+                                 [a / LAT_ACCEL_FACTOR * self.STEER_MAX for a in LAT_ACCEL_AT_MAX])
+      self.TUNE_SCALE = LAT_ACCEL_FACTOR / 1.596  # params.toml's CHEVROLET_VOLT, fitted on the request
+      self.NNLC_MODEL_VALID = False  # trained on the request: off by a curve, which no scale fixes
+
     # Gas/brake lookups
     self.MAX_BRAKE = 400  # ~ -4.0 m/s^2 with regen
 
@@ -347,6 +357,9 @@ CAMERA_ACC_CAR = {CAR.CHEVROLET_BOLT_EUV, CAR.CHEVROLET_SILVERADO, CAR.CHEVROLET
 
 # Alt ASCMActiveCruiseControlStatus
 ALT_ACCS = {CAR.GMC_YUKON}
+
+# The EPS's torque curve is known (eps_model.py)
+EPS_MODEL_CAR = {CAR.CHEVROLET_VOLT}
 
 # We're integrated at the Safety Data Gateway Module on these cars
 SDGM_CAR = {CAR.CADILLAC_XT4, CAR.CHEVROLET_VOLT_2019, CAR.CHEVROLET_TRAVERSE}
