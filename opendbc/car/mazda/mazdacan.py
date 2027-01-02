@@ -222,9 +222,15 @@ def create_angle_control(packer, frame, mode, target):
   return packer.make_can_msg("CAM_LKAS", 0, values)
 
 
+# CAM_LANEINFO.FAULT_CLASS values that only say the camera's own view is poor: sun, glare or fog (3), blocked or
+# dark (5). openpilot steers with its own camera, so these stay off the dash while it does.
+CAMERA_VIEW_FAULT_CLASSES = (3, 5)
+
+
 def create_alert_command(packer, cam_msg: dict, ldw: bool, steer_required: bool):
-  # Preserve camera LKAS state, with its whole fault class: ERR_BIT is only the lowest bit, so alone it
-  # turned "can't see" (5) into a vehicle fault (1). VIEW_MONITOR and byte 6's unnamed bits are not
+  # Preserve camera LKAS state, with its whole fault class (ERR_BIT is only the lowest bit) except the
+  # view classes. The panda lets this frame out only while openpilot steers; otherwise the dash gets the
+  # camera's own, fault and all. VIEW_MONITOR and byte 6's unnamed bits are not
   # relayed. Keep TJA modes clear because its state machine does not own the injected steering command.
   values = {s: cam_msg[s] for s in [
     "LINE_VISIBLE",
@@ -238,6 +244,8 @@ def create_alert_command(packer, cam_msg: dict, ldw: bool, steer_required: bool)
     "S1",
     "S1_HBEAM",
   ]}
+  if values["FAULT_CLASS"] in CAMERA_VIEW_FAULT_CLASSES:
+    values["FAULT_CLASS"] = 0
   values.update({
     # Mapped on the car (2026-09-30, route 00000267): the cluster draws the hands-on-wheel text
     # only with HANDS_WARN_3_BITS=7 and HANDS_ON_STEER_WARN_2 together. Either alone, or

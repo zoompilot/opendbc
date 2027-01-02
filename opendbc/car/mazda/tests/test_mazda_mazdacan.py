@@ -39,7 +39,8 @@ def test_alert_command_relays_state_but_not_the_tja_churn(packer):
 
 # The camera's own 0x440 on route 85d88b45455d79b3/00000341, and what goes to the cluster for it: boot, idle, TJA
 # in transition, the view flag (byte 7 0x20) and high beams, then the "can't see" fault (class 5) and its end.
-# The class 1 frame is the camera of 55b9388c74f60c82/00000157, faulted from power-on.
+# The class 1 frame is the camera of 55b9388c74f60c82/00000157, faulted from power-on; the glare frame (class 3) is
+# 37aed7eeaaa48317/00000084. The two view faults go out as no fault.
 @pytest.mark.parametrize("camera, sent", [
   ("4361000000000040", "4361000000000040"),
   ("4361000000000060", "4361000000000040"),
@@ -48,9 +49,10 @@ def test_alert_command_relays_state_but_not_the_tja_churn(packer):
   ("4201000000004060", "4201000000004040"),
   ("0201000a0000f040", "0201000000005040"),
   ("4300000000011040", "4300000000011040"),
-  ("030000000005f060", "0300000000055040"),
+  ("030000000005f060", "0300000000005040"),
+  ("030000000003f060", "0300000000005040"),
 ])
-def test_alert_command_relays_the_camera_fault_class(packer, camera, sent):
+def test_alert_command_relays_the_camera_fault_class_but_not_a_view_fault(packer, camera, sent):
   cam_msg = parse_frame(CAM_LANEINFO, bytes.fromhex(camera))
   assert mazdacan.create_alert_command(packer, cam_msg, ldw=False, steer_required=False)[1].hex() == sent
 
@@ -61,12 +63,13 @@ ALERT_KEEP_MASK = 0x4367000000015040
 
 @pytest.mark.parametrize("fault_class", range(8))
 def test_alert_command_changes_no_other_bit(packer, fault_class):
-  """Class 0 and 1 give the frame of before the class was read; every other class differs from it in its own bits only."""
+  """The class differs from the camera's only for the view faults (3 and 5), sent as 0; no other bit moves with it."""
   for other in (0, 0xFFFFFFFFFFF8FFFF, 0x0201000A0000F040, 0x4224000000001060):
     camera = other | fault_class << 16
     cam_msg = parse_frame(CAM_LANEINFO, camera.to_bytes(8, "big"))
     out = int.from_bytes(mazdacan.create_alert_command(packer, cam_msg, ldw=False, steer_required=False)[1], "big")
-    assert out == camera & ALERT_KEEP_MASK | fault_class << 16
+    sent = 0 if fault_class in (3, 5) else fault_class
+    assert out == camera & ALERT_KEEP_MASK & ~(0b111 << 16) | sent << 16
 
 
 @pytest.mark.parametrize("steer_required", [False, True])
